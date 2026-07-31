@@ -342,7 +342,13 @@ impl TipManager {
                     AccountMeta::new(*new_tip_receiver, false),
                     AccountMeta::new(*old_block_builder, false),
                 ],
-                &[AccountMeta::new(keypair.pubkey(), true)],
+                &[
+                    AccountMeta::new(keypair.pubkey(), true),
+                    AccountMeta::new_readonly(
+                        self.tip_distribution_account_config.vote_account,
+                        false,
+                    ),
+                ],
             ),
         };
 
