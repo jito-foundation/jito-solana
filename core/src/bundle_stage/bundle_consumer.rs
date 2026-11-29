@@ -10,6 +10,7 @@ use {
         scheduler_messages::MaxAge,
     },
     smallvec::SmallVec,
+    solana_measure::measure_us,
     solana_poh::transaction_recorder::TransactionRecorder,
     solana_runtime::bank::Bank,
     solana_runtime_transaction::transaction_with_meta::TransactionWithMeta,
@@ -110,8 +111,9 @@ impl BundleConsumer {
         // Reserve block space first and hold it while waiting for account locks. The caller holds
         // this bundle in the bundle account locker, which keeps new BankingStage batches off its
         // accounts, so wait only for the batches already holding them.
-        let (costs, throttled) =
-            QosService::select_and_accumulate_transaction_costs(bank, txs, repeat(Ok(())));
+        let ((costs, throttled), reserve_us) = measure_us!(
+            QosService::select_and_accumulate_transaction_costs(bank, txs, repeat(Ok(())))
+        );
         let start = Instant::now();
         while throttled == 0
             && start.elapsed() < max_bundle_duration
@@ -125,7 +127,8 @@ impl BundleConsumer {
             sleep(Duration::from_millis(1));
         }
         // Consumer settles the reservation and reports throttled transactions.
-        self.consumer
+        let mut output = self
+            .consumer
             .process_and_record_transactions_with_pre_results(
                 bank,
                 txs,
@@ -138,7 +141,10 @@ impl BundleConsumer {
                 },
                 None,
                 true,
-            )
+            );
+        // The reservation is cost-model work too; the consumer times only its recompute.
+        output.cost_model_us += reserve_us;
+        output
     }
 }
 

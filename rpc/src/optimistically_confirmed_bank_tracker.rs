@@ -13,7 +13,7 @@ use {
     crossbeam_channel::{Receiver, RecvTimeoutError, SendError, Sender, unbounded},
     solana_clock::Slot,
     solana_hash::Hash,
-    solana_metrics::datapoint_debug,
+    solana_metrics::datapoint_info,
     solana_rpc_client_api::response::{SlotTransactionStats, SlotUpdate},
     solana_runtime::{
         bank::{Bank, BankId},
@@ -21,7 +21,7 @@ use {
         dependency_tracker::DependencyTracker,
         prioritization_fee_cache::PrioritizationFeeCache,
     },
-    solana_time_utils::timestamp,
+    solana_time_utils::{AtomicInterval, timestamp},
     std::{
         collections::HashSet,
         sync::{
@@ -105,6 +105,7 @@ pub struct BankNotificationSender {
     tx: Sender<BankNotificationWithDependencyWork>,
     filter: Option<Box<dyn BankNotificationFilter>>,
     disconnected: AtomicBool,
+    depth_report: AtomicInterval,
 }
 
 impl BankNotificationSender {
@@ -143,6 +144,7 @@ impl BankNotificationSender {
                 tx,
                 filter,
                 disconnected: AtomicBool::new(false),
+                depth_report: AtomicInterval::default(),
             },
             rx,
         )
@@ -167,11 +169,13 @@ impl BankNotificationSender {
 
         match self.tx.send(notification.clone()) {
             Ok(()) => {
-                datapoint_debug!(
-                    "bank-notification-queue-depth",
-                    "subscriber" => self.label,
-                    ("depth", self.tx.len(), i64),
-                );
+                if self.depth_report.should_update_ext(1000, false) {
+                    datapoint_info!(
+                        "bank-notification-queue-depth",
+                        "subscriber" => self.label,
+                        ("depth", self.tx.len(), i64),
+                    );
+                }
                 true
             }
             Err(SendError(notification)) => {
