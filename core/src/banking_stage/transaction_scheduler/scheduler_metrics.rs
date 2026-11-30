@@ -231,6 +231,8 @@ impl SchedulerCountMetricsInner {
             || self.num_dropped_on_filter_key != Saturating(0)
             || self.num_finished != Saturating(0)
             || self.num_retryable != Saturating(0)
+            || self.num_dropped_on_clear != Saturating(0)
+            || self.num_dropped_on_clean != Saturating(0)
     }
 
     fn reset(&mut self) {
@@ -533,6 +535,7 @@ impl SchedulingDetails {
                 );
                 solana_metrics::submit(datapoint, log::Level::Trace);
                 *self = Self {
+                    id: std::mem::take(&mut self.id),
                     last_report: now,
                     ..Self::default()
                 }

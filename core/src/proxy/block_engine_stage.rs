@@ -61,13 +61,16 @@ struct BlockEngineStageStats {
     num_bundle_packets: u64,
     num_packets: u64,
     num_empty_packets: u64,
+    num_empty_bundles: u64,
 }
 
-impl BlockEngineStageStats {
-    pub(crate) fn report(&self) {
+impl Drop for BlockEngineStageStats {
+    // Reports on replacement and when the stream ends, so the last partial interval is kept.
+    fn drop(&mut self) {
         datapoint_info!(
             "block_engine_stage-stats",
             ("num_bundles", self.num_bundles, i64),
+            ("num_empty_bundles", self.num_empty_bundles, i64),
             ("num_bundle_packets", self.num_bundle_packets, i64),
             ("num_packets", self.num_packets, i64),
             ("num_empty_packets", self.num_empty_packets, i64)
@@ -104,7 +107,7 @@ enum ProbeError {
     #[error("gRPC connect timeout")]
     ConnectTimeout,
 
-    #[error("gRPC connect error: {0}")]
+    #[error("gRPC connect error: {}", crate::proxy::error_chain(.0))]
     Connect(#[from] tonic::transport::Error),
 
     #[error("no successful probe samples")]
@@ -173,8 +176,6 @@ impl BlockEngineStage {
         shredstream_receiver_address: Arc<ArcSwap<Option<SocketAddr>>>,
         bam_enabled: Arc<AtomicU8>,
     ) {
-        let mut error_count: u64 = 0;
-
         while !exit.load(Ordering::Relaxed) {
             // Wait until a valid config is supplied (either initially or by admin rpc)
             // Use if!/else here to avoid extra CONNECTION_BACKOFF wait on successful termination
@@ -200,18 +201,16 @@ impl BlockEngineStage {
             .await
             {
                 match e {
-                    // This error is frequent on hot spares, and the parsed string does not work
-                    // with datapoints (incorrect escaping).
+                    // Hot spares hit this on every retry, so it is logged, not reported.
                     ProxyError::AuthenticationPermissionDenied => warn!(
                         "block engine permission denied. not on leader schedule. ignore if \
                          hot-spare."
                     ),
                     ProxyError::BamEnabled => {}
                     e => {
-                        error_count += 1;
                         datapoint_warn!(
                             "block_engine_stage-proxy_error",
-                            ("count", error_count, i64),
+                            ("count", 1, i64),
                             ("error", e.to_string(), String),
                         );
                     }
@@ -276,11 +275,6 @@ impl BlockEngineStage {
             ));
         };
 
-        datapoint_info!(
-            "block_engine_stage-connect",
-            "type" => "direct_global",
-            ("count", 1, i64),
-        );
         let backend_endpoint = Self::get_endpoint(global.block_engine_url.as_str())?;
 
         datapoint_info!(
@@ -329,11 +323,6 @@ impl BlockEngineStage {
         bam_enabled: &Arc<AtomicU8>,
     ) -> crate::proxy::Result<()> {
         let endpoints = Self::get_block_engine_endpoints(&endpoint).await?;
-        datapoint_info!(
-            "block_engine_stage-autoconfig",
-            ("regioned_count", endpoints.regioned_endpoints.len(), i64),
-            ("count", 1, i64),
-        );
         let candidates = Self::probe_and_rank_endpoints(&endpoints.regioned_endpoints).await;
         let candidates = if candidates.is_empty() {
             let Some(global) = endpoints.global_endpoint else {
@@ -357,6 +346,7 @@ impl BlockEngineStage {
 
         // try connecting to best block engine
         let endpoint_count = candidates.len();
+        let mut all_denied = true;
         for candidate in Self::rank_candidate_endpoints(candidates) {
             let (block_engine_url, backend_endpoint, maybe_shredstream_socket, latency_us) =
                 candidate?;
@@ -393,32 +383,43 @@ impl BlockEngineStage {
                     return Ok(());
                 }
                 Err(e) => {
-                    // log each connection error
+                    // `start` reports an error this returns, so only report the ones skipped here.
+                    let new_round = connect_start.elapsed() > CONNECTION_TIMEOUT * 3;
+                    // While BAM connects, back off like any failed round; once BAM has taken
+                    // over, return at once so the fallback reconnects quickly if BAM drops.
+                    let bam_connecting =
+                        bam_enabled.load(Ordering::Acquire) == BamConnectionState::Connecting as u8;
                     match &e {
-                        // This error is frequent on hot spares, and the parsed string does not work
-                        // with datapoints (incorrect escaping).
+                        // Hot spares hit this on every retry, so it is logged, not reported.
                         ProxyError::AuthenticationPermissionDenied => warn!(
                             "block engine permission denied. not on leader schedule. ignore if \
                              hot-spare."
                         ),
+                        ProxyError::BamEnabled if bam_connecting => return Err(e),
                         ProxyError::BamEnabled => return Ok(()),
                         other => {
-                            datapoint_warn!(
-                                "block_engine_stage-autoconfig_error",
-                                "type" => "proxy_err",
-                                ("url", block_engine_url, String),
-                                ("count", 1, i64),
-                                ("error", other.to_string(), String),
-                            );
+                            all_denied = false;
+                            if !new_round {
+                                datapoint_warn!(
+                                    "block_engine_stage-autoconfig_error",
+                                    "type" => "proxy_err",
+                                    ("url", block_engine_url, String),
+                                    ("count", 1, i64),
+                                    ("err", other.to_string(), String),
+                                );
+                            }
                         }
                     }
 
-                    if connect_start.elapsed() > CONNECTION_TIMEOUT * 3 {
+                    if new_round {
                         return Err(e); // run a new round of probes and connect to new best
                     }
                     // Otherwise, try next endpoint without delay; caller handles backoff on overall failure
                 }
             }
+        }
+        if all_denied {
+            return Err(ProxyError::AuthenticationPermissionDenied);
         }
         Err(ProxyError::BlockEngineEndpointError(format!(
             "autoconfig failed: all {endpoint_count} candidate endpoints failed to connect",
@@ -473,11 +474,6 @@ impl BlockEngineStage {
         let block_engine_client = BlockEngineValidatorClient::with_interceptor(
             block_engine_channel,
             auth_refresh_state.interceptor(),
-        );
-        datapoint_info!(
-            "block_engine_stage-connected",
-            ("url", backend_url, String),
-            ("count", 1, i64),
         );
 
         Self::start_consuming_block_engine_bundles_and_packets(
@@ -566,7 +562,7 @@ impl BlockEngineStage {
                         "type" => "probe_request",
                         ("url", block_engine_url, String),
                         ("count", 1, i64),
-                        ("err", status.to_string(), String),
+                        ("err", ProxyError::from(status).to_string(), String),
                     );
                 }
                 Err(_elapsed) => {
@@ -635,6 +631,8 @@ impl BlockEngineStage {
 
             let rtt_us = match rtt_res {
                 Ok(v) => v,
+                // Each failed sample already reported its own row.
+                Err(ProbeError::NoSuccessfulSamples) => continue,
                 Err(e) => {
                     datapoint_warn!(
                         "block_engine_stage-autoconfig_error",
@@ -668,11 +666,13 @@ impl BlockEngineStage {
             };
         }
 
+        let latency_us = (best_endpoint_rtt_us != u64::MAX).then_some(best_endpoint_rtt_us as i64);
         datapoint_info!(
             "block_engine_stage-autoconfig",
+            ("regioned_count", endpoints.len(), i64),
             ("endpoints_count", agg_endpoints.len(), i64),
             ("best_endpoint_url", best_endpoint_url.as_str(), String),
-            ("best_endpoint_latency_us", best_endpoint_rtt_us, i64),
+            ("best_endpoint_latency_us", latency_us, Option<i64>),
             ("count", 1, i64),
         );
 
@@ -721,6 +721,11 @@ impl BlockEngineStage {
         // Keep the Block Engine connection and its Shredstream destination in sync. Failed
         // connection setup must not publish a candidate's destination.
         shredstream_receiver_address.store(Arc::new(maybe_shredstream_socket));
+        datapoint_info!(
+            "block_engine_stage-connected",
+            ("url", block_engine_url, String),
+            ("count", 1, i64),
+        );
 
         Self::consume_bundle_and_packet_stream(
             client,
@@ -763,8 +768,6 @@ impl BlockEngineStage {
         const MAINTENANCE_TICK: Duration = Duration::from_secs(10 * 60);
         let refresh_within_s: u64 = METRICS_TICK.as_secs().saturating_mul(3).saturating_div(2);
 
-        let mut num_full_refreshes: u64 = 1;
-        let mut num_refresh_access_token: u64 = 0;
         let mut block_engine_stats = BlockEngineStageStats::default();
         let mut metrics_and_auth_tick = interval(METRICS_TICK);
         let mut maintenance_tick = interval(MAINTENANCE_TICK);
@@ -791,7 +794,6 @@ impl BlockEngineStage {
                     Self::handle_block_engine_bundles(resp, bundle_tx, &mut block_engine_stats)?;
                 }
                 _ = metrics_and_auth_tick.tick() => {
-                    block_engine_stats.report();
                     block_engine_stats = BlockEngineStageStats::default();
 
                     auth_refresh_state.validate_identity(cluster_info.id())?;
@@ -805,19 +807,17 @@ impl BlockEngineStage {
                         .await?;
 
                     if access_token_refreshed {
-                        num_refresh_access_token += 1;
                         datapoint_info!(
                             "block_engine_stage-refresh_access_token",
                             ("url", &block_engine_url, String),
-                            ("count", num_refresh_access_token, i64),
+                            ("count", 1, i64),
                         );
                     }
                     if refresh_token_refreshed {
-                        num_full_refreshes += 1;
                         datapoint_info!(
                             "block_engine_stage-tokens_generated",
                             ("url", &block_engine_url, String),
-                            ("count", num_full_refreshes, i64),
+                            ("count", 1, i64),
                         );
                     }
                 }
@@ -845,9 +845,12 @@ impl BlockEngineStage {
             .bundles
             .into_iter()
             .filter_map(|bundle| {
+                let Some(inner) = bundle.bundle else {
+                    block_engine_stats.num_empty_bundles += 1;
+                    return None;
+                };
                 let packet_batch = PacketBatch::from(
-                    bundle
-                        .bundle?
+                    inner
                         .packets
                         .into_iter()
                         .map(proto_packet_to_packet)

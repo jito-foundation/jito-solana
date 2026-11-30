@@ -60,7 +60,6 @@ const SLOT_BOUNDARY_CHECK_PERIOD: Duration = Duration::from_millis(10);
 // Stats emitted periodically
 pub struct BundleStageLoopMetrics {
     last_report: Instant,
-    id: u32,
 
     // total received
     num_bundles_received: Saturating<u64>,
@@ -79,6 +78,9 @@ pub struct BundleStageLoopMetrics {
     // number of bundles dropped during insertion
     num_bundles_dropped: Saturating<u64>,
 
+    // buffered bundles dropped by a clear: a Forward decision or BAM taking over
+    num_bundles_cleared: Saturating<u64>,
+
     // timings
     receive_and_buffer_bundles_elapsed_us: Saturating<u64>,
     process_buffered_bundles_elapsed_us: Saturating<u64>,
@@ -91,15 +93,18 @@ pub struct BundleStageLoopMetrics {
     num_bundles_dropped_duplicate_transaction: Saturating<u64>,
 
     tip_programs_error: Saturating<u64>,
+    // Not reported: the bank whose retryable tip upkeep error was already counted.
+    tip_programs_error_bank_id: Option<solana_runtime::bank::BankId>,
     bundle_lock_errors: Saturating<u64>,
     bundles_processed: Saturating<u64>,
+    bundles_failed: Saturating<u64>,
+    bundles_retried: Saturating<u64>,
 }
 
 impl Default for BundleStageLoopMetrics {
     fn default() -> Self {
         BundleStageLoopMetrics {
             last_report: Instant::now(),
-            id: 0,
             num_bundles_received: Saturating(0),
             num_packets_received: Saturating(0),
             newly_buffered_bundles_count: Saturating(0),
@@ -107,6 +112,7 @@ impl Default for BundleStageLoopMetrics {
             current_buffered_packets_count: Saturating(0),
             cost_model_buffered_bundles_count: Saturating(0),
             num_bundles_dropped: Saturating(0),
+            num_bundles_cleared: Saturating(0),
             receive_and_buffer_bundles_elapsed_us: Saturating(0),
             process_buffered_bundles_elapsed_us: Saturating(0),
             num_bundles_dropped_empty_batch: Saturating(0),
@@ -116,8 +122,11 @@ impl Default for BundleStageLoopMetrics {
             num_bundles_dropped_bundle_too_large: Saturating(0),
             num_bundles_dropped_duplicate_transaction: Saturating(0),
             tip_programs_error: Saturating(0),
+            tip_programs_error_bank_id: None,
             bundle_lock_errors: Saturating(0),
             bundles_processed: Saturating(0),
+            bundles_failed: Saturating(0),
+            bundles_retried: Saturating(0),
         }
     }
 }
@@ -148,10 +157,10 @@ impl BundleStageLoopMetrics {
     }
 
     fn maybe_report(&mut self, report_interval_ms: u64) {
-        if self.last_report.elapsed().as_millis() >= report_interval_ms as u128 && self.has_data() {
+        let interval_passed = self.last_report.elapsed().as_millis() >= report_interval_ms as u128;
+        if interval_passed && self.has_data() {
             datapoint_info!(
                 "bundle_stage-loop_stats",
-                ("id", self.id, i64),
                 (
                     "num_bundles_received",
                     self.num_bundles_received.0 as i64,
@@ -185,6 +194,11 @@ impl BundleStageLoopMetrics {
                 (
                     "num_bundles_dropped",
                     self.num_bundles_dropped.0 as i64,
+                    i64
+                ),
+                (
+                    "num_bundles_cleared",
+                    self.num_bundles_cleared.0 as i64,
                     i64
                 ),
                 (
@@ -230,9 +244,16 @@ impl BundleStageLoopMetrics {
                 ("tip_programs_error", self.tip_programs_error.0 as i64, i64),
                 ("bundle_lock_errors", self.bundle_lock_errors.0 as i64, i64),
                 ("bundles_processed", self.bundles_processed.0 as i64, i64),
+                ("bundles_failed", self.bundles_failed.0 as i64, i64),
+                ("bundles_retried", self.bundles_retried.0 as i64, i64),
             );
-
-            *self = Self::default();
+        }
+        if interval_passed {
+            // Also drops the elapsed time of idle loops, which `has_data` ignores.
+            *self = Self {
+                tip_programs_error_bank_id: self.tip_programs_error_bank_id,
+                ..Self::default()
+            };
         }
     }
 
@@ -244,6 +265,7 @@ impl BundleStageLoopMetrics {
             || self.current_buffered_packets_count.0 > 0
             || self.cost_model_buffered_bundles_count.0 > 0
             || self.num_bundles_dropped.0 > 0
+            || self.num_bundles_cleared.0 > 0
             || self.num_bundles_dropped_empty_batch.0 > 0
             || self.num_bundles_dropped_container_full.0 > 0
             || self.num_bundles_dropped_packet_marked_discard.0 > 0
@@ -253,6 +275,8 @@ impl BundleStageLoopMetrics {
             || self.tip_programs_error.0 > 0
             || self.bundle_lock_errors.0 > 0
             || self.bundles_processed.0 > 0
+            || self.bundles_failed.0 > 0
+            || self.bundles_retried.0 > 0
     }
 }
 
@@ -349,8 +373,11 @@ impl BundleStage {
 
         let mut last_tip_update_slot = Slot::MAX;
         while !exit.load(Ordering::Relaxed) {
-            let block_engine_processing =
-                Self::block_engine_processing_enabled(&bam_enabled, &mut bundle_storage);
+            let block_engine_processing = Self::block_engine_processing_enabled(
+                &bam_enabled,
+                &mut bundle_storage,
+                &mut bundle_stage_metrics,
+            );
 
             if block_engine_processing
                 && (bundle_storage.unprocessed_bundles_len() > 0
@@ -385,7 +412,7 @@ impl BundleStage {
                 break;
             }
             if !block_engine_processing {
-                bundle_storage.clear();
+                bundle_stage_metrics.num_bundles_cleared += bundle_storage.clear() as u64;
             }
             let elapsed = start.elapsed();
 
@@ -400,17 +427,20 @@ impl BundleStage {
                 Saturating(bundle_storage.cost_model_buffered_bundles_len() as u64);
 
             bundle_stage_metrics.maybe_report(20);
+            // Also reports a window's tail and tip upkeep that no bundle followed.
+            consume_worker_metrics.maybe_report_and_reset("bundle_stage");
         }
     }
 
     fn block_engine_processing_enabled(
         bam_enabled: &AtomicU8,
         bundle_storage: &mut BundleStorage,
+        bundle_stage_metrics: &mut BundleStageLoopMetrics,
     ) -> bool {
         if bam_enabled.load(Ordering::Acquire) <= BamConnectionState::Connecting as u8 {
             return true;
         }
-        bundle_storage.clear();
+        bundle_stage_metrics.num_bundles_cleared += bundle_storage.clear() as u64;
         let _ = bam_enabled.compare_exchange(
             BamConnectionState::DrainingBlockEngine as u8,
             BamConnectionState::BlockEngineDrained as u8,
@@ -495,7 +525,7 @@ impl BundleStage {
             // BufferedPacketsDecision::Forward means the leader is slot is far away.
             // Bundles aren't forwarded because it breaks atomicity guarantees, so just drop them.
             BufferedPacketsDecision::Forward => {
-                bundle_storage.clear();
+                bundle_stage_metrics.num_bundles_cleared += bundle_storage.clear() as u64;
             }
             // BufferedPacketsDecision::ForwardAndHold | BufferedPacketsDecision::Hold means the validator
             // is approaching the leader slot, hold bundles. Also, bundles aren't forwarded because it breaks
@@ -535,8 +565,15 @@ impl BundleStage {
                     *last_tip_update_slot = bank.slot();
                 }
                 Err(BundleExecutionError::ErrorRetryable) => {
-                    bundle_stage_metrics.tip_programs_error += 1;
-                    error!("tip programs error, not processing bundles");
+                    // Retried every poll until it succeeds, so count and log it once per bank.
+                    if bundle_stage_metrics
+                        .tip_programs_error_bank_id
+                        .replace(bank.bank_id())
+                        != Some(bank.bank_id())
+                    {
+                        bundle_stage_metrics.tip_programs_error += 1;
+                        error!("tip programs error, not processing bundles");
+                    }
                     return;
                 }
                 Err(err) => {
@@ -587,22 +624,27 @@ impl BundleStage {
             let Some(bundle) = bundles.pop_front() else {
                 break;
             };
+            // `process_bundle` defers without executing once the bank completes; not a retry.
+            let deferred = bank.is_complete();
             let result = Self::process_bundle(bank, &bundle, consumer, consume_worker_metrics);
             let _ = bundle_account_locker.unlock_bundle(&bundle.transactions, bank);
             match result {
                 Ok(()) => {
-                    consume_worker_metrics.set_has_data(true);
                     bundle_stage_metrics.bundles_processed += 1;
                     bundle_storage.destroy_bundle(bundle);
                 }
                 Err(BundleExecutionError::ErrorRetryable) => {
+                    if !deferred {
+                        bundle_stage_metrics.bundles_retried += 1;
+                    }
                     bundle_storage.retry_bundle(bundle);
                 }
                 Err(BundleExecutionError::ErrorNonRetryable) => {
+                    bundle_stage_metrics.bundles_failed += 1;
                     bundle_storage.destroy_bundle(bundle);
                 }
             }
-            consume_worker_metrics.maybe_report_and_reset("10000");
+            consume_worker_metrics.maybe_report_and_reset("bundle_stage");
         }
 
         debug_assert!(
@@ -819,6 +861,7 @@ impl BundleStage {
         );
 
         consume_worker_metrics.update_for_consume(&output);
+        consume_worker_metrics.set_has_data(true);
 
         let result = Self::to_bundle_result(&output);
 
@@ -1101,6 +1144,7 @@ mod tests {
                 "slot {slot}"
             );
         }
+        assert_eq!(metrics.num_bundles_cleared.0, 1);
     }
 
     #[test]
@@ -1173,8 +1217,11 @@ mod tests {
             }
             assert_eq!(bundle_storage.unprocessed_bundles_len(), 1);
             assert_eq!(bundle_storage.cost_model_buffered_bundles_len(), 1);
-            let block_engine_processing =
-                BundleStage::block_engine_processing_enabled(&bam_enabled, &mut bundle_storage);
+            let block_engine_processing = BundleStage::block_engine_processing_enabled(
+                &bam_enabled,
+                &mut bundle_storage,
+                &mut BundleStageLoopMetrics::default(),
+            );
             assert!(!block_engine_processing);
 
             // A stream response received during this iteration must also be discarded.
