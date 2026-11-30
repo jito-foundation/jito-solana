@@ -1477,11 +1477,12 @@ mod test {
         let mut pinnable_slice = blockstore.new_pinnable_slice();
         let mut write_batch = blockstore.get_write_batch();
         let mut tick_height = bank.tick_height();
+        // Returns how long this call coalesced, and how many times coalescing hit its deadline.
         let mut process = |message: RecorderMessage, tick_height: u64| {
             working_sender
                 .send((bank.clone(), (message, tick_height)))
                 .unwrap();
-            let start = Instant::now();
+            let before = run.process_shreds_stats;
             run.run(
                 &leader_keypair,
                 &blockstore,
@@ -1492,7 +1493,18 @@ mod test {
                 &shred_sender,
             )
             .unwrap();
-            start.elapsed()
+            // Saturating: finishing an interrupted slot resets the stats.
+            let after = run.process_shreds_stats;
+            (
+                Duration::from_micros(
+                    after
+                        .coalesce_elapsed
+                        .saturating_sub(before.coalesce_elapsed),
+                ),
+                after
+                    .coalesce_exited_rcv_timeout
+                    .saturating_sub(before.coalesce_exited_rcv_timeout),
+            )
         };
 
         process(RecorderMessage::SlotStart, tick_height);
@@ -1505,13 +1517,16 @@ mod test {
         process(RecorderMessage::Marker(marker), tick_height);
 
         // Entries after the marker coalesce on the replacement deadline, not the normal 50 ms.
-        // One wall-clock reading flakes under load, so take the fastest of a few.
+        // Only the coalescing is timed, since slow builds take longer than 50 ms to shred. One
+        // reading flakes under load, so take the fastest of a few.
         let normal = Duration::from_millis(50);
         let mut fastest = Duration::MAX;
         for _ in 0..10 {
             tick_height += 1;
             let tick = create_ticks(1, 0, genesis_config.hash()).pop().unwrap();
-            fastest = fastest.min(process(tick.into(), tick_height));
+            let (coalesced, deadline_exits) = process(tick.into(), tick_height);
+            assert_eq!(deadline_exits, 1);
+            fastest = fastest.min(coalesced);
             if fastest < normal {
                 break;
             }
