@@ -1522,8 +1522,12 @@ mod test {
             setup(DATA_SHREDS_PER_FEC_BLOCK as u64);
         let bank = new_child_bank(&parent_bank, 1);
         let (votor_event_sender, _votor_event_receiver) = bounded(1024);
-        let mut run =
-            StandardBroadcastRun::new(0, votor_event_sender, test_leader_schedule_cache(&bank));
+        let mut run = StandardBroadcastRun::new(
+            0,
+            Arc::new(MigrationStatus::post_migration_status()),
+            votor_event_sender,
+            test_leader_schedule_cache(&bank),
+        );
         let (shred_sender, _shred_receiver) = bounded(1024);
         let (working_sender, working_receiver) = bounded(1024);
         let mut pinnable_slice = blockstore.new_pinnable_slice();
