@@ -71,10 +71,10 @@ impl BundleSigverifyStage {
                         if num_packets_failed_sigverify_in_bundle == 0
                             && sender.send(VerifiedPacketBundle::new(bundle)).is_err()
                         {
+                            // Keep going so the rest of the batch is counted too.
                             warn!("failed to send verified packet bundle");
                             num_bundles_failed_send += 1;
                             num_packets_failed_send += len;
-                            break;
                         } else if num_packets_failed_sigverify_in_bundle > 0 {
                             num_bundles_failed_sigverify += 1;
                             num_packets_failed_sigverify += num_packets_failed_sigverify_in_bundle;

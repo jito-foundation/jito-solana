@@ -24,6 +24,11 @@ pub(crate) trait Scheduler<Tx: TransactionWithMeta> {
     /// by the consume workers.
     fn has_in_flight_transactions(&self) -> bool;
 
+    /// Takes the counts of work this scheduler dropped itself, as (cleared, cleaned).
+    fn take_dropped_counts(&mut self) -> (usize, usize) {
+        (0, 0)
+    }
+
     /// Receive completed batches of transactions without blocking.
     /// Returns (num_transactions, num_retryable_transactions) on success.
     fn receive_completed(

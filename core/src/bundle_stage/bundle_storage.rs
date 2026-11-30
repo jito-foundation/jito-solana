@@ -268,7 +268,8 @@ impl BundleStorage {
         false
     }
 
-    pub fn clear(&mut self) {
+    pub fn clear(&mut self) -> usize {
+        let num_bundles = self.unprocessed_bundles.len() + self.cost_model_buffered_bundles.len();
         for bundle in self.unprocessed_bundles.drain(..) {
             for id in bundle.container_ids.iter() {
                 self.transaction_view_state_container.remove_by_id(*id);
@@ -279,6 +280,7 @@ impl BundleStorage {
                 self.transaction_view_state_container.remove_by_id(*id);
             }
         }
+        num_bundles
     }
 }
 
