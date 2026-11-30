@@ -21,7 +21,7 @@ use {
         },
         bam_dependencies::{BamConnectionState, BamDependencies, BamOutboundMessage},
         bam_discovery::BamDiscovery,
-        proxy::block_engine_stage::BlockBuilderFeeInfo,
+        proxy::{block_engine_stage::BlockBuilderFeeInfo, error_chain},
     },
     arc_swap::ArcSwap,
     jito_protos::proto::{
@@ -43,6 +43,31 @@ const RUNTIME_SHUTDOWN_TIMEOUT: std::time::Duration = std::time::Duration::from_
 
 const STALE_ATTEMPT_POLL_INTERVAL: std::time::Duration = std::time::Duration::from_millis(10);
 
+/// Reports a failed connect when its node or error changes, else at most once a minute.
+#[derive(Default)]
+struct ConnectFailures {
+    last: Option<(String, String, std::time::Instant)>,
+    attempts: u64,
+}
+
+impl ConnectFailures {
+    fn record(&mut self, url: &str, error: String) {
+        let last = self.last.as_ref().filter(|(last_url, ..)| last_url == url);
+        self.attempts = if last.is_some() { self.attempts + 1 } else { 1 };
+        if last.is_some_and(|(_, e, at)| *e == error && at.elapsed().as_secs() < 60) {
+            return;
+        }
+        datapoint_warn!(
+            "bam_manager-connection",
+            "event" => "connect_failed",
+            ("url", url, String),
+            ("error", error.as_str(), String),
+            ("attempts", self.attempts, i64),
+        );
+        self.last = Some((url.to_string(), error, std::time::Instant::now()));
+    }
+}
+
 pub struct BamConnectionIdentityUpdater {
     bam_url: Arc<ArcSwap<Option<String>>>,
     new_identity: Arc<ArcSwap<Option<Pubkey>>>,
@@ -51,19 +76,19 @@ pub struct BamConnectionIdentityUpdater {
 
 impl NotifyKeyUpdate for BamConnectionIdentityUpdater {
     fn update_key(&self, key: &solana_keypair::Keypair) -> Result<(), Box<dyn core::error::Error>> {
-        let disconnect_url = self.bam_url.load();
-
-        datapoint_warn!(
-            "bam-manager_identity-changed",
-            ("count", 1, i64),
-            ("identity_changed_to", key.pubkey().to_string(), String),
-            ("bam_url", format!("{disconnect_url:?}"), String)
-        );
-        warn!(
-            "BAM Manager: validator identity changed! Reconnecting to BAM at url \
-             {disconnect_url:?} from new identity {}",
-            key.pubkey(),
-        );
+        if let Some(disconnect_url) = self.bam_url.load().as_deref() {
+            datapoint_warn!(
+                "bam-manager_identity-changed",
+                ("count", 1, i64),
+                ("identity_changed_to", key.pubkey().to_string(), String),
+                ("bam_url", disconnect_url, String)
+            );
+            warn!(
+                "BAM Manager: validator identity changed! Reconnecting to BAM at url \
+                 {disconnect_url} from new identity {}",
+                key.pubkey(),
+            );
+        }
         self.new_identity.store(Arc::new(Some(key.pubkey())));
         self.identity_changed_force_reconnect
             .store(true, Ordering::Release);
@@ -139,6 +164,7 @@ impl BamManager {
         let shared_leader_state = poh_recorder.read().unwrap().shared_leader_state();
 
         let mut bam_client_id_set = false;
+        let mut connect_failures = ConnectFailures::default();
 
         while !exit.load(Ordering::Relaxed) {
             let latest_bam_url = bam_url.load_full();
@@ -236,7 +262,9 @@ impl BamManager {
                             continue;
                         }
                         Some(Err(e)) => {
-                            error!("Failed to connect to BAM with url: {url}: {e}");
+                            let error = error_chain(&e);
+                            error!("Failed to connect to BAM with url: {url}: {error}");
+                            connect_failures.record(url, error);
                             Self::set_bam_disconnected(&dependencies);
                             std::thread::sleep(WAIT_TO_RECONNECT_DURATION);
                             continue;
@@ -254,17 +282,21 @@ impl BamManager {
                     if !healthy || should_stop() {
                         drop(selection);
                         Self::set_bam_disconnected(&dependencies);
-                        outbound_receiver = Some(runtime.block_on(connection.shutdown()));
+                        let (receiver, exit_reason) = runtime.block_on(connection.shutdown());
+                        outbound_receiver = Some(receiver);
                         if exit.load(Ordering::Relaxed) {
                             info!("Validator exiting, abandoning BAM connection attempt to {url}");
                         } else if should_stop() {
                             info!("BAM URL changed while waiting on {url}, abandoning it");
                         } else {
-                            warn!(
-                                "BAM connection not healthy after waiting for \
-                                 {MAX_DURATION_BETWEEN_NODE_HEARTBEATS:?}, disconnecting and will \
-                                 retry",
-                            );
+                            let error = exit_reason.unwrap_or_else(|| {
+                                format!(
+                                    "no heartbeat or builder config after \
+                                     {MAX_DURATION_BETWEEN_NODE_HEARTBEATS:?}"
+                                )
+                            });
+                            warn!("BAM connection to {url} failed: {error}; will retry");
+                            connect_failures.record(url, error);
                             std::thread::sleep(WAIT_TO_RECONNECT_DURATION);
                         }
                         continue;
@@ -287,7 +319,7 @@ impl BamManager {
                     "BAM connection to {} unhealthy, disconnecting",
                     connection.url()
                 );
-                true
+                Some("unhealthy")
             } else if Self::handle_identity_change(
                 &identity_changed,
                 &new_identity,
@@ -295,18 +327,27 @@ impl BamManager {
                 &exit,
                 false,
             ) {
-                true
+                Some("identity_changed")
             } else {
                 if connect_url.as_deref() == Some(connection.url()) {
-                    false
+                    None
                 } else {
                     Self::set_bam_disconnected(&dependencies);
-                    true
+                    Some("url_changed")
                 }
             };
 
-            if disconnect {
-                outbound_receiver = Some(runtime.block_on(connection.shutdown()));
+            if let Some(reason) = disconnect {
+                let url = connection.url().to_string();
+                let (receiver, exit_reason) = runtime.block_on(connection.shutdown());
+                outbound_receiver = Some(receiver);
+                datapoint_warn!(
+                    "bam_manager-connection",
+                    "event" => "disconnected",
+                    ("url", url, String),
+                    ("reason", reason, String),
+                    ("error", exit_reason, Option<String>),
+                );
                 continue;
             }
 
@@ -325,8 +366,9 @@ impl BamManager {
                         "BAM initial builder config could not publish a fee snapshot; falling \
                          back to Block Engine"
                     );
+                    connect_failures.record(connection.url(), "builder_config".to_string());
                     Self::set_bam_disconnected(&dependencies);
-                    outbound_receiver = Some(runtime.block_on(connection.shutdown()));
+                    outbound_receiver = Some(runtime.block_on(connection.shutdown()).0);
                     std::thread::sleep(WAIT_TO_RECONNECT_DURATION);
                     continue;
                 }
@@ -334,6 +376,12 @@ impl BamManager {
                     dependencies
                         .bam_enabled
                         .store(BamConnectionState::Connected as u8, Ordering::Release);
+                    connect_failures = ConnectFailures::default();
+                    datapoint_info!(
+                        "bam_manager-connection",
+                        "event" => "connected",
+                        ("url", connection.url(), String),
+                    );
                 }
             }
             // Send leader state if we are in a leader slot
@@ -642,6 +690,9 @@ impl BamManager {
 
             std::thread::sleep(std::time::Duration::from_millis(100));
         }
+        if exit.load(Ordering::Relaxed) {
+            return false;
+        }
         warn!(
             "BAM: timed out waiting for new identity {requested_identity} to appear in cluster \
              info after {:?}",
@@ -663,6 +714,18 @@ impl BamManager {
 #[cfg(test)]
 mod tests {
     use {super::*, jito_protos::proto::bam_types::BamConfig};
+
+    #[test]
+    fn test_connect_failures_count_per_node() {
+        let mut failures = ConnectFailures::default();
+        failures.record("a", "denied".to_string());
+        failures.record("a", "denied".to_string());
+        assert_eq!(failures.attempts, 2);
+        // A new node with the same error is reported and counted on its own.
+        failures.record("b", "denied".to_string());
+        assert_eq!(failures.attempts, 1);
+        assert_eq!(failures.last.as_ref().unwrap().0, "b");
+    }
 
     #[test]
     fn test_tpu_and_shred_port_bounds() {

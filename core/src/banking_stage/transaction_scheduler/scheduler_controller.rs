@@ -342,10 +342,20 @@ where
                 },
             )?);
             self.update_receiving_metrics(&receiving_stats);
+            let (num_cleared, num_cleaned) = self.scheduler.take_dropped_counts();
+            self.count_metrics.update(|count_metrics| {
+                count_metrics.num_dropped_on_clear += num_cleared;
+                count_metrics.num_dropped_on_clean += num_cleaned;
+            });
             // Report metrics only if there is data.
             // Reset intervals when appropriate, regardless of report.
-            let should_report = self.count_metrics.interval_has_data() && self.scheduling_enabled();
-            let priority_min_max = self.container.get_min_max_priority();
+            // BAM rows report while disconnected too, so disconnect drops show up.
+            let should_report = self.count_metrics.interval_has_data()
+                && (self.bam_controller || self.scheduling_enabled());
+            // BAM container priorities are a FIFO counter, not fees.
+            let priority_min_max = (!self.bam_controller)
+                .then(|| self.container.get_min_max_priority())
+                .flatten();
             self.count_metrics.update(|count_metrics| {
                 count_metrics.update_priority_stats(priority_min_max);
             });
@@ -383,9 +393,15 @@ where
                             BamConnectionState::Disconnected | BamConnectionState::Connecting
                         )
                     {
+                        let (num_drained, start) = (self.container.queue_size(), Instant::now());
                         while let Some(id) = self.container.pop() {
                             self.container.remove_by_id(id.id);
                         }
+                        self.count_metrics
+                            .update(|m| m.num_dropped_on_clear += num_drained);
+                        let clear_time_us = start.elapsed().as_micros() as u64;
+                        self.timing_metrics
+                            .update(|t| t.clear_time_us += clear_time_us);
                     }
                     return Ok(0);
                 }
@@ -1543,6 +1559,23 @@ mod tests {
             consume_work_receiver.try_recv().unwrap().transactions.len(),
             1
         );
+
+        // A disconnect while leader drops queued batches and counts them as cleared.
+        bundle_sender
+            .send(jito_protos::proto::bam_types::MultipleAtomicTxnBatch {
+                batches: vec![transfer_batch(&mint_keypair, &bank, 2)],
+                mss_padding: vec![0; 3072].into(),
+            })
+            .unwrap();
+        controller.receive_and_buffer.wait_for_parsed_batches(1);
+        controller.receive_and_buffer_packets(&decision).unwrap();
+        bam_enabled.store(BamConnectionState::Disconnected as u8, Ordering::Release);
+        let scheduled = controller.process_transactions(&decision, None, &now);
+        assert_eq!(scheduled.unwrap(), 0);
+        assert_eq!(controller.container.queue_size(), 0);
+        controller.count_metrics.update(|count_metrics| {
+            assert_eq!(count_metrics.num_dropped_on_clear.0, 1);
+        });
 
         exit.store(true, Ordering::Relaxed);
     }

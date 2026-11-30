@@ -51,8 +51,9 @@ struct RelayerStageStats {
     num_heartbeats: u64,
 }
 
-impl RelayerStageStats {
-    pub(crate) fn report(&self) {
+impl Drop for RelayerStageStats {
+    // Reports on replacement and when the stream ends, so the last partial interval is kept.
+    fn drop(&mut self) {
         datapoint_info!(
             "relayer_stage-stats",
             ("num_empty_messages", self.num_empty_messages, i64),
@@ -123,8 +124,6 @@ impl RelayerStage {
         packet_tx: agave_wake_channel::Sender<PacketBatch>,
         exit: Arc<AtomicBool>,
     ) {
-        let mut error_count: u64 = 0;
-
         while !exit.load(Ordering::Relaxed) {
             // Wait until a valid config is supplied (either initially or by admin rpc)
             // Use if!/else here to avoid extra CONNECTION_BACKOFF wait on successful termination
@@ -142,8 +141,7 @@ impl RelayerStage {
             .await
             {
                 match e {
-                    // This error is frequent on hot spares, and the parsed string does not work
-                    // with datapoints (incorrect escaping).
+                    // Hot spares hit this on every retry, so it is logged, not reported.
                     ProxyError::AuthenticationPermissionDenied => {
                         warn!(
                             "relayer permission denied. not on leader schedule. ignore if \
@@ -151,10 +149,9 @@ impl RelayerStage {
                         )
                     }
                     e => {
-                        error_count += 1;
                         datapoint_warn!(
                             "relayer_stage-proxy_error",
-                            ("count", error_count, i64),
+                            ("count", 1, i64),
                             ("error", e.to_string(), String),
                         );
                     }
@@ -193,11 +190,7 @@ impl RelayerStage {
         let relayer_channel = timeout(CONNECTION_TIMEOUT, backend_endpoint.connect())
             .await
             .map_err(|_| ProxyError::RelayerConnectionTimeout)?
-            .map_err(|err| {
-                ProxyError::RelayerConnectionError(
-                    crate::proxy::sanitize_status_message_for_influx(&err.to_string()),
-                )
-            })?;
+            .map_err(|err| ProxyError::RelayerConnectionError(crate::proxy::error_chain(&err)))?;
         let relayer_client =
             RelayerClient::with_interceptor(relayer_channel, auth_refresh_state.interceptor());
 
@@ -287,9 +280,6 @@ impl RelayerStage {
         let mut relayer_stats = RelayerStageStats::default();
         let mut metrics_and_auth_tick = interval(METRICS_TICK);
 
-        let mut num_full_refreshes: u64 = 1;
-        let mut num_refresh_access_token: u64 = 0;
-
         let mut heartbeat_check_interval = interval(local_config.expected_heartbeat_interval);
         let mut last_heartbeat_ts = Instant::now();
 
@@ -309,13 +299,12 @@ impl RelayerStage {
                     }
                 }
                 _ = metrics_and_auth_tick.tick() => {
-                    relayer_stats.report();
                     relayer_stats = RelayerStageStats::default();
 
                     auth_refresh_state.validate_identity(cluster_info.id())?;
 
                     if global_config.load().as_ref() != local_config {
-                        return Err(ProxyError::AuthenticationConnectionError("relayer config changed".to_string()));
+                        return Err(ProxyError::RelayerConfigChanged);
                     }
 
                     let (access_token_refreshed, refresh_token_refreshed) = auth_refresh_state
@@ -323,19 +312,17 @@ impl RelayerStage {
                         .await?;
 
                     if access_token_refreshed {
-                        num_refresh_access_token += 1;
                         datapoint_info!(
                             "relayer_stage-refresh_access_token",
                             ("url", &local_config.relayer_url, String),
-                            ("count", num_refresh_access_token, i64),
+                            ("count", 1, i64),
                         );
                     }
                     if refresh_token_refreshed {
-                        num_full_refreshes += 1;
                         datapoint_info!(
                             "relayer_stage-tokens_generated",
                             ("url", &local_config.relayer_url, String),
-                            ("count", num_full_refreshes, i64),
+                            ("count", 1, i64),
                         );
                     }
                 }
