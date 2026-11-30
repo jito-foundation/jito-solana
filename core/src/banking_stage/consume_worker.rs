@@ -122,11 +122,6 @@ impl<Tx: TransactionWithMeta> ConsumeWorker<Tx> {
             return Ok(ProcessingStatus::CouldNotProcess(work));
         };
 
-        self.metrics
-            .count_metrics
-            .num_messages_processed
-            .fetch_add(1, Ordering::Relaxed);
-
         // The scheduler already reserved cost on this exact bank, in scheduling order. Taking
         // the admission out of the work marks the reservation as settled by this worker; work
         // that goes back still carrying one is released by the scheduler.
@@ -136,6 +131,11 @@ impl<Tx: TransactionWithMeta> ConsumeWorker<Tx> {
             // A replacement Bank needs ordered admission again, through the scheduler.
             return self.retry(work).map(|()| ProcessingStatus::Processed);
         }
+
+        self.metrics
+            .count_metrics
+            .num_messages_processed
+            .fetch_add(1, Ordering::Relaxed);
         let admission_results = work.admission.take().map(|(_, results)| results);
         let output = self
             .consumer

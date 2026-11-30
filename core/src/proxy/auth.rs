@@ -1,5 +1,5 @@
 use {
-    crate::proxy::{ProxyError, sanitize_status_message_for_influx},
+    crate::proxy::{ProxyError, error_chain, sanitize_status_message_for_influx},
     arc_swap::ArcSwap,
     chrono::Utc,
     jito_protos::proto::auth::{
@@ -35,13 +35,12 @@ impl AuthRefreshState {
 
     pub(crate) fn validate_identity(&self, identity: Pubkey) -> crate::proxy::Result<()> {
         if identity != self.identity {
-            return Err(ProxyError::AuthenticationConnectionError(
-                "validator identity changed".to_string(),
-            ));
+            return Err(ProxyError::ValidatorIdentityChanged);
         }
         Ok(())
     }
 
+    /// Returns (access token refreshed, tokens regenerated); a regeneration is only the latter.
     pub(crate) async fn maybe_refresh(
         &mut self,
         cluster_info: &ClusterInfo,
@@ -61,25 +60,17 @@ impl AuthRefreshState {
                 generate_auth_tokens(&mut self.auth_client, keypair.as_ref()),
             )
             .await
-            .map_err(|_| ProxyError::MethodTimeout("generate_auth_tokens".to_string()))?
-            .map_err(|e| ProxyError::MethodError {
-                code: tonic::Code::Unknown,
-                message: sanitize_status_message_for_influx(&e.to_string()),
-            })?;
+            .map_err(|_| ProxyError::MethodTimeout("generate_auth_tokens".to_string()))??;
             self.access_token.store(Arc::new(new_access_token));
             self.refresh_token = new_refresh_token;
-            Ok((true, true))
+            Ok((false, true))
         } else if expires_by(&self.access_token.load(), refresh_deadline) {
             let new_access_token = timeout(
                 *connection_timeout,
                 refresh_access_token(&mut self.auth_client, &self.refresh_token),
             )
             .await
-            .map_err(|_| ProxyError::MethodTimeout("refresh_access_token".to_string()))?
-            .map_err(|e| ProxyError::MethodError {
-                code: tonic::Code::Unknown,
-                message: sanitize_status_message_for_influx(&e.to_string()),
-            })?;
+            .map_err(|_| ProxyError::MethodTimeout("refresh_access_token".to_string()))??;
             self.access_token.store(Arc::new(new_access_token));
             Ok((true, false))
         } else {
@@ -124,11 +115,7 @@ pub(crate) async fn auth_client_from_endpoint(
         timeout(*connection_timeout, endpoint.connect())
             .await
             .map_err(|_| ProxyError::AuthenticationConnectionTimeout)?
-            .map_err(|err| {
-                ProxyError::AuthenticationConnectionError(sanitize_status_message_for_influx(
-                    &err.to_string(),
-                ))
-            })?,
+            .map_err(|err| ProxyError::AuthenticationConnectionError(error_chain(&err)))?,
     );
     let (access_token, refresh_token) = timeout(
         *connection_timeout,
