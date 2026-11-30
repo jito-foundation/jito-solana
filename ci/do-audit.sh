@@ -261,7 +261,6 @@ default_cargo_audit_extra_args=(
   # Agave Ok:  Agave never calls `Url::origin` or `url::quirks::origin` (clippy disallows them).
   --ignore RUSTSEC-2026-0592
 
-<<<<<<< HEAD
   # Crate:     quinn-proto
   # Version:   0.11.13
   # Title:     Denial of service in Quinn endpoints
@@ -325,7 +324,7 @@ default_cargo_audit_extra_args=(
   # URL:       https://rustsec.org/advisories/RUSTSEC-2026-0258
   # Solution:  Upgrade to >=0.4.16
   --ignore RUSTSEC-2026-0258
-=======
+
   # Crate:     curve25519-dalek
   # Version:   3.2.0, 4.1.3
   # Title:     Scalar Multiplication Arithmetic Bug in AVX-512 Backend
@@ -337,7 +336,6 @@ default_cargo_audit_extra_args=(
   # nightly toolchain and Agave pins stable. 3.2.0 only builds it with the `simd_backend`
   # feature, which nothing enables.
   --ignore RUSTSEC-2026-0620
->>>>>>> c206f7a187 (ci: Ignore RUSTSEC-2026-0620 in cargo audit (cherry-pick of agave#17153) (#1801))
 
   # Crate:     webpki-roots
   # Version:   0.26.11
@@ -416,6 +414,10 @@ xtask_cargo_audit_extra_args=(
   # Agave Ok:  only octocrab and reqwest use url in xtask, and neither calls `Url::origin`
   # or `url::quirks::origin`. xtask doesn't call them either.
   --ignore RUSTSEC-2026-0592
+
+  # The curve25519-dalek advisory documented above also affects xtask, via octocrab's
+  # jsonwebtoken. Stable builds omit the AVX-512 backend, and xtask never signs JWTs.
+  --ignore RUSTSEC-2026-0620
 )
 
 lock_files="$(git ls-files ':**Cargo.lock')"
