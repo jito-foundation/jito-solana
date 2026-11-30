@@ -394,33 +394,64 @@ mod tests {
         assert_eq!(entry_coalesce_duration(7, None), ENTRY_COALESCE_DURATION);
 
         let (genesis_config, bank0, _bank_forks, tx) = setup_test();
-        let bank1 = Arc::new(Bank::new_from_parent(bank0, SlotLeader::default(), 1));
+        let bank1 = Arc::new(Bank::new_from_parent(
+            bank0.clone(),
+            SlotLeader::default(),
+            1,
+        ));
+        let bank2 = Arc::new(Bank::new_from_parent(bank0, SlotLeader::default(), 2));
         assert!(bank1.max_tick_height() > LAST_TICK_HEIGHT);
         let (s, r) = bounded(1024);
         let entry = Entry::new(&genesis_config.hash(), 1, vec![tx]);
 
-        for replacement_slot in [Some(bank1.slot()), Some(bank1.slot() + 1), None] {
-            s.send((
-                bank1.clone(),
-                (RecorderMessage::Entry(entry.clone()), LAST_TICK_HEIGHT),
-            ))
-            .unwrap();
+        // Queues `entry` once per bank, receives one batch, and returns how long that took.
+        let recv = |banks: &[&Arc<Bank>], replacement_slot: Option<Slot>| -> Duration {
+            for bank in banks {
+                s.send((
+                    Arc::clone(bank),
+                    (RecorderMessage::Entry(entry.clone()), LAST_TICK_HEIGHT),
+                ))
+                .unwrap();
+            }
             let mut stats = ProcessShredsStats::default();
             let start = Instant::now();
             let result = recv_slot_components(&r, &mut None, &mut stats, replacement_slot).unwrap();
             let elapsed = start.elapsed();
 
+            // A new slot drops the interrupted slot's entries.
+            assert_eq!(result.bank.slot(), banks.last().unwrap().slot());
             assert!(matches!(
                 result.item,
                 BroadcastItem::Component(BlockComponent::EntryBatch(ref batch))
                     if batch == std::slice::from_ref(&entry)
             ));
             assert_eq!(stats.coalesce_exited_rcv_timeout, 1);
-            // Lower bound only: an upper bound on wall-clock time flakes under load.
             assert!(
-                elapsed >= entry_coalesce_duration(bank1.slot(), replacement_slot),
+                elapsed >= entry_coalesce_duration(result.bank.slot(), replacement_slot),
                 "{elapsed:?}"
             );
+            elapsed
+        };
+
+        for replacement_slot in [Some(bank1.slot()), Some(bank1.slot() + 1), None] {
+            recv(&[&bank1], replacement_slot);
+        }
+
+        // The replacement slot also finishes before the normal deadline, including when it
+        // interrupts another slot's batch. One wall-clock reading flakes under load, so take the
+        // fastest of a few: with the normal deadline, none gets under it.
+        for (banks, replacement_slot) in [
+            (&[&bank1][..], bank1.slot()),
+            (&[&bank1, &bank2][..], bank2.slot()),
+        ] {
+            let mut fastest = Duration::MAX;
+            for _ in 0..10 {
+                fastest = fastest.min(recv(banks, Some(replacement_slot)));
+                if fastest < ENTRY_COALESCE_DURATION {
+                    break;
+                }
+            }
+            assert!(fastest < ENTRY_COALESCE_DURATION, "{fastest:?}");
         }
     }
 

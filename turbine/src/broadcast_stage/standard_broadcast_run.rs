@@ -1465,6 +1465,62 @@ mod test {
     }
 
     #[test]
+    fn test_run_coalesces_replacement_slot_on_short_deadline() {
+        let (blockstore, genesis_config, _, parent_bank, leader_keypair, _, _bank_forks) =
+            setup(DATA_SHREDS_PER_FEC_BLOCK as u64);
+        let bank = new_child_bank(&parent_bank, 1);
+        let (votor_event_sender, _votor_event_receiver) = bounded(1024);
+        let mut run =
+            StandardBroadcastRun::new(0, votor_event_sender, test_leader_schedule_cache(&bank));
+        let (shred_sender, _shred_receiver) = bounded(1024);
+        let (working_sender, working_receiver) = bounded(1024);
+        let mut pinnable_slice = blockstore.new_pinnable_slice();
+        let mut write_batch = blockstore.get_write_batch();
+        let mut tick_height = bank.tick_height();
+        let mut process = |message: RecorderMessage, tick_height: u64| {
+            working_sender
+                .send((bank.clone(), (message, tick_height)))
+                .unwrap();
+            let start = Instant::now();
+            run.run(
+                &leader_keypair,
+                &blockstore,
+                &mut pinnable_slice,
+                &mut write_batch,
+                &working_receiver,
+                &shred_sender,
+                &shred_sender,
+            )
+            .unwrap();
+            start.elapsed()
+        };
+
+        process(RecorderMessage::SlotStart, tick_height);
+        let marker = VersionedBlockMarker::from_update_parent(
+            solana_entry::block_component::UpdateParentV1 {
+                new_parent_slot: parent_bank.slot(),
+                new_parent_block_id: parent_bank.block_id().unwrap(),
+            },
+        );
+        process(RecorderMessage::Marker(marker), tick_height);
+
+        // Entries after the marker coalesce on the replacement deadline, not the normal 50 ms.
+        // One wall-clock reading flakes under load, so take the fastest of a few.
+        let normal = Duration::from_millis(50);
+        let mut fastest = Duration::MAX;
+        for _ in 0..10 {
+            tick_height += 1;
+            let tick = create_ticks(1, 0, genesis_config.hash()).pop().unwrap();
+            fastest = fastest.min(process(tick.into(), tick_height));
+            if fastest < normal {
+                break;
+            }
+        }
+        assert!(fastest < normal, "{fastest:?}");
+        assert_eq!(run.replacement_slot, Some(bank.slot()));
+    }
+
+    #[test]
     fn test_update_shred_limits_from_bank() {
         assert_eq!(
             broadcast_shred_limits_for_slot_time_features(std::iter::empty()),
