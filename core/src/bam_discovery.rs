@@ -326,7 +326,7 @@ impl BamDiscovery {
                 datapoint_warn!(
                     "bam_discovery-fetch_failed",
                     ("registry_url", registry_url, String),
-                    ("err", err.to_string(), String),
+                    ("err", crate::proxy::error_chain(&err), String),
                 );
                 return None;
             }
@@ -338,13 +338,13 @@ impl BamDiscovery {
             return None;
         }
 
-        let age_secs = served.generated_at.map_or(-1, |generated_at| {
-            Utc::now().signed_duration_since(generated_at).num_seconds()
-        });
+        let age_secs = served
+            .generated_at
+            .map(|generated_at| Utc::now().signed_duration_since(generated_at).num_seconds());
         datapoint_info!(
             "bam_discovery-node_list",
             ("nodes", served.nodes.len() as i64, i64),
-            ("age_s", age_secs, i64),
+            ("age_s", age_secs, Option<i64>),
         );
 
         Some(served)

@@ -38,7 +38,7 @@ use {
 pub struct BamConnection {
     config: Arc<Mutex<Option<ConfigResponse>>>,
     config_version: Arc<AtomicU64>,
-    connection_task: tokio::task::JoinHandle<mpsc::Receiver<BamOutboundMessage>>,
+    connection_task: tokio::task::JoinHandle<(mpsc::Receiver<BamOutboundMessage>, Option<String>)>,
     is_healthy: Arc<AtomicBool>,
     url: String,
     connection_exit: Arc<AtomicBool>,
@@ -135,7 +135,7 @@ impl BamConnection {
         cluster_info: Arc<ClusterInfo>,
         is_healthy: Arc<AtomicBool>,
         mut outbound_receiver: mpsc::Receiver<BamOutboundMessage>,
-    ) -> mpsc::Receiver<BamOutboundMessage> {
+    ) -> (mpsc::Receiver<BamOutboundMessage>, Option<String>) {
         let mut metrics = BamConnectionMetrics::default();
         let mut last_heartbeat = None;
         let mut heartbeat_interval = interval(VALIDATOR_HEARTBEAT_INTERVAL);
@@ -144,12 +144,15 @@ impl BamConnection {
         health_check_interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         let mut metrics_report_interval = interval(METRICS_REPORT_INTERVAL);
         metrics_report_interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        metrics_report_interval.reset(); // No tick at start; the loop's end reports short connections.
 
         // Create auth proof
-        let Some(auth_proof) = Self::prepare_auth_proof(&mut validator_client, cluster_info).await
-        else {
-            error!("Failed to prepare auth response");
-            return outbound_receiver;
+        let auth_proof = match Self::prepare_auth_proof(&mut validator_client, cluster_info).await {
+            Ok(auth_proof) => auth_proof,
+            Err(e) => {
+                error!("Failed to prepare auth response: {e}");
+                return (outbound_receiver, Some(e));
+            }
         };
 
         // Send it as first message
@@ -162,26 +165,24 @@ impl BamConnection {
             .is_err()
         {
             error!("Outbound sender channel closed before sending initial auth proof message");
-            return outbound_receiver;
+            return (outbound_receiver, Some("auth proof send failed".into()));
         }
 
         let mut post_auth_client =
             Some(validator_client.max_decoding_message_size(MAX_BUILDER_CONFIG_RESPONSE_BYTES));
         let mut refresh_config_exit_sender: Option<oneshot::Sender<()>> = None;
         let mut refresh_config_task = None;
+        let mut exit_reason = None;
 
         while !connection_exit.load(Relaxed) {
             tokio::select! {
                 _ = heartbeat_interval.tick() => {
-                    let _ = outbound_sender.try_send(v0_to_versioned_proto(SchedulerMessageV0 {
-                        msg: Some(Msg::HeartBeat(ValidatorHeartBeat {
-                            time_sent_microseconds: u64::try_from(SystemTime::now()
-                                .duration_since(SystemTime::UNIX_EPOCH)
-                                .unwrap_or_default()
-                                .as_micros()).unwrap_or_default(),
-                        })),
-                    }));
-                    metrics.heartbeat_sent += 1;
+                    metrics.heartbeat_sent += u64::from(Self::send_outbound(&outbound_sender, &mut metrics, Msg::HeartBeat(ValidatorHeartBeat {
+                        time_sent_microseconds: u64::try_from(SystemTime::now()
+                            .duration_since(SystemTime::UNIX_EPOCH)
+                            .unwrap_or_default()
+                            .as_micros()).unwrap_or_default(),
+                    })));
                 }
                 _ = health_check_interval.tick() => {
                     is_healthy.store(
@@ -190,23 +191,26 @@ impl BamConnection {
                     );
                 }
                 _ = metrics_report_interval.tick() => {
-                    metrics.report(is_healthy.load(Relaxed));
+                    metrics.report(is_healthy.load(Relaxed), outbound_receiver.len());
                 }
                 inbound = inbound_stream.message() => {
                     let inbound = match inbound {
                         Ok(Some(msg)) => msg,
                         Ok(None) => {
                             error!("Inbound stream closed");
+                            exit_reason = Some("inbound stream closed".to_string());
                             break;
                         }
                         Err(e) => {
                             error!("Failed to receive message from inbound stream: {e:?}");
+                            exit_reason = Some(format!("inbound stream: {:?}: {}", e.code(), e.message()));
                             break;
                         }
                     };
 
                     let Some(VersionedMsg::V0(inbound)) = inbound.versioned_msg else {
                         error!("Received unsupported versioned message: {inbound:?}");
+                        exit_reason = Some("unsupported versioned message".to_string());
                         break;
                     };
 
@@ -272,6 +276,7 @@ impl BamConnection {
                 outbound = outbound_receiver.recv(), if post_auth_client.is_none() => {
                     let Some(outbound) = outbound else {
                         error!("BAM outbound channel closed");
+                        exit_reason = Some("outbound channel closed".to_string());
                         break;
                     };
                     let leader_state_to_send = match outbound {
@@ -294,19 +299,20 @@ impl BamConnection {
                                 }
                             }
 
-                            metrics.bundleresult_sent += results.len() as u64;
-                            Self::send_outbound(
+                            let num_results = results.len() as u64;
+                            if Self::send_outbound(
                                 &outbound_sender,
                                 &mut metrics,
                                 Msg::MultipleAtomicTxnBatchResult(MultipleAtomicTxnBatchResult { results }),
-                            );
+                            ) {
+                                metrics.bundleresult_sent += num_results;
+                            }
                             leader_state_to_send
                         }
                     };
 
                     if let Some(leader_state) = leader_state_to_send {
-                        metrics.leaderstate_sent += 1;
-                        Self::send_outbound(&outbound_sender, &mut metrics, Msg::LeaderState(leader_state));
+                        metrics.leaderstate_sent += u64::from(Self::send_outbound(&outbound_sender, &mut metrics, Msg::LeaderState(leader_state)));
                     }
 
                 }
@@ -314,6 +320,7 @@ impl BamConnection {
         }
         connection_exit.store(true, Relaxed);
         is_healthy.store(false, Relaxed);
+        metrics.report(false, outbound_receiver.len());
 
         drop(refresh_config_exit_sender.take());
 
@@ -336,7 +343,7 @@ impl BamConnection {
             }
         }
 
-        outbound_receiver
+        (outbound_receiver, exit_reason)
     }
 
     #[inline]
@@ -344,16 +351,17 @@ impl BamConnection {
         outbound_sender: &mpsc::Sender<SchedulerMessage>,
         metrics: &mut BamConnectionMetrics,
         msg: Msg,
-    ) {
+    ) -> bool {
         let outbound = SchedulerMessageV0 { msg: Some(msg) };
-        if outbound_sender
+        let sent = outbound_sender
             .try_send(v0_to_versioned_proto(outbound))
-            .is_err()
-        {
-            metrics.outbound_fail += 1;
-        } else {
+            .is_ok();
+        if sent {
             metrics.outbound_sent += 1;
+        } else {
+            metrics.outbound_fail += 1;
         }
+        sent
     }
 
     pub fn is_healthy(&self) -> bool {
@@ -378,19 +386,20 @@ impl BamConnection {
         false
     }
 
-    pub async fn shutdown(mut self) -> mpsc::Receiver<BamOutboundMessage> {
+    /// Returns the outbound receiver and why the connection task ended, if it ended on its own.
+    pub async fn shutdown(mut self) -> (mpsc::Receiver<BamOutboundMessage>, Option<String>) {
         self.is_healthy.store(false, Relaxed);
         self.connection_exit.store(true, Relaxed);
 
         let shutdown_start = Instant::now();
-        let outbound_receiver = (&mut self.connection_task)
+        let result = (&mut self.connection_task)
             .await
             .expect("BAM connection task should return outbound receiver");
         let shutdown_duration = shutdown_start.elapsed();
         if shutdown_duration > CONNECTION_TASK_DROP_GRACE {
             info!("BAM connection task shutdown took {shutdown_duration:?}");
         }
-        outbound_receiver
+        result
     }
 
     pub fn get_latest_config_if_changed(
@@ -418,7 +427,7 @@ impl BamConnection {
     async fn prepare_auth_proof(
         validator_client: &mut BamNodeApiClient<tonic::transport::channel::Channel>,
         cluster_info: Arc<ClusterInfo>,
-    ) -> Option<AuthProof> {
+    ) -> Result<AuthProof, String> {
         let request = tonic::Request::new(AuthChallengeRequest {});
         let resp = match timeout(
             NETWORK_REQUEST_TIMEOUT,
@@ -427,14 +436,8 @@ impl BamConnection {
         .await
         {
             Ok(Ok(resp)) => resp,
-            Ok(Err(e)) => {
-                error!("Failed to get auth challenge: {e:?}");
-                return None;
-            }
-            Err(_) => {
-                error!("Timed out getting auth challenge");
-                return None;
-            }
+            Ok(Err(e)) => return Err(format!("auth challenge: {:?}: {}", e.code(), e.message())),
+            Err(_) => return Err("auth challenge timed out".to_string()),
         };
 
         let resp = resp.into_inner();
@@ -445,10 +448,10 @@ impl BamConnection {
         let signature = cluster_info
             .keypair()
             .try_sign_message(&to_sign)
-            .ok()?
+            .map_err(|e| format!("auth challenge signing: {e}"))?
             .to_string();
 
-        Some(AuthProof {
+        Ok(AuthProof {
             challenge_to_sign,
             validator_pubkey: cluster_info.keypair().pubkey().to_string(),
             signature,
@@ -485,7 +488,7 @@ struct BamConnectionMetrics {
 }
 
 impl BamConnectionMetrics {
-    fn report(&mut self, connection_healthy: bool) {
+    fn report(&mut self, connection_healthy: bool, outbound_queue_len: usize) {
         datapoint_info!(
             "bam_connection-metrics",
             ("bundle_received", self.bundle_received, i64),
@@ -505,7 +508,8 @@ impl BamConnectionMetrics {
             ("bundleresult_sent", self.bundleresult_sent, i64),
             ("heartbeat_sent", self.heartbeat_sent, i64),
             ("outbound_sent", self.outbound_sent, i64),
-            ("outbound_fail", self.outbound_fail, i64)
+            ("outbound_fail", self.outbound_fail, i64),
+            ("outbound_queue_len", outbound_queue_len, i64),
         );
         self.bundle_received = 0;
         self.bundle_forward_to_scheduler_fail = 0;
@@ -520,10 +524,11 @@ impl BamConnectionMetrics {
 
 #[derive(Error, Debug)]
 pub enum TryInitError {
-    #[error("Failed to connect to endpoint: {0}")]
+    // Messages leave out the source; report with `error_chain` to keep it.
+    #[error("Failed to connect to endpoint")]
     EndpointConnectError(#[from] tonic::transport::Error),
-    #[error("Connection attempt timed out: {0}")]
+    #[error("Connection attempt timed out")]
     ConnectionTimeout(#[from] tokio::time::error::Elapsed),
-    #[error("Failed to start stream: {0}")]
+    #[error("Failed to start stream")]
     StreamStartError(#[from] tonic::Status),
 }

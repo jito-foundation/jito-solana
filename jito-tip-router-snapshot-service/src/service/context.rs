@@ -86,6 +86,11 @@ impl TipRouterSnapshotServiceContext {
         match artifact_store.publish_candidate(winner) {
             Ok(()) => {
                 info!("published tip-router snapshot winner {winner}");
+                solana_metrics::datapoint_info!(
+                    "tip_router_snapshot_service-published",
+                    ("epoch", winner.epoch as i64, i64),
+                    ("slot", winner.slot as i64, i64),
+                );
                 self.publication_state.record_winner_published(winner);
             }
             Err(ArtifactStoreError::PublishError(PublishError::AlreadyPublished { path })) => {

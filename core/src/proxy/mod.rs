@@ -63,6 +63,12 @@ pub enum ProxyError {
     #[error("BlockEngineConfigChanged")]
     BlockEngineConfigChanged,
 
+    #[error("RelayerConfigChanged")]
+    RelayerConfigChanged,
+
+    #[error("ValidatorIdentityChanged")]
+    ValidatorIdentityChanged,
+
     #[error("BamEnabled")]
     BamEnabled,
 
@@ -98,6 +104,25 @@ pub enum ProxyError {
 
     #[error("MethodError: code={code}, message={message}")]
     MethodError { code: tonic::Code, message: String },
+}
+
+/// An error and its sources; tonic's transport error alone prints only "transport error".
+pub(crate) fn error_chain(err: &dyn std::error::Error) -> String {
+    let mut out = err.to_string();
+    let mut source = err.source();
+    while let Some(err) = source {
+        // A Status prints its own sources and metadata; its code and message say enough.
+        if let Some(status) = err.downcast_ref::<tonic::Status>() {
+            return format!("{out}: {:?}: {}", status.code(), status.message());
+        }
+        // tonic's ConnectError prints its inner error, which is also its source.
+        let text = err.to_string();
+        if !out.ends_with(&text) {
+            out = format!("{out}: {text}");
+        }
+        source = err.source();
+    }
+    out
 }
 
 const SANITIZED_MESSAGE_LIMIT: usize = 128;
@@ -144,5 +169,16 @@ mod tests {
         let input = r#"Relayer is unhealthy!!! @@@ Please "try" \again\ when {it's} [healthy]."#;
         let expected = "Relayer is unhealthy  Please try again when its healthy";
         assert_eq!(sanitize_status_message_for_influx(input), expected);
+    }
+
+    #[test]
+    fn test_error_chain_takes_status_code_and_message() {
+        let err = crate::bam_connection::TryInitError::from(tonic::Status::permission_denied(
+            "Validator is not on the leader schedule",
+        ));
+        assert_eq!(
+            error_chain(&err),
+            "Failed to start stream: PermissionDenied: Validator is not on the leader schedule"
+        );
     }
 }

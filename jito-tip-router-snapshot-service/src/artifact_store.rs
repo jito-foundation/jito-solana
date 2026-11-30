@@ -140,13 +140,13 @@ pub(crate) enum ArtifactStoreError {
     #[error("unavailable directory: {}", path.display())]
     DirectoryUnavailable { path: PathBuf, source: io::Error },
 
-    #[error("artifact store io error")]
+    #[error("artifact store io error: {0}")]
     Io(#[from] io::Error),
 
-    #[error("stake_meta serialization error")]
+    #[error("stake_meta serialization error: {0}")]
     Serialiazation(#[from] serde_json::Error),
 
-    #[error("error publish artiifact")]
+    #[error(transparent)]
     PublishError(#[from] PublishError),
 
     #[error("failed to clean up candidate artifacts for epoch {epoch}: {source}")]
