@@ -44,6 +44,9 @@ pub struct StandardBroadcastRun {
     // Parent slot and block id committed into the double-merkle block id. This
     // can change after an UpdateParent marker.
     parent_for_double_merkle: Block,
+    // Slot of the last UpdateParent marker broadcast. Its replacement bank's entries coalesce on a
+    // short deadline, so replicas can replay its held work promptly.
+    replacement_slot: Option<Slot>,
     chained_merkle_root: Hash,
     carryover_message: Option<WorkingBankMessage>,
     double_merkle_leaves: Vec<Hash>,
@@ -93,6 +96,7 @@ impl StandardBroadcastRun {
                 slot: Slot::MAX,
                 block_id: BlockId::default(),
             },
+            replacement_slot: None,
             chained_merkle_root: Hash::default(),
             double_merkle_leaves: vec![],
             carryover_message: None,
@@ -300,6 +304,7 @@ impl StandardBroadcastRun {
             },
         };
         self.parent_for_double_merkle = parent_for_double_merkle;
+        self.replacement_slot = Some(self.slot);
     }
 
     /// Leaf that binds the current replay parent into the double-merkle block id.
@@ -691,6 +696,7 @@ impl BroadcastRun for StandardBroadcastRun {
             receiver,
             &mut self.carryover_message,
             &mut process_stats,
+            self.replacement_slot,
         )?;
         // TODO: Confirm that last chunk of coding shreds
         // will not be lost or delayed for too long.
@@ -1511,6 +1517,77 @@ mod test {
     }
 
     #[test]
+    fn test_run_coalesces_replacement_slot_on_short_deadline() {
+        let (blockstore, genesis_config, _, parent_bank, leader_keypair, _, _bank_forks) =
+            setup(DATA_SHREDS_PER_FEC_BLOCK as u64);
+        let bank = new_child_bank(&parent_bank, 1);
+        let (votor_event_sender, _votor_event_receiver) = bounded(1024);
+        let mut run =
+            StandardBroadcastRun::new(0, votor_event_sender, test_leader_schedule_cache(&bank));
+        let (shred_sender, _shred_receiver) = bounded(1024);
+        let (working_sender, working_receiver) = bounded(1024);
+        let mut pinnable_slice = blockstore.new_pinnable_slice();
+        let mut write_batch = blockstore.get_write_batch();
+        let mut tick_height = bank.tick_height();
+        // Returns how long this call coalesced, and how many times coalescing hit its deadline.
+        let mut process = |message: RecorderMessage, tick_height: u64| {
+            working_sender
+                .send((bank.clone(), (message, tick_height)))
+                .unwrap();
+            let before = run.process_shreds_stats;
+            run.run(
+                &leader_keypair,
+                &blockstore,
+                &mut pinnable_slice,
+                &mut write_batch,
+                &working_receiver,
+                &shred_sender,
+                &shred_sender,
+            )
+            .unwrap();
+            // Saturating: finishing an interrupted slot resets the stats.
+            let after = run.process_shreds_stats;
+            (
+                Duration::from_micros(
+                    after
+                        .coalesce_elapsed
+                        .saturating_sub(before.coalesce_elapsed),
+                ),
+                after
+                    .coalesce_exited_rcv_timeout
+                    .saturating_sub(before.coalesce_exited_rcv_timeout),
+            )
+        };
+
+        process(RecorderMessage::SlotStart, tick_height);
+        let marker = VersionedBlockMarker::from_update_parent(
+            solana_entry::block_component::UpdateParentV1 {
+                new_parent_slot: parent_bank.slot(),
+                new_parent_block_id: parent_bank.block_id().unwrap(),
+            },
+        );
+        process(RecorderMessage::Marker(marker), tick_height);
+
+        // Entries after the marker coalesce on the replacement deadline, not the normal 50 ms.
+        // Only the coalescing is timed, since slow builds take longer than 50 ms to shred. One
+        // reading flakes under load, so take the fastest of a few.
+        let normal = Duration::from_millis(50);
+        let mut fastest = Duration::MAX;
+        for _ in 0..10 {
+            tick_height += 1;
+            let tick = create_ticks(1, 0, genesis_config.hash()).pop().unwrap();
+            let (coalesced, deadline_exits) = process(tick.into(), tick_height);
+            assert_eq!(deadline_exits, 1);
+            fastest = fastest.min(coalesced);
+            if fastest < normal {
+                break;
+            }
+        }
+        assert!(fastest < normal, "{fastest:?}");
+        assert_eq!(run.replacement_slot, Some(bank.slot()));
+    }
+
+    #[test]
     fn test_update_shred_limits_from_bank() {
         assert_eq!(
             broadcast_shred_limits_for_slot_time_features(std::iter::empty()),
@@ -1614,7 +1691,9 @@ mod test {
                 .all(|shred| shred.parent().unwrap() == 10)
         );
 
+        assert_eq!(bs.replacement_slot, None);
         bs.maybe_update_parent_from_component(&component);
+        assert_eq!(bs.replacement_slot, Some(12));
         assert_eq!(bs.parent, 10);
         assert_eq!(bs.parent_block_id, original_parent_block_id);
         assert_eq!(
