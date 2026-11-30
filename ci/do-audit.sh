@@ -73,6 +73,18 @@ default_cargo_audit_extra_args=(
   # fixed release. Agave never calls `Url::origin` or `url::quirks::origin` (clippy disallows them).
   --ignore RUSTSEC-2026-0592
 
+  # Crate:     curve25519-dalek
+  # Version:   3.2.0, 4.1.3
+  # Title:     Scalar Multiplication Arithmetic Bug in AVX-512 Backend
+  # Date:      2026-11-29
+  # ID:        RUSTSEC-2026-0620
+  # URL:       https://rustsec.org/advisories/RUSTSEC-2026-0620
+  # Solution:  Upgrade to >=5.1.0
+  # Agave Ok:  Agave builds do not compile the AVX-512 backend. 4.1.3 only builds it on a
+  # nightly toolchain and Agave pins stable. 3.2.0 only builds it with the `simd_backend`
+  # feature, which nothing enables.
+  --ignore RUSTSEC-2026-0620
+
   # Crate:     webpki-roots
   # Version:   0.26.11
   # Title:     Bundled root certificates allow trust in distrusted emSign intermediates
