@@ -157,10 +157,8 @@ impl RegistryFollower {
         // BamManager goes live under this lock, so it cannot go live between this read and a
         // publish below.
         let _selection = selection_lock.lock().unwrap();
-        self.stalled_since = BamDiscovery::stall_since(
-            BamDiscovery::connection_state(bam_enabled),
-            self.stalled_since,
-        );
+        let state = BamDiscovery::connection_state(bam_enabled);
+        self.stalled_since = BamDiscovery::stall_since(state, self.stalled_since);
         let stuck = self.stalled_since.elapsed() >= CONNECT_GRACE;
 
         // A node can answer the probe and still refuse the scheduler stream.
@@ -172,7 +170,7 @@ impl RegistryFollower {
             }
         }
 
-        if (stuck || BamDiscovery::needs_pick(current_url.as_deref(), &self.registry_nodes))
+        if (stuck || BamDiscovery::needs_pick(state, current_url.as_deref(), &self.registry_nodes))
             && let Some(node) = self.ranked.get(self.cursor)
             && BamDiscovery::publish(bam_url, node)
         {
@@ -274,9 +272,20 @@ impl BamDiscovery {
     }
 
     // Checks the registry's list rather than the ranking, since a node that missed a probe is
-    // still listed.
-    fn needs_pick(current_url: Option<&str>, nodes: &[ServedNode]) -> bool {
-        !current_url.is_some_and(|url| nodes.iter().any(|node| node.url() == url))
+    // still listed. A node leaves the list once it stops accepting (unhealthy, maintenance,
+    // shutdown), but keeps live sessions through the validator's leader slots, so keep a live
+    // pick until the session ends. This relies on the node closing each session outside the
+    // leader window (maintenance at most 10 minutes); a node that keeps a session open after it
+    // is delisted keeps this validator.
+    fn needs_pick(
+        state: BamConnectionState,
+        current_url: Option<&str>,
+        nodes: &[ServedNode],
+    ) -> bool {
+        match current_url {
+            None => true,
+            Some(url) => !Self::is_live(state) && !nodes.iter().any(|node| node.url() == url),
+        }
     }
 
     // A rebuilt ranking must publish its best node before advancing the cursor.
@@ -573,12 +582,24 @@ mod tests {
         assert_eq!(BamDiscovery::is_usable(&node), usable);
     }
 
-    #[test_case(Some("https://203.0.113.9:50056"), true ; "test_needs_pick_once_the_registry_drops_the_current_pick")]
-    #[test_case(Some("https://203.0.113.1:50056"), false ; "test_no_pick_while_the_current_one_is_served")]
-    #[test_case(None, true ; "test_needs_pick_when_nothing_is_published")]
-    fn test_needs_pick(current_url: Option<&str>, expected: bool) {
+    const DROPPED: Option<&str> = Some("https://203.0.113.9:50056");
+    const SERVED: Option<&str> = Some("https://203.0.113.1:50056");
+
+    #[test_case(BamConnectionState::Disconnected, DROPPED, true ; "disconnected re-picks a dropped node")]
+    #[test_case(BamConnectionState::Connecting, DROPPED, true ; "connecting re-picks a dropped node")]
+    #[test_case(BamConnectionState::DrainingBlockEngine, DROPPED, false ; "draining keeps a dropped node")]
+    #[test_case(BamConnectionState::BlockEngineDrained, DROPPED, false ; "drained keeps a dropped node")]
+    #[test_case(BamConnectionState::Connected, DROPPED, false ; "connected keeps a dropped node")]
+    #[test_case(BamConnectionState::Disconnected, SERVED, false ; "disconnected keeps a served node")]
+    #[test_case(BamConnectionState::Connected, SERVED, false ; "connected keeps a served node")]
+    #[test_case(BamConnectionState::Disconnected, None, true ; "disconnected with nothing published")]
+    #[test_case(BamConnectionState::Connected, None, true ; "connected with nothing published")]
+    fn test_needs_pick(state: BamConnectionState, current_url: Option<&str>, expected: bool) {
         let served = [served_node("203.0.113.1")];
-        assert_eq!(BamDiscovery::needs_pick(current_url, &served), expected);
+        assert_eq!(
+            BamDiscovery::needs_pick(state, current_url, &served),
+            expected
+        );
     }
 
     // BamManager alternates between these states when connection succeeds but the
