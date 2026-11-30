@@ -14,13 +14,8 @@ use {
             decision_maker::BufferedPacketsDecision,
             scheduler_messages::MaxAge,
             transaction_scheduler::{
-<<<<<<< HEAD
                 bam_scheduler::MAX_PACKETS_PER_BUNDLE,
-                bam_utils::convert_txn_error_to_proto,
-=======
-                bam_scheduler::{MAX_PACKETS_PER_BUNDLE, bounded_histogram},
                 bam_utils::{convert_txn_error_to_proto, recover_dependent_nonce_error},
->>>>>>> f4dc183eaa (fix(bam): accept nonce authority rotations within atomic bundles (MEV-12941) (#1791))
                 receive_and_buffer::{
                     DisconnectedError, ReceivingStats, calculate_max_age,
                     contains_blacklisted_account,
@@ -541,29 +536,6 @@ impl BamReceiveAndBuffer {
             if bank_checks_enabled {
                 // Check 4: Ensure valid blockhash and blockhash is not too old
                 let lock_results: [_; 1] = core::array::from_fn(|_| Ok(()));
-<<<<<<< HEAD
-                let ((check_results, _), duration_us) =
-                    measure_us!(working_bank.check_transactions_external(
-                        std::slice::from_ref(&view),
-                        &lock_results,
-                        MAX_PROCESSING_AGE,
-                        false,
-                        &mut TransactionErrorMetrics::default(),
-                    ));
-                metrics.increment_check_transactions_us(duration_us);
-                if let Some(Err(err)) = check_results.first() {
-                    let reason = convert_txn_error_to_proto(err.clone());
-                    stats.num_dropped_on_age += 1;
-                    return (
-                        Err(Reason::TransactionError(
-                            jito_protos::proto::bam_types::TransactionError {
-                                index: index as u32,
-                                reason: reason as i32,
-                            },
-                        )),
-                        stats,
-                    );
-=======
                 let (result, duration_us) = measure_us!({
                     let result = working_bank
                         .check_transactions_external(
@@ -586,16 +558,19 @@ impl BamReceiveAndBuffer {
                         result,
                     )
                 });
-                metrics.check_transactions_us += duration_us;
+                metrics.increment_check_transactions_us(duration_us);
                 if let Err(err) = result {
                     let reason = convert_txn_error_to_proto(err);
-                    if reason == TransactionErrorReason::AlreadyProcessed {
-                        stats.num_dropped_on_already_processed += 1;
-                    } else {
-                        stats.num_dropped_on_age += 1;
-                    }
-                    return (Err(transaction_error(index, reason)), stats);
->>>>>>> f4dc183eaa (fix(bam): accept nonce authority rotations within atomic bundles (MEV-12941) (#1791))
+                    stats.num_dropped_on_age += 1;
+                    return (
+                        Err(Reason::TransactionError(
+                            jito_protos::proto::bam_types::TransactionError {
+                                index: index as u32,
+                                reason: reason as i32,
+                            },
+                        )),
+                        stats,
+                    );
                 }
             }
 
@@ -2404,6 +2379,49 @@ pub(super) mod tests {
             .0;
             assert!(implicit_locks.contains(&programdata));
         }
+    }
+
+    fn transaction_error(index: usize, reason: TransactionErrorReason) -> Reason {
+        Reason::TransactionError(jito_protos::proto::bam_types::TransactionError {
+            index: index as u32,
+            reason: reason as i32,
+        })
+    }
+
+    fn revert_on_error_packet() -> Packet {
+        Packet {
+            meta: Some(jito_protos::proto::bam_types::Meta {
+                flags: Some(jito_protos::proto::bam_types::PacketFlags {
+                    revert_on_error: true,
+                    ..Default::default()
+                }),
+                ..Default::default()
+            }),
+            ..Default::default()
+        }
+    }
+
+    fn parse_single_batch(
+        batch: AtomicTxnBatch,
+        banks: (&Bank, &Bank),
+        blacklisted_accounts: &HashSet<Pubkey>,
+    ) -> (Result<ParsedBatch, Reason>, ReceivingStats) {
+        let mut metrics = BamReceiveAndBufferMetrics::default();
+        let (results, _batch_stats) = run_batch_verify(vec![batch], Slot::MAX, &mut metrics);
+        assert_eq!(results.len(), 1);
+        assert!(results[0].is_ok());
+        let (mut verified_packets, revert_on_error, seq_id, max_schedule_slot) =
+            results.into_iter().next().unwrap().unwrap();
+        BamReceiveAndBuffer::parse_batch(
+            &mut verified_packets,
+            seq_id,
+            revert_on_error,
+            max_schedule_slot,
+            banks,
+            blacklisted_accounts,
+            true,
+            &mut metrics,
+        )
     }
 
     #[test]

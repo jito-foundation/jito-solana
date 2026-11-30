@@ -23,7 +23,7 @@ pub(super) fn recover_dependent_nonce_error<'a, Tx: TransactionWithMeta + 'a>(
     if result != Err(TransactionError::BlockhashNotFound) {
         return result;
     }
-    let Some(nonce_account) = transaction.get_durable_nonce(true) else {
+    let Some(nonce_account) = transaction.get_durable_nonce() else {
         return result;
     };
     if !prior_transactions.any(|prior| writable_accounts(prior).any(|key| key == nonce_account)) {
@@ -233,7 +233,7 @@ pub(in crate::banking_stage) mod tests {
             };
             bank.store_account(
                 &fixture.payer.pubkey(),
-                &AccountSharedData::empty(1_000_000_000_000, &program::id()),
+                &AccountSharedData::new(1_000_000_000_000, 0, &program::id()),
             );
             let account = AccountSharedData::new_data(
                 bank.get_minimum_balance_for_rent_exemption(State::size()),

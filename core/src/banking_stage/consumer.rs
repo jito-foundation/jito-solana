@@ -2044,7 +2044,6 @@ mod tests {
             &transactions,
             &[max_age; 2],
             &ExecutionFlags {
-                simulate: false,
                 drop_on_failure: true,
                 all_or_nothing: true,
             },
