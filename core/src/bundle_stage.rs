@@ -1407,8 +1407,9 @@ mod tests {
             SocketAddrSpace::Unspecified,
         ));
         let (record_sender, mut record_receiver) = record_channels(false);
+        let (replay_vote_sender, _replay_vote_receiver) = unbounded();
         let consumer = BundleConsumer::new(
-            Committer::new(None, None),
+            Committer::new(None, replay_vote_sender, None),
             TransactionRecorder::new(record_sender),
             None,
         );
