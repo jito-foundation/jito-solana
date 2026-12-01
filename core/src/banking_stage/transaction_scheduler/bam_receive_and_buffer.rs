@@ -380,7 +380,6 @@ impl BamReceiveAndBuffer {
         let vote_only = working_bank.vote_only_bank();
         let mut txns_max_age = SmallVec::with_capacity(verified_batch.len());
 
-<<<<<<< HEAD
         if vote_only {
             return (
                 Err(Reason::DeserializationError(
@@ -393,11 +392,7 @@ impl BamReceiveAndBuffer {
             );
         }
 
-        // Checks are taken from receive_and_buffer.rs:
-        // SanitizedTransactionReceiveAndBuffer::buffer_packets
-=======
         // Checks mirror `precheck_transaction` in receive_and_buffer.rs.
->>>>>>> c6a37f993c (refactor: reuse upstream txn sanitize in BAM, stop TPU scheduler spinning (#1789))
         for (index, verified_packet) in verified_batch.iter_mut().enumerate() {
             let Ok((view, is_simple_vote_transaction)) =
                 core::mem::replace(verified_packet, Err(PacketVerificationError::Consumed))
@@ -405,31 +400,8 @@ impl BamReceiveAndBuffer {
                 unreachable!("signature failures are handled before parsing");
             };
 
-<<<<<<< HEAD
-            let Some(view) = RuntimeTransaction::<SanitizedTransactionView<_>>::try_new(
-                view,
-                MessageHash::Compute,
-                Some(is_simple_vote_transaction),
-            )
-            .ok()
-            .filter(|view| !has_short_precompile_data(view)) else {
-                return (
-                    Err(deserialization_error(
-                        index,
-                        DeserializationErrorReason::SanitizeError,
-                    )),
-                    stats,
-                );
-            };
-            let sanitization_end = Instant::now();
-            metrics.sanitization_us += sanitization_end
-                .duration_since(sanitization_start)
-                .as_micros() as u64;
-
-=======
->>>>>>> c6a37f993c (refactor: reuse upstream txn sanitize in BAM, stop TPU scheduler spinning (#1789))
             // Check 0: Reject vote transactions
-            if view.is_simple_vote_transaction() {
+            if is_simple_vote_transaction {
                 stats.num_dropped_on_parsing_and_sanitization += 1;
                 return (
                     Err(deserialization_error(
@@ -445,6 +417,7 @@ impl BamReceiveAndBuffer {
             let (result, duration_us) = measure_us!(translate_sanitized_to_runtime_view(
                 view,
                 root_bank,
+                vote_only,
                 transaction_account_lock_limits,
                 None,
                 false,
