@@ -13,6 +13,9 @@ source ci/rust-version.sh nightly
 channel_info="$(cargo xtask channel-info --json)"
 EDGE_CHANNEL="$(jq -r '.EDGE_CHANNEL' <<<"$channel_info")"
 CHANNEL="$(jq -r '.CHANNEL' <<<"$channel_info")"
+# ci/xtask is its own workspace, so the stable jobs never run its tests.
+# Before RUSTFLAGS changes, it reuses the build channel-info just did.
+_ cargo test --manifest-path ci/xtask/Cargo.toml --workspace
 
 export RUST_BACKTRACE=1
 export RUSTFLAGS="-D warnings -A incomplete_features"
