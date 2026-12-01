@@ -325,6 +325,18 @@ default_cargo_audit_extra_args=(
   # Solution:  Upgrade to >=0.4.16
   --ignore RUSTSEC-2026-0258
 
+  # Crate:     curve25519-dalek
+  # Version:   3.2.0, 4.1.3
+  # Title:     Scalar Multiplication Arithmetic Bug in AVX-512 Backend
+  # Date:      2026-11-29
+  # ID:        RUSTSEC-2026-0620
+  # URL:       https://rustsec.org/advisories/RUSTSEC-2026-0620
+  # Solution:  Upgrade to >=5.1.0
+  # Agave Ok:  Agave builds do not compile the AVX-512 backend. 4.1.3 only builds it on a
+  # nightly toolchain and Agave pins stable. 3.2.0 only builds it with the `simd_backend`
+  # feature, which nothing enables.
+  --ignore RUSTSEC-2026-0620
+
   # Crate:     webpki-roots
   # Version:   0.26.11
   # Title:     Bundled root certificates allow trust in distrusted emSign intermediates
@@ -402,6 +414,17 @@ xtask_cargo_audit_extra_args=(
   # Agave Ok:  only octocrab and reqwest use url in xtask, and neither calls `Url::origin`
   # or `url::quirks::origin`. xtask doesn't call them either.
   --ignore RUSTSEC-2026-0592
+
+  # Crate:     curve25519-dalek
+  # Version:   4.1.3
+  # Title:     Scalar Multiplication Arithmetic Bug in AVX-512 Backend
+  # Date:      2026-11-29
+  # ID:        RUSTSEC-2026-0620
+  # URL:       https://rustsec.org/advisories/RUSTSEC-2026-0620
+  # Solution:  Upgrade to >=5.1.0
+  # Agave Ok:  4.1.3 only builds the AVX-512 backend on a nightly toolchain and
+  # xtask builds on stable.
+  --ignore RUSTSEC-2026-0620
 )
 
 lock_files="$(git ls-files ':**Cargo.lock')"
