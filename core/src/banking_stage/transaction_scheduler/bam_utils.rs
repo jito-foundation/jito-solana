@@ -233,7 +233,7 @@ pub(in crate::banking_stage) mod tests {
             };
             bank.store_account(
                 &fixture.payer.pubkey(),
-                &AccountSharedData::empty(1_000_000_000_000, &program::id()),
+                &AccountSharedData::new_rent_epoch(1_000_000_000_000, 0, &program::id(), u64::MAX),
             );
             let account = AccountSharedData::new_data(
                 bank.get_minimum_balance_for_rent_exemption(State::size()),
