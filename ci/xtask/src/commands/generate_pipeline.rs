@@ -8,6 +8,11 @@ use {
     xtask_shared::buildkite,
 };
 
+/// Extra minutes for steps that run in the CI image: the first job on a
+/// machine that needs a new image waits for ci/docker/ensure-image.sh to build
+/// it (5-7 min on the CI hosts) before the step itself starts.
+const IMAGE_BUILD_MINUTES: i64 = 10;
+
 #[derive(Args)]
 pub struct CommandArgs {
     #[arg(short, long, default_value = "./pipeline.yml")]
@@ -423,7 +428,7 @@ fn default_shellcheck_step() -> buildkite::Step {
         name: String::from("shellcheck"),
         command: String::from("ci/docker-run-default-image.sh ci/shellcheck.sh"),
         agents: Some(queue_agents()),
-        timeout_in_minutes: Some(5),
+        timeout_in_minutes: Some(5 + IMAGE_BUILD_MINUTES),
         ..Default::default()
     })
 }
@@ -456,7 +461,7 @@ fn default_audit_step() -> buildkite::Step {
             String::from("queue"),
             String::from("default"),
         )])),
-        timeout_in_minutes: Some(10),
+        timeout_in_minutes: Some(10 + IMAGE_BUILD_MINUTES),
         ..Default::default()
     })
 }
@@ -612,7 +617,7 @@ fn default_xdp_test_step() -> buildkite::Step {
         name: String::from("xdp-test"),
         command: String::from("ci/docker-run-default-image.sh ci/test-xdp.sh"),
         agents: Some(agents),
-        timeout_in_minutes: Some(10),
+        timeout_in_minutes: Some(10 + IMAGE_BUILD_MINUTES),
         env: Some(HashMap::from([
             (
                 String::from("EXTRA_DOCKER_RUN_ARGS"),
@@ -645,7 +650,7 @@ fn default_shuttle_step() -> buildkite::Step {
         name: String::from("shuttle"),
         command: String::from("ci/docker-run-default-image.sh ci/test-shuttle.sh"),
         agents: Some(queue_agents()),
-        timeout_in_minutes: Some(10),
+        timeout_in_minutes: Some(10 + IMAGE_BUILD_MINUTES),
         ..Default::default()
     })
 }
