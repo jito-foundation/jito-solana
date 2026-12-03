@@ -175,6 +175,8 @@ impl PullRequestPipelineFlags {
                 || file.ends_with("ci/docker-run.sh")
                 || file.ends_with("ci/docker/Dockerfile")
                 || file.ends_with("ci/docker/env.sh")
+                || file.ends_with("ci/docker/build.sh")
+                || file.ends_with("ci/docker/ensure-image.sh")
         });
 
         let rust_changed = changed_files.iter().any(|file| {
