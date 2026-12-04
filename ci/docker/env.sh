@@ -10,7 +10,9 @@ if [[ -z "${rust_stable}" || -z "${rust_nightly}" ]]; then
   exit 1
 fi
 
-export CI_DOCKER_ARG_BASE_IMAGE=ubuntu:22.04
+# Pinned by digest, like the shellcheck image in ci/shellcheck.sh, so a
+# retagged upstream image cannot change what CI builds.
+export CI_DOCKER_ARG_BASE_IMAGE=ubuntu:22.04@sha256:b000e69a50ff940390233025e7a337fb8469b509e2334fa4d018ac30f3e18cdb
 export CI_DOCKER_ARG_RUST_VERSION="${rust_stable}"
 export CI_DOCKER_ARG_RUST_NIGHTLY_VERSION="${rust_nightly}"
 export CI_DOCKER_ARG_SCCACHE_VERSION=v0.9.1
@@ -31,5 +33,10 @@ hash_vars=(
 hash_input=$(IFS="_"; echo "${hash_vars[*]}")
 ci_docker_hash=$(echo -n "${hash_input}" | sha256sum | head -c 8)
 
-CI_DOCKER_SANITIZED_BASE_IMAGE="${CI_DOCKER_ARG_BASE_IMAGE//:/-}"
-export CI_DOCKER_IMAGE="anzaxyz/ci:${CI_DOCKER_SANITIZED_BASE_IMAGE}_rust-${CI_DOCKER_ARG_RUST_VERSION}_${CI_DOCKER_ARG_RUST_NIGHTLY_VERSION}_${ci_docker_hash}"
+CI_DOCKER_SANITIZED_BASE_IMAGE="${CI_DOCKER_ARG_BASE_IMAGE%@*}"
+CI_DOCKER_SANITIZED_BASE_IMAGE="${CI_DOCKER_SANITIZED_BASE_IMAGE//:/-}"
+# Jito CI builds this image on each machine from the Dockerfile here
+# (ci/docker/ensure-image.sh) and never pulls it: anzaxyz/ci, the registry
+# this name came from, served a malicious image in 2026-12. The localhost/
+# prefix makes any pull fail instead of reaching a public registry.
+export CI_DOCKER_IMAGE="localhost/jito-ci:${CI_DOCKER_SANITIZED_BASE_IMAGE}_rust-${CI_DOCKER_ARG_RUST_VERSION}_${CI_DOCKER_ARG_RUST_NIGHTLY_VERSION}_${ci_docker_hash}"
