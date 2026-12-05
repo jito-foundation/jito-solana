@@ -1199,6 +1199,7 @@ dependencies = [
  "solana-account",
  "solana-cluster-type",
  "solana-commitment-config",
+ "solana-epoch-schedule",
  "solana-faucet",
  "solana-feature-gate-interface",
  "solana-fee-calculator",
