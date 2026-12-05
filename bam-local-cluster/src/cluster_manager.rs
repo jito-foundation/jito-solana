@@ -573,8 +573,8 @@ impl BamLocalCluster {
                 &vote_pubkey,
                 0,
                 &vote_pubkey,
-                0,
-                &vote_pubkey,
+                10_000,
+                &node_pubkey,
                 *stake,
             );
             let stake_account = Account::from(create_stake_account(

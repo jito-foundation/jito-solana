@@ -24,6 +24,7 @@ serde_with = { workspace = true }
 solana-account = { workspace = true }
 solana-cluster-type = { workspace = true }
 solana-commitment-config = { workspace = true }
+solana-epoch-schedule = { workspace = true }
 solana-faucet = { workspace = true }
 solana-feature-gate-interface = { workspace = true }
 solana-fee-calculator = { workspace = true }

@@ -5,11 +5,15 @@ use {
     serde::{Deserialize, Serialize},
     solana_account::Account,
     solana_commitment_config::CommitmentConfig,
+    solana_epoch_schedule::{EpochSchedule, MINIMUM_SLOTS_PER_EPOCH},
     solana_feature_gate_interface::{self as feature, Feature},
     solana_genesis_config::GenesisConfig,
     solana_pubkey::Pubkey,
     solana_rpc_client::rpc_client::RpcClient,
-    solana_runtime::genesis_utils::{activate_alpenglow_at_genesis, activate_feature},
+    solana_runtime::{
+        genesis_utils::{activate_alpenglow_at_genesis, activate_feature},
+        leader_schedule_utils::leader_slot_index,
+    },
     std::{collections::BTreeMap, fs, path::Path, str::FromStr},
 };
 
@@ -31,6 +35,8 @@ struct FeatureConfig {
     activate_next_epoch: Vec<String>,
     #[serde(default)]
     activate_at_epoch: BTreeMap<String, u64>,
+    /// Fixed epoch length without warmup, so pending features activate at this slot.
+    slots_per_epoch: Option<u64>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -55,6 +61,7 @@ struct FeatureSnapshot {
 pub struct ResolvedFeatures {
     states: BTreeMap<Pubkey, FeatureState>,
     scheduled: BTreeMap<Pubkey, u64>,
+    slots_per_epoch: Option<u64>,
 }
 
 fn known_id(value: &str) -> Result<Pubkey> {
@@ -126,6 +133,14 @@ impl ResolvedFeatures {
     }
 
     fn resolve(baseline: &FeatureSnapshot, config: &FeatureConfig) -> Result<Self> {
+        if let Some(slots) = config.slots_per_epoch {
+            // Leader windows are aligned to absolute slots, so every epoch must start one.
+            ensure!(
+                slots >= MINIMUM_SLOTS_PER_EPOCH && leader_slot_index(slots) == 0,
+                "slots_per_epoch must be a multiple of 4 (the leader window) and at least \
+                 {MINIMUM_SLOTS_PER_EPOCH}: {slots}"
+            );
+        }
         let mut states = BTreeMap::new();
         let mut scheduled = BTreeMap::new();
         for (ids, state) in [
@@ -191,10 +206,37 @@ impl ResolvedFeatures {
                 FEATURE_NAMES[&id]
             );
         }
-        Ok(Self { states, scheduled })
+        Ok(Self {
+            states,
+            scheduled,
+            slots_per_epoch: config.slots_per_epoch,
+        })
     }
 
     pub fn apply(&self, genesis: &mut GenesisConfig) {
+        use agave_feature_set::{
+            set_lamports_per_byte_to_696 as rent_696, set_lamports_per_byte_to_1322 as rent_1322,
+            set_lamports_per_byte_to_2575 as rent_2575, set_lamports_per_byte_to_5080 as rent_5080,
+            set_lamports_per_byte_to_6333 as rent_6333, set_lamports_per_byte_to_6960 as rent_6960,
+        };
+        if let Some(slots) = self.slots_per_epoch {
+            genesis.epoch_schedule = EpochSchedule::custom(slots, slots, false);
+        }
+        // Rent gates active at genesis run no activation hook, so start at the rent they set, as
+        // the bank's hook would: the SIMD-0438 rollback if active, else the lowest SIMD-0437 step.
+        if let Some((_, lamports_per_byte)) = [
+            (rent_6960::id(), rent_6960::LAMPORTS_PER_BYTE),
+            (rent_696::id(), rent_696::LAMPORTS_PER_BYTE),
+            (rent_1322::id(), rent_1322::LAMPORTS_PER_BYTE),
+            (rent_2575::id(), rent_2575::LAMPORTS_PER_BYTE),
+            (rent_5080::id(), rent_5080::LAMPORTS_PER_BYTE),
+            (rent_6333::id(), rent_6333::LAMPORTS_PER_BYTE),
+        ]
+        .into_iter()
+        .find(|(id, _)| self.states.get(id) == Some(&FeatureState::Active))
+        {
+            genesis.rent.lamports_per_byte = lamports_per_byte;
+        }
         for id in FEATURE_NAMES.keys() {
             genesis.accounts.remove(id);
         }
@@ -255,6 +297,7 @@ mod tests {
             disable: vec![],
             activate_next_epoch: vec![],
             activate_at_epoch: BTreeMap::new(),
+            slots_per_epoch: None,
         }
     }
 
@@ -515,5 +558,47 @@ mod tests {
         assert!(!bank.feature_set.is_active(&id));
         let bank = Bank::new_from_parent(bank.into(), Default::default(), epoch_3);
         assert!(bank.feature_set.is_active(&id));
+    }
+
+    #[test]
+    fn genesis_rent_follows_active_rent_gates() {
+        use agave_feature_set::{
+            set_lamports_per_byte_to_696 as rent_696, set_lamports_per_byte_to_1322 as rent_1322,
+            set_lamports_per_byte_to_2575 as rent_2575, set_lamports_per_byte_to_6960 as rent_6960,
+        };
+        let rent = |disable: &[Pubkey]| {
+            let mut config = config();
+            config.disable = disable.iter().map(Pubkey::to_string).collect();
+            let mut genesis = GenesisConfig::default();
+            ResolvedFeatures::resolve(&baseline(), &config)
+                .unwrap()
+                .apply(&mut genesis);
+            genesis.rent.lamports_per_byte
+        };
+        // 6333 and 5080 active; later steps and the rollback inactive.
+        let mainnet = [
+            rent_2575::id(),
+            rent_1322::id(),
+            rent_696::id(),
+            rent_6960::id(),
+        ];
+        assert_eq!(rent(&mainnet), 5080);
+        assert_eq!(rent(&[rent_6960::id()]), 696);
+        assert_eq!(rent(&[]), 6960);
+    }
+
+    #[test]
+    fn slots_per_epoch_sets_a_fixed_schedule() {
+        let mut config = config();
+        config.slots_per_epoch = Some(1000);
+        let mut genesis = GenesisConfig::default();
+        ResolvedFeatures::resolve(&baseline(), &config)
+            .unwrap()
+            .apply(&mut genesis);
+        assert_eq!(genesis.epoch_schedule.get_first_slot_in_epoch(1), 1000);
+        for slots in [MINIMUM_SLOTS_PER_EPOCH - 4, 1001] {
+            config.slots_per_epoch = Some(slots);
+            assert!(resolve_error(&baseline(), &config).contains("slots_per_epoch"));
+        }
     }
 }
