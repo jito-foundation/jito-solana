@@ -1250,24 +1250,31 @@ mod tests {
         let mint = &genesis_config_info.mint_keypair;
         let (root, _bank_forks) =
             Bank::new_with_bank_forks_for_tests(&genesis_config_info.genesis_config);
-        // A provisional bank and its same-slot replacement.
-        let new_bank = || {
+        // Sad handover: the provisional bank builds on fork p1, its same-slot replacement on root.
+        let new_bank = |parent: &Arc<Bank>, slot| {
             Arc::new(Bank::new_from_parent(
-                root.clone(),
+                parent.clone(),
                 SlotLeader::new_unique(),
-                1,
+                slot,
             ))
         };
-        let (b1, b2) = (new_bank(), new_bank());
+        let p1 = new_bank(&root, 1);
+        p1.fill_bank_with_ticks_for_tests();
+        let (b1, b2) = (new_bank(&p1, 2), new_bank(&root, 2));
 
-        let recipient = Pubkey::new_unique();
-        let tx = transfer(mint, &recipient, 1, root.last_blockhash());
-        let bundle =
-            VerifiedPacketBundle::new(PacketBatch::from(vec![BytesPacket::from_data(tx).unwrap()]));
-        let mut storage = BundleStorage::with_capacity(1);
-        storage
-            .insert_bundle(bundle, &root, &b1, &HashSet::default())
-            .unwrap();
+        // A bundle valid only on p1's fork queues ahead of one valid on both.
+        let (forked, recipient) = (Pubkey::new_unique(), Pubkey::new_unique());
+        let mut storage = BundleStorage::with_capacity(2);
+        for tx in [
+            transfer(mint, &forked, 1, p1.last_blockhash()),
+            transfer(mint, &recipient, 1, root.last_blockhash()),
+        ] {
+            let packet = BytesPacket::from_data(tx).unwrap();
+            let bundle = VerifiedPacketBundle::new(PacketBatch::from(vec![packet]));
+            storage
+                .insert_bundle(bundle, &root, &b1, &HashSet::default())
+                .unwrap();
+        }
 
         let mut leader_state = SharedLeaderState::new(0, None, None);
         leader_state.store(Arc::new(LeaderState::new_with_atomic_batches_enabled(
@@ -1316,11 +1323,13 @@ mod tests {
         process(&mut storage);
         leader_state.set_bank_replacement();
         process(&mut storage);
-        assert_eq!(storage.unprocessed_bundles_len(), 1);
+        assert_eq!(storage.unprocessed_bundles_len(), 2);
 
-        // The replacement bank runs what queued during the provisional bank.
+        // The replacement bank runs what queued during the provisional bank, except the bundle
+        // valid only on the abandoned fork: it fails and is dropped, not retried.
         leader_state.store(Arc::new(LeaderState::new(Some(b2.clone()), 0, None, None)));
         process(&mut storage);
+        assert_eq!(b2.get_balance(&forked), 0);
         assert_eq!(b2.get_balance(&recipient), 1);
         assert_eq!(storage.num_packets_buffered(), 0);
     }
