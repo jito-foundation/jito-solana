@@ -165,6 +165,7 @@ struct PullRequestPipelineFlags {
     localnet: bool,
     stable_sbf: bool,
     shuttle: bool,
+    #[allow(dead_code)] // Jito CI does not run coverage.
     coverage: bool,
     xdp_tests: bool,
 }
@@ -356,9 +357,6 @@ async fn generate_pull_request_pipeline(
     if flags.shuttle {
         pipeline.add_step(default_shuttle_step());
     }
-    if flags.coverage {
-        pipeline.add_step(default_coverage_step(3));
-    }
 
     if flags.checks {
         pipeline.add_step(buildkite::Step::Wait(buildkite::WaitStep {}));
@@ -395,7 +393,6 @@ fn generate_full_pipeline() -> Result<buildkite::Pipeline> {
 
     pipeline.add_step(default_stable_sbf_step());
     pipeline.add_step(default_shuttle_step());
-    pipeline.add_step(default_coverage_step(3));
 
     pipeline.add_step(buildkite::Step::Wait(buildkite::WaitStep {}));
 
@@ -648,6 +645,7 @@ fn default_shuttle_step() -> buildkite::Step {
     })
 }
 
+#[allow(dead_code)] // Jito CI does not run coverage.
 fn default_coverage_step(parallel: u64) -> buildkite::Step {
     let mut group = buildkite::GroupStep {
         name: String::from("coverage"),
