@@ -74,6 +74,14 @@ inactive. Override by feature public key:
   "FExvq8oXh3wk3n4vDzLQUFhYWzbyiyhrKSQDmNfucoBN" = 3  # fast leader handover
   ```
 
+- `slots_per_epoch`: optional fixed epoch length (a multiple of 4, at least 32, no
+  warmup), so `activate_next_epoch` features activate at that slot instead of
+  slot 32.
+
+Genesis rent follows the active rent gates, as the bank's activation hook
+would set it: the SIMD-0438 rollback if active, else the lowest active
+SIMD-0437 step. A pending rent step then moves from the baseline's rent.
+
 BAM's `local-cluster/FEATURES.md` has fast leader handover examples.
 Slot-time reductions take effect in the epoch *after* feature activation.
 

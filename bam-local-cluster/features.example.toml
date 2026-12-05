@@ -10,9 +10,9 @@ enable = [
     "Gx4XFcrVMt4HUvPzTpTSVkdDVgcDSjKhDN1RqRS6KDuZ",  # Vote state v4
 ]
 disable = []
-# A rent change takes effect only when its feature activates, so activate mainnet's latest one
-# next epoch too. Update it when mainnet activates a newer one.
 activate_next_epoch = [
     "FExvq8oXh3wk3n4vDzLQUFhYWzbyiyhrKSQDmNfucoBN",  # Alpenglow fast leader handover
-    "61BtM7BkDEE8Yq5fskEVAQT9mYA8qCejJWoLe5apqg81",  # Set lamports per byte to 5080
 ]
+# Optional: a fixed epoch length (a multiple of 4), so pending features activate later than
+# slot 32.
+# slots_per_epoch = 1000
