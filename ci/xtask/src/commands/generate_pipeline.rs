@@ -430,10 +430,7 @@ fn default_audit_step() -> buildkite::Step {
     buildkite::Step::Command(buildkite::CommandStep {
         name: String::from("cargo audit"),
         command: String::from("ci/docker-run-default-image.sh ci/do-audit.sh"),
-        agents: Some(HashMap::from([(
-            String::from("queue"),
-            String::from("default"),
-        )])),
+        agents: Some(queue_agents()),
         timeout_in_minutes: Some(10 + IMAGE_BUILD_MINUTES),
         ..Default::default()
     })
