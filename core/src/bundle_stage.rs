@@ -79,6 +79,9 @@ pub struct BundleStageLoopMetrics {
 
     // buffered bundles dropped by a clear: a Forward decision or BAM taking over
     num_bundles_cleared: Saturating<u64>,
+    num_bundles_cleared_processing_disabled: Saturating<u64>,
+    num_bundles_cleared_bam_cutover: Saturating<u64>,
+    num_bundles_cleared_forward: Saturating<u64>,
 
     // timings
     receive_and_buffer_bundles_elapsed_us: Saturating<u64>,
@@ -112,6 +115,9 @@ impl Default for BundleStageLoopMetrics {
             cost_model_buffered_bundles_count: Saturating(0),
             num_bundles_dropped: Saturating(0),
             num_bundles_cleared: Saturating(0),
+            num_bundles_cleared_processing_disabled: Saturating(0),
+            num_bundles_cleared_bam_cutover: Saturating(0),
+            num_bundles_cleared_forward: Saturating(0),
             receive_and_buffer_bundles_elapsed_us: Saturating(0),
             process_buffered_bundles_elapsed_us: Saturating(0),
             num_bundles_dropped_empty_batch: Saturating(0),
@@ -198,6 +204,21 @@ impl BundleStageLoopMetrics {
                 (
                     "num_bundles_cleared",
                     self.num_bundles_cleared.0 as i64,
+                    i64
+                ),
+                (
+                    "num_bundles_cleared_processing_disabled",
+                    self.num_bundles_cleared_processing_disabled.0 as i64,
+                    i64
+                ),
+                (
+                    "num_bundles_cleared_bam_cutover",
+                    self.num_bundles_cleared_bam_cutover.0 as i64,
+                    i64
+                ),
+                (
+                    "num_bundles_cleared_forward",
+                    self.num_bundles_cleared_forward.0 as i64,
                     i64
                 ),
                 (
@@ -411,7 +432,9 @@ impl BundleStage {
                 break;
             }
             if !block_engine_processing {
-                bundle_stage_metrics.num_bundles_cleared += bundle_storage.clear() as u64;
+                let cleared = bundle_storage.clear() as u64;
+                bundle_stage_metrics.num_bundles_cleared += cleared;
+                bundle_stage_metrics.num_bundles_cleared_processing_disabled += cleared;
             }
             let elapsed = start.elapsed();
 
@@ -439,7 +462,9 @@ impl BundleStage {
         if bam_enabled.load(Ordering::Acquire) <= BamConnectionState::Connecting as u8 {
             return true;
         }
-        bundle_stage_metrics.num_bundles_cleared += bundle_storage.clear() as u64;
+        let cleared = bundle_storage.clear() as u64;
+        bundle_stage_metrics.num_bundles_cleared += cleared;
+        bundle_stage_metrics.num_bundles_cleared_bam_cutover += cleared;
         let _ = bam_enabled.compare_exchange(
             BamConnectionState::DrainingBlockEngine as u8,
             BamConnectionState::BlockEngineDrained as u8,
@@ -524,7 +549,9 @@ impl BundleStage {
             // BufferedPacketsDecision::Forward means the leader is slot is far away.
             // Bundles aren't forwarded because it breaks atomicity guarantees, so just drop them.
             BufferedPacketsDecision::Forward => {
-                bundle_stage_metrics.num_bundles_cleared += bundle_storage.clear() as u64;
+                let cleared = bundle_storage.clear() as u64;
+                bundle_stage_metrics.num_bundles_cleared += cleared;
+                bundle_stage_metrics.num_bundles_cleared_forward += cleared;
             }
             // BufferedPacketsDecision::ForwardAndHold | BufferedPacketsDecision::Hold means the validator
             // is approaching the leader slot, hold bundles. Also, bundles aren't forwarded because it breaks
@@ -1145,6 +1172,9 @@ mod tests {
             );
         }
         assert_eq!(metrics.num_bundles_cleared.0, 1);
+        assert_eq!(metrics.num_bundles_cleared_forward.0, 1);
+        assert_eq!(metrics.num_bundles_cleared_processing_disabled.0, 0);
+        assert_eq!(metrics.num_bundles_cleared_bam_cutover.0, 0);
     }
 
     #[test]
