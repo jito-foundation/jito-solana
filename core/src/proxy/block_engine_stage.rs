@@ -535,7 +535,7 @@ impl BlockEngineStage {
         let mut client = BlockEngineValidatorClient::new(channel);
 
         let mut best_us: u64 = u64::MAX;
-        let mut any_success = false;
+        let mut successful_samples = 0usize;
         for sample in 0..PROBE_COUNT {
             let start = Instant::now();
             let res = timeout(
@@ -546,7 +546,7 @@ impl BlockEngineStage {
             match res {
                 Ok(Ok(_resp)) => {
                     let elapsed_us = start.elapsed().as_micros() as u64;
-                    any_success = true;
+                    successful_samples += 1;
                     best_us = best_us.min(elapsed_us);
                     datapoint_info!(
                         "block_engine_stage-autoconfig_ping",
@@ -577,7 +577,17 @@ impl BlockEngineStage {
             }
         }
 
-        if any_success {
+        let latency_us = (successful_samples > 0).then_some(best_us as i64);
+        datapoint_info!(
+            "block_engine_stage-autoconfig_probe_summary",
+            ("endpoint", block_engine_url, String),
+            ("attempted", PROBE_COUNT, i64),
+            ("successful", successful_samples, i64),
+            ("failed", PROBE_COUNT - successful_samples, i64),
+            ("min_latency_us", latency_us, Option<i64>),
+        );
+
+        if successful_samples > 0 {
             Ok(best_us)
         } else {
             Err(ProbeError::NoSuccessfulSamples)
