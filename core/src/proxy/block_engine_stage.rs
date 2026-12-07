@@ -352,8 +352,8 @@ impl BlockEngineStage {
                 candidate?;
             info!(
                 "Trying Block Engine url: {block_engine_url}, Shredstream socket: \
-                 {maybe_shredstream_socket:?}, rtt: ({:?})",
-                Duration::from_micros(latency_us)
+                 {maybe_shredstream_socket:?}, rtt: ({})",
+                format_candidate_rtt(latency_us)
             );
             let connect_start = Instant::now();
             match Self::connect_auth_and_stream(
@@ -1017,9 +1017,24 @@ impl BlockEngineStage {
     }
 }
 
+fn format_candidate_rtt(latency_us: u64) -> String {
+    if latency_us == u64::MAX {
+        "not measured".to_string()
+    } else {
+        format!("{:?}", Duration::from_micros(latency_us))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn candidate_rtt_distinguishes_unmeasured_fallback() {
+        assert_eq!(format_candidate_rtt(u64::MAX), "not measured");
+        assert_eq!(format_candidate_rtt(1_000), "1ms");
+        assert_eq!(format_candidate_rtt(0), "0ns");
+    }
 
     fn config(block_engine_url: &str) -> BlockEngineConfig {
         BlockEngineConfig {
