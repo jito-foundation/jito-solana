@@ -89,7 +89,10 @@ pub struct BlockEngineConfig {
     /// Block Engine URL
     pub block_engine_url: String,
 
-    /// Disables Block Engine auto-configuration. This stops the validator client from using the most performant Block Engine region. Values provided to `--block-engine-url` will be used as-is.
+    /// Disables regional Block Engine auto-configuration and latency-based ranking.
+    /// The configured URL is still used for endpoint discovery. Direct mode
+    /// requires a discovered global endpoint and connects to its Block Engine
+    /// URL, which may differ from the configured discovery URL.
     pub disable_block_engine_autoconfig: bool,
 
     /// If set then it will be assumed the backend verified packets so signature verification will be bypassed in the validator.
