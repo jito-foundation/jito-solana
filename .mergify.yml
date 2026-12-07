@@ -54,11 +54,24 @@ pull_request_rules:
         ignore_conflicts: true
         branches:
           - v4.5
+  - name: v5.0 backport
+    conditions:
+      - label=disabled # backports handled by .github/workflows/backport.yml
+      - label=v5.0
+    actions:
+      backport:
+        assignees:
+          - "{{ merged_by }}"
+        title: "{{ destination_branch }}: {{ title }} (backport of #{{ number }})"
+        ignore_conflicts: true
+        branches:
+          - v5.0
   - name: backport warning comment
     conditions:
       - or:
         - label=v4.4
         - label=v4.5
+        - label=v5.0
     actions:
       comment:
         message: >
@@ -77,6 +90,7 @@ pull_request_rules:
       - base != v4.3 # still maintained by Jito
       - base != v4.4
       - base != v4.5
+      - base != v5.0
     actions:
       close:
         message: "`{{base}}` is end-of-life and no longer accepts changes."
