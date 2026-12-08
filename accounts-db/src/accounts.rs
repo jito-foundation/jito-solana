@@ -31,16 +31,16 @@ use {
     },
 };
 
-struct TransactionAccountLocksIterator<'a, T: TransactionWithMeta> {
+pub struct TransactionAccountLocksIterator<'a, T: TransactionWithMeta> {
     transaction: &'a T,
 }
 
 impl<'a, T: TransactionWithMeta> TransactionAccountLocksIterator<'a, T> {
-    pub(crate) fn new(transaction: &'a T) -> Self {
+    pub fn new(transaction: &'a T) -> Self {
         Self { transaction }
     }
 
-    pub(crate) fn accounts_with_is_writable(
+    pub fn accounts_with_is_writable(
         &self,
     ) -> impl Iterator<Item = (&'a Pubkey, bool)> + Clone + use<'a, T> {
         self.transaction
