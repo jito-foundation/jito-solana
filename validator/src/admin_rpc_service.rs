@@ -1895,6 +1895,10 @@ mod tests {
         let response = test_validator.handle_request(set_initial_bam_url_request);
 
         assert_rpc_response(response, r#"{"id":1,"jsonrpc":"2.0","result":null}"#);
+        assert_eq!(
+            test_validator.meta.bam_url.load().as_deref(),
+            Some("http://example.com:8080/bam")
+        );
 
         let set_bad_string_bam_url_request =
             r#"{"jsonrpc":"2.0","id":1,"method":"setBamUrl","params":["not a url"]}"#;
@@ -1911,6 +1915,10 @@ mod tests {
                 }
             }"#,
         );
+        assert_eq!(
+            test_validator.meta.bam_url.load().as_deref(),
+            Some("http://example.com:8080/bam")
+        );
 
         let disable_bam_url_request =
             r#"{"jsonrpc":"2.0","id":1,"method":"setBamUrl","params":[null]}"#;
@@ -1918,9 +1926,11 @@ mod tests {
         let response = test_validator.handle_request(disable_bam_url_request);
 
         assert_rpc_response(response, r#"{"id":1,"jsonrpc":"2.0","result":null}"#);
+        assert_eq!(test_validator.meta.bam_url.load().as_deref(), None);
 
         test_validator.meta.enable_scheduler_bindings = true;
         let response = test_validator.handle_request(set_initial_bam_url_request);
         assert!(response.unwrap().contains("\"error\""));
+        assert_eq!(test_validator.meta.bam_url.load().as_deref(), None);
     }
 }
