@@ -28,7 +28,9 @@ use {
         bam_api::ConfigResponse,
         bam_types::{LeaderState, Socket},
     },
+    solana_clock::Epoch,
     solana_gossip::cluster_info::ClusterInfo,
+    solana_ledger::leader_schedule_cache::LeaderScheduleCache,
     solana_poh::poh_recorder::PohRecorder,
     solana_pubkey::Pubkey,
     solana_runtime::bank::Bank,
@@ -170,13 +172,26 @@ impl BamManager {
             let latest_bam_url = bam_url.load_full();
             // Handles a validator being connected to BAM via the registry during runtime.
             if latest_bam_url != configured_bam_url {
-                discovery =
-                    BamDiscovery::new(&latest_bam_url, dependencies.bam_enabled.clone(), || {
+                let cluster_info = dependencies.cluster_info.clone();
+                let leader_schedule_cache = dependencies.leader_schedule_cache.clone();
+                let sharable_banks = dependencies.sharable_banks.clone();
+                discovery = BamDiscovery::new(
+                    &latest_bam_url,
+                    dependencies.bam_enabled.clone(),
+                    move || {
+                        Self::on_leader_schedule(
+                            &leader_schedule_cache,
+                            sharable_banks.working().epoch(),
+                            &cluster_info.id(),
+                        )
+                    },
+                    || {
                         discovery_runtime
                             .get_or_insert_with(Self::build_discovery_runtime)
                             .handle()
                             .clone()
-                    });
+                    },
+                );
                 configured_bam_url = latest_bam_url;
             }
 
@@ -411,6 +426,18 @@ impl BamManager {
         if let Some(discovery_runtime) = discovery_runtime {
             discovery_runtime.shutdown_timeout(RUNTIME_SHUTDOWN_TIMEOUT);
         }
+    }
+
+    // Matches the check BAM nodes run when a validator authenticates.
+    fn on_leader_schedule(cache: &LeaderScheduleCache, epoch: Epoch, identity: &Pubkey) -> bool {
+        cache
+            .get_epoch_leader_schedule(epoch)
+            .is_some_and(|schedule| {
+                schedule
+                    .get_leader_upcoming_slots(identity, 0)
+                    .next()
+                    .is_some()
+            })
     }
 
     fn build_discovery_runtime() -> tokio::runtime::Runtime {
@@ -713,7 +740,34 @@ impl BamManager {
 
 #[cfg(test)]
 mod tests {
-    use {super::*, jito_protos::proto::bam_types::BamConfig};
+    use {
+        super::*, jito_protos::proto::bam_types::BamConfig,
+        solana_ledger::genesis_utils::create_genesis_config,
+    };
+
+    #[test]
+    fn test_on_leader_schedule_requires_a_slot_this_epoch() {
+        let genesis = create_genesis_config(10_000);
+        let bank = Bank::new_for_tests(&genesis.genesis_config);
+        let cache = LeaderScheduleCache::new_from_bank(&bank);
+        let leader = genesis.validator_pubkey;
+
+        assert!(BamManager::on_leader_schedule(
+            &cache,
+            bank.epoch(),
+            &leader
+        ));
+        assert!(!BamManager::on_leader_schedule(
+            &cache,
+            bank.epoch(),
+            &Pubkey::new_unique()
+        ));
+        assert!(!BamManager::on_leader_schedule(
+            &cache,
+            bank.epoch() + 100,
+            &leader
+        ));
+    }
 
     #[test]
     fn test_connect_failures_count_per_node() {
