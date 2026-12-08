@@ -27,7 +27,8 @@ use {
 
 pub enum BamOutboundMessage {
     AtomicTxnBatchResult(bam_types::AtomicTxnBatchResult),
-    LeaderState(bam_types::LeaderState),
+    /// With the slot's `block_timeout`, so the connection fills `slot_tail_remaining_us` at send time.
+    LeaderState(bam_types::LeaderState, std::time::Duration),
 }
 
 #[repr(u8)]
