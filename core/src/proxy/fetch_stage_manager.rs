@@ -181,7 +181,7 @@ struct HeartbeatingRelayerInfo {
     /// TPU addresses received from relayer heartbeats
     tpu_addresses: TpuAddresses,
 
-    /// When the first heartbeat was received
+    /// When the first heartbeat after the last missed-heartbeat gap was received
     first_heartbeat: Instant,
 
     /// When the last heartbeat was received
@@ -342,12 +342,6 @@ impl FetchStageTpuStateMachine {
                 let _ = self.gossip_current_tpu_state();
                 succeeded = false;
             }
-            if succeeded
-                && prev_state.tpu_type == TpuConnectionType::Relayer
-                && self.current_tpu_state.tpu_type != TpuConnectionType::Relayer
-            {
-                self.relayer_info = None;
-            }
             self.tpu_packet_sender.forward.store(
                 self.current_tpu_state.tpu_type == TpuConnectionType::Original,
                 Ordering::Relaxed,
@@ -406,6 +400,12 @@ impl FetchStageTpuStateMachine {
         let now = Instant::now();
         self.heartbeats_received += 1;
         if let Some(relayer_info) = self.relayer_info.as_mut() {
+            // Heartbeats stopped long enough to time out: restart the enable delay.
+            if now.duration_since(relayer_info.last_heartbeat)
+                >= self.max_time_between_relayer_heartbeats
+            {
+                relayer_info.first_heartbeat = now;
+            }
             relayer_info.last_heartbeat = now;
             relayer_info.tpu_addresses.tpu_addr = tpu_addr;
             relayer_info.tpu_addresses.tpu_forward_addr = tpu_forward_addr;
@@ -605,9 +605,17 @@ mod tests {
         assert!(brain.relayer_info.is_some());
         check_state(&mut brain, &cluster_info, &packet_rx, original);
 
-        // Wait enough time to exceed relayer_tpu_enable_delay
-        thread::sleep(relayer_tpu_enable_delay.saturating_mul(2));
+        // A gap longer than the heartbeat timeout restarts relayer_tpu_enable_delay
+        thread::sleep(heartbeat_check_interval.saturating_mul(2));
         assert!(brain.handle_relayer_message(relayer_heartbeat));
+        assert!(brain.state_machine_tick());
+        check_state(&mut brain, &cluster_info, &packet_rx, original);
+
+        // Heartbeat within the timeout until relayer_tpu_enable_delay has passed
+        for _ in 0..10 {
+            thread::sleep(relayer_tpu_enable_delay / 5);
+            assert!(brain.handle_relayer_message(relayer_heartbeat));
+        }
         assert!(brain.state_machine_tick());
 
         // Should have switched to relayer and packets should NOT be forwarded
@@ -703,9 +711,11 @@ mod tests {
         let relayer_heartbeat = Ok((relayer_tpu_addr, relayer_tpu_fwd_addr));
         assert!(brain.handle_relayer_message(relayer_heartbeat));
 
-        // Wait long enough; should still not switch since BAM is connected
-        std::thread::sleep(relayer_tpu_enable_delay.saturating_mul(2));
-        assert!(brain.handle_relayer_message(relayer_heartbeat));
+        // Heartbeat past relayer_tpu_enable_delay; should still not switch since BAM is connected
+        for _ in 0..10 {
+            thread::sleep(relayer_tpu_enable_delay / 5);
+            assert!(brain.handle_relayer_message(relayer_heartbeat));
+        }
         assert!(brain.state_machine_tick());
         check_state(&mut brain, &cluster_info, &packet_rx, expected_bam);
 
@@ -719,6 +729,14 @@ mod tests {
             addr: SocketAddr::new(relayer_tpu_addr.ip(), relayer_tpu_addr.port() + 6),
             fwd_addr: SocketAddr::new(relayer_tpu_fwd_addr.ip(), relayer_tpu_fwd_addr.port() + 6),
         };
+        check_state(&mut brain, &cluster_info, &packet_rx, expected_relayer);
+
+        // A BAM session shorter than relayer_tpu_enable_delay returns straight to the relayer
+        bam_enabled.store(BamConnectionState::Connected as u8, Ordering::Relaxed);
+        assert!(brain.state_machine_tick());
+        check_state(&mut brain, &cluster_info, &packet_rx, expected_bam);
+        bam_enabled.store(BamConnectionState::Disconnected as u8, Ordering::Relaxed);
+        assert!(brain.state_machine_tick());
         check_state(&mut brain, &cluster_info, &packet_rx, expected_relayer);
     }
 
