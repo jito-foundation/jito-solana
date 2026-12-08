@@ -5,7 +5,7 @@ use {
         broadcast_utils::{self, BroadcastItem, ReceiveResults},
         *,
     },
-    crate::cluster_nodes::ClusterNodesCache,
+    crate::{ShredReceiverAddresses, cluster_nodes::ClusterNodesCache},
     agave_votor::event::VotorEventSender,
     agave_votor_messages::consensus_message::{Block, BlockId},
     solana_cost_model::shred_limit::{
@@ -18,10 +18,10 @@ use {
         leader_schedule_cache::LeaderScheduleCache,
         shred::{ProcessShredsStats, Shred, ShredType, Shredder, merkle_tree::MerkleTree},
     },
-    solana_runtime::bank::Bank,
+    solana_runtime::bank::{Bank, BankId},
     solana_sha256_hasher::hashv,
     solana_time_utils::AtomicInterval,
-    std::{collections::VecDeque, sync::RwLock},
+    std::{collections::VecDeque, net::SocketAddr, sync::RwLock},
 };
 
 // Expect blacklist events to be extremely rare, so we can tightly bound the
@@ -32,6 +32,8 @@ const MAX_BROADCAST_BLACKLIST_SIZE: usize = 16;
 #[derive(Clone)]
 pub struct StandardBroadcastRun {
     slot: Slot,
+    // Single-producer FIFO input keeps messages for a bank contiguous.
+    skipped_bank_id: Option<BankId>,
     // Parent encoded in shred headers. This must remain stable for the slot
     // because it is used to derive PARENT_OFFSET.
     parent: Slot,
@@ -39,6 +41,9 @@ pub struct StandardBroadcastRun {
     // Parent slot and block id committed into the double-merkle block id. This
     // can change after an UpdateParent marker.
     parent_for_double_merkle: Block,
+    // Slot of the last UpdateParent marker broadcast. Its replacement bank's entries coalesce on a
+    // short deadline, so replicas can replay its held work promptly.
+    replacement_slot: Option<Slot>,
     chained_merkle_root: Hash,
     carryover_message: Option<WorkingBankMessage>,
     double_merkle_leaves: Vec<Hash>,
@@ -79,12 +84,14 @@ impl StandardBroadcastRun {
         ));
         Self {
             slot: Slot::MAX,
+            skipped_bank_id: None,
             parent: Slot::MAX,
             parent_block_id: BlockId::default(),
             parent_for_double_merkle: Block {
                 slot: Slot::MAX,
                 block_id: BlockId::default(),
             },
+            replacement_slot: None,
             chained_merkle_root: Hash::default(),
             double_merkle_leaves: vec![],
             carryover_message: None,
@@ -135,6 +142,7 @@ impl StandardBroadcastRun {
         let Some(parent_bank) = bank.parent() else {
             // If our broadcast is quite backed up, the parent bank could have already been
             // pruned from BankForks by a newer window getting rooted
+            self.skipped_bank_id = Some(bank.bank_id());
             return Err(Error::WindowSkipped(bank.slot()));
         };
         debug_assert!(parent_bank.is_frozen());
@@ -285,6 +293,7 @@ impl StandardBroadcastRun {
             },
         };
         self.parent_for_double_merkle = parent_for_double_merkle;
+        self.replacement_slot = Some(self.slot);
     }
 
     /// Leaf that binds the current replay parent into the double-merkle block id.
@@ -321,7 +330,19 @@ impl StandardBroadcastRun {
             &mut ProcessShredsStats::default(),
         )?;
         // Data and coding shreds are sent in a single batch.
-        let _ = self.transmit(&srecv, cluster_info, BroadcastSocket::Udp(sock), bank_forks);
+        let shred_receiver_socket =
+            solana_net_utils::bind_to_unspecified().expect("bind test shred_receiver_socket");
+        let _ = self.transmit(
+            &srecv,
+            cluster_info,
+            BroadcastSocket::Udp(sock),
+            bank_forks,
+            &ArcSwap::default(),
+            &ArcSwap::default(),
+            &ArcSwap::default(),
+            &ArcSwap::default(),
+            &shred_receiver_socket,
+        );
         let _ = self.record(&brecv, blockstore, &mut pinnable_slice, &mut write_batch);
         Ok(())
     }
@@ -342,14 +363,14 @@ impl StandardBroadcastRun {
             bank,
             last_tick_height,
         } = receive_results;
+        let slot = bank.slot();
+        if self.is_broadcast_blacklisted(slot) {
+            return Ok(());
+        }
         let component = match item {
             BroadcastItem::SlotStart => None,
             BroadcastItem::Component(component) => Some(component),
         };
-
-        if self.is_broadcast_blacklisted(bank.slot()) {
-            return Ok(());
-        }
 
         if self.is_broadcast_blacklisted(bank.parent_slot()) {
             self.blacklist_broadcast_slot(bank.slot());
@@ -547,13 +568,19 @@ impl StandardBroadcastRun {
         insert_shreds_stats.update(new_insertion_shreds_stats, broadcast_shred_batch_info);
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn broadcast(
         &mut self,
         sock: BroadcastSocket,
+        shred_receiver_socket: &UdpSocket,
         cluster_info: &ClusterInfo,
         shreds: Arc<Vec<Shred>>,
         broadcast_shred_batch_info: Option<BroadcastShredBatchInfo>,
         bank_forks: &RwLock<BankForks>,
+        shredstream_receiver_address: &Option<SocketAddr>,
+        shred_receiver_addresses: &ShredReceiverAddresses,
+        bam_shred_receiver_addresses: &ShredReceiverAddresses,
+        multicast_receiver_address: &Option<SocketAddr>,
     ) -> Result<()> {
         trace!("Broadcasting {:?} shreds", shreds.len());
         let mut transmit_stats = TransmitShredsStats {
@@ -567,6 +594,7 @@ impl StandardBroadcastRun {
 
         broadcast_shreds(
             sock,
+            shred_receiver_socket,
             &shreds,
             &self.cluster_nodes_cache,
             &self.last_datapoint_submit,
@@ -575,6 +603,10 @@ impl StandardBroadcastRun {
             bank_forks,
             &self.leader_schedule_cache,
             cluster_info.socket_addr_space(),
+            shredstream_receiver_address,
+            shred_receiver_addresses,
+            bam_shred_receiver_addresses,
+            multicast_receiver_address,
         )?;
         transmit_time.stop();
 
@@ -618,11 +650,25 @@ impl StandardBroadcastRun {
         socket_sender: &Sender<(Arc<Vec<Shred>>, Option<BroadcastShredBatchInfo>)>,
         blockstore_sender: &Sender<(Arc<Vec<Shred>>, Option<BroadcastShredBatchInfo>)>,
     ) -> Result<()> {
+        // Drain the skipped bank before recv_slot_components serializes its entries.
+        while let Some(skipped_bank_id) = self.skipped_bank_id {
+            let message = match self.carryover_message.take() {
+                Some(message) => message,
+                None => receiver.recv_timeout(Duration::from_secs(1))?,
+            };
+            if message.0.bank_id() != skipped_bank_id {
+                // FIFO input keeps messages for a bank contiguous.
+                self.carryover_message = Some(message);
+                self.skipped_bank_id = None;
+            }
+        }
+
         let mut process_stats = ProcessShredsStats::default();
         let receive_results = broadcast_utils::recv_slot_components(
             receiver,
             &mut self.carryover_message,
             &mut process_stats,
+            self.replacement_slot,
         )?;
         // TODO: Confirm that last chunk of coding shreds
         // will not be lost or delayed for too long.
@@ -638,15 +684,32 @@ impl StandardBroadcastRun {
         )
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn transmit(
         &mut self,
         receiver: &TransmitReceiver,
         cluster_info: &ClusterInfo,
         sock: BroadcastSocket,
         bank_forks: &RwLock<BankForks>,
+        shredstream_receiver_address: &ArcSwap<Option<SocketAddr>>,
+        shred_receiver_addresses: &ArcSwap<ShredReceiverAddresses>,
+        bam_shred_receiver_addresses: &ArcSwap<ShredReceiverAddresses>,
+        multicast_receiver_address: &ArcSwap<Option<SocketAddr>>,
+        shred_receiver_socket: &UdpSocket,
     ) -> Result<()> {
         let (shreds, batch_info) = receiver.recv()?;
-        self.broadcast(sock, cluster_info, shreds, batch_info, bank_forks)
+        self.broadcast(
+            sock,
+            shred_receiver_socket,
+            cluster_info,
+            shreds,
+            batch_info,
+            bank_forks,
+            &shredstream_receiver_address.load(),
+            &shred_receiver_addresses.load(),
+            &bam_shred_receiver_addresses.load(),
+            &multicast_receiver_address.load(),
+        )
     }
 
     pub(super) fn record<'db>(
@@ -675,7 +738,7 @@ mod test {
         agave_shred_wire_format::constants::DATA_SHREDS_PER_FEC_BLOCK,
         rand::Rng,
         solana_clock::DEFAULT_NS_PER_TICK_400_MS,
-        solana_entry::entry::create_ticks,
+        solana_entry::{entry::create_ticks, recorder_message::RecorderMessage},
         solana_genesis_config::GenesisConfig,
         solana_gossip::{cluster_info::ClusterInfo, node::Node},
         solana_hash::Hash,
@@ -1342,6 +1405,138 @@ mod test {
     }
 
     #[test]
+    fn test_window_skipped_suppresses_only_same_bank() {
+        let (blockstore, genesis_config, _, parent_bank, leader_keypair, _, _bank_forks) = setup(2);
+        // A slot's accounts cache may only hold accounts stored by a single bank, so drop the
+        // replacement's slot before the skipped bank reuses it.
+        let replacement_bank = new_child_bank(&parent_bank, 2);
+        parent_bank.mark_banks_removed(&[(replacement_bank.slot(), replacement_bank.bank_id())]);
+        parent_bank.clear_slot_signatures(replacement_bank.slot());
+        let skipped_parent = new_child_bank(&parent_bank, 1);
+        skipped_parent.set_tick_height(skipped_parent.max_tick_height());
+        Bank::calculate_and_set_block_id_for_dcou(&skipped_parent);
+        let skipped_bank = new_child_bank(&skipped_parent, 2);
+        skipped_bank.squash();
+        assert!(skipped_bank.parent().is_none());
+        assert!(replacement_bank.parent().is_some());
+
+        let (votor_event_sender, _votor_event_receiver) = bounded(1024);
+        let mut run = StandardBroadcastRun::new(
+            0,
+            votor_event_sender,
+            test_leader_schedule_cache(&parent_bank),
+        );
+        let (shred_sender, shred_receiver) = bounded(1024);
+        let (working_sender, working_receiver) = bounded(1024);
+        let mut pinnable_slice = blockstore.new_pinnable_slice();
+        let mut write_batch = blockstore.get_write_batch();
+        let mut process_slot_start = |bank: Arc<Bank>| {
+            working_sender
+                .send((
+                    bank.clone(),
+                    (RecorderMessage::SlotStart, bank.tick_height()),
+                ))
+                .unwrap();
+            run.run(
+                &leader_keypair,
+                &blockstore,
+                &mut pinnable_slice,
+                &mut write_batch,
+                &working_receiver,
+                &shred_sender,
+                &shred_sender,
+            )
+        };
+
+        let err = process_slot_start(skipped_bank.clone()).unwrap_err();
+        assert_matches!(err, Error::WindowSkipped(2));
+
+        let tick = create_ticks(1, 0, genesis_config.hash()).pop().unwrap();
+        working_sender
+            .send((
+                skipped_bank,
+                (tick.into(), skipped_parent.tick_height() + 1),
+            ))
+            .unwrap();
+        process_slot_start(replacement_bank).unwrap();
+
+        assert!(working_receiver.is_empty());
+        assert!(run.skipped_bank_id.is_none());
+        assert_eq!(shred_receiver.len(), 2);
+    }
+
+    #[test]
+    fn test_run_coalesces_replacement_slot_on_short_deadline() {
+        let (blockstore, genesis_config, _, parent_bank, leader_keypair, _, _bank_forks) =
+            setup(DATA_SHREDS_PER_FEC_BLOCK as u64);
+        let bank = new_child_bank(&parent_bank, 1);
+        let (votor_event_sender, _votor_event_receiver) = bounded(1024);
+        let mut run =
+            StandardBroadcastRun::new(0, votor_event_sender, test_leader_schedule_cache(&bank));
+        let (shred_sender, _shred_receiver) = bounded(1024);
+        let (working_sender, working_receiver) = bounded(1024);
+        let mut pinnable_slice = blockstore.new_pinnable_slice();
+        let mut write_batch = blockstore.get_write_batch();
+        let mut tick_height = bank.tick_height();
+        // Returns how long this call coalesced, and how many times coalescing hit its deadline.
+        let mut process = |message: RecorderMessage, tick_height: u64| {
+            working_sender
+                .send((bank.clone(), (message, tick_height)))
+                .unwrap();
+            let before = run.process_shreds_stats;
+            run.run(
+                &leader_keypair,
+                &blockstore,
+                &mut pinnable_slice,
+                &mut write_batch,
+                &working_receiver,
+                &shred_sender,
+                &shred_sender,
+            )
+            .unwrap();
+            // Saturating: finishing an interrupted slot resets the stats.
+            let after = run.process_shreds_stats;
+            (
+                Duration::from_micros(
+                    after
+                        .coalesce_elapsed
+                        .saturating_sub(before.coalesce_elapsed),
+                ),
+                after
+                    .coalesce_exited_rcv_timeout
+                    .saturating_sub(before.coalesce_exited_rcv_timeout),
+            )
+        };
+
+        process(RecorderMessage::SlotStart, tick_height);
+        let marker = VersionedBlockMarker::from_update_parent(
+            solana_entry::block_component::UpdateParentV1 {
+                new_parent_slot: parent_bank.slot(),
+                new_parent_block_id: parent_bank.block_id().unwrap(),
+            },
+        );
+        process(RecorderMessage::Marker(marker), tick_height);
+
+        // Entries after the marker coalesce on the replacement deadline, not the normal 50 ms.
+        // Only the coalescing is timed, since slow builds take longer than 50 ms to shred. One
+        // reading flakes under load, so take the fastest of a few.
+        let normal = Duration::from_millis(50);
+        let mut fastest = Duration::MAX;
+        for _ in 0..10 {
+            tick_height += 1;
+            let tick = create_ticks(1, 0, genesis_config.hash()).pop().unwrap();
+            let (coalesced, deadline_exits) = process(tick.into(), tick_height);
+            assert_eq!(deadline_exits, 1);
+            fastest = fastest.min(coalesced);
+            if fastest < normal {
+                break;
+            }
+        }
+        assert!(fastest < normal, "{fastest:?}");
+        assert_eq!(run.replacement_slot, Some(bank.slot()));
+    }
+
+    #[test]
     fn test_update_shred_limits_from_bank() {
         assert_eq!(
             broadcast_shred_limits_for_slot_time_features(std::iter::empty()),
@@ -1437,7 +1632,9 @@ mod test {
                 .all(|shred| shred.parent().unwrap() == 10)
         );
 
+        assert_eq!(bs.replacement_slot, None);
         bs.maybe_update_parent_from_component(&component);
+        assert_eq!(bs.replacement_slot, Some(12));
         assert_eq!(bs.parent, 10);
         assert_eq!(bs.parent_block_id, original_parent_block_id);
         assert_eq!(
