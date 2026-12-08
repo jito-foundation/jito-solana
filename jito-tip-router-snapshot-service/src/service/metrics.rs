@@ -6,7 +6,8 @@ use {
 
 const ERROR_METRIC: &str = "tip_router_snapshot_service-error";
 
-enum CandidateFailureEvent {
+pub(super) enum CandidateFailureEvent {
+    Cleanup,
     Publication,
     Spawn,
     Worker,
@@ -15,6 +16,7 @@ enum CandidateFailureEvent {
 impl CandidateFailureEvent {
     fn as_str(&self) -> &'static str {
         match self {
+            Self::Cleanup => "cleanup_failed",
             Self::Publication => "publication_failed",
             Self::Spawn => "spawn_failed",
             Self::Worker => "worker_failed",
@@ -22,7 +24,7 @@ impl CandidateFailureEvent {
     }
 }
 
-fn report_candidate_failure(
+pub(super) fn report_candidate_failure(
     event: CandidateFailureEvent,
     error: impl Display,
     candidate: CandidateIdentity,

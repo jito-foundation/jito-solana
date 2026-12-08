@@ -16,9 +16,9 @@ pub fn disable_block_engine_autoconfig<'a>() -> Arg<'a, 'a> {
         .long("disable-block-engine-autoconfig")
         .takes_value(false)
         .help(
-            "Disables Block Engine auto-configuration. This stops the validator client from using \
-             the most performant Block Engine region. Values provided to `--block-engine-url` \
-             will be used as-is.",
+            "Disables Block Engine auto-configuration, which connects to the lowest-latency Block \
+             Engine region. The validator still asks `--block-engine-url` for its endpoints and \
+             connects to the global endpoint it returns.",
         )
 }
 

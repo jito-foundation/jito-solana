@@ -81,9 +81,6 @@ pub enum ProxyError {
     #[error("BlockEngineConnectionError: {0:?}")]
     BlockEngineConnectionError(Box<tonic::transport::Error>),
 
-    #[error("BlockEngineRequestError: code={code}, message={message}")]
-    BlockEngineRequestError { code: tonic::Code, message: String },
-
     #[error("RelayerConnectionTimeout")]
     RelayerConnectionTimeout,
 

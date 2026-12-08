@@ -14,7 +14,7 @@ use {
 };
 
 /// A prior atomic-bundle write may change the nonce authority, including via CPI.
-pub(super) fn recover_dependent_nonce_error<'a, Tx: TransactionWithMeta + 'a>(
+pub(crate) fn recover_dependent_nonce_error<'a, Tx: TransactionWithMeta + 'a>(
     bank: &Bank,
     transaction: &Tx,
     mut prior_transactions: impl Iterator<Item = &'a Tx>,
@@ -174,7 +174,7 @@ pub(in crate::banking_stage) fn build_finished_consume_work_extra_info(
 }
 
 #[cfg(test)]
-pub(in crate::banking_stage) mod tests {
+pub(crate) mod tests {
     use {
         solana_account::{
             AccountSharedData, ReadableAccount, WritableAccount, state_traits::StateMutWincode as _,
