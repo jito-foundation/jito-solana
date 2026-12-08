@@ -326,6 +326,8 @@ impl Tpu {
             batch_receiver: bam_batch_receiver,
             outbound_sender: bam_outbound_sender,
             cluster_info: cluster_info.clone(),
+            leader_schedule_cache: leader_schedule_cache.clone(),
+            sharable_banks: bank_forks.read().unwrap().sharable_banks(),
             block_builder_fee_info: block_builder_fee_info.clone(),
             bam_node_pubkey: Arc::new(ArcSwap::from_pointee(Pubkey::default())),
             bam_tpu_info,
