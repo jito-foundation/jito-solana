@@ -423,3 +423,159 @@ fn collect_delegations_for_epoch_voters<'a>(
             });
     }
 }
+
+#[cfg(test)]
+pub(crate) mod tests {
+    use {
+        super::*,
+        jito_tip_distribution_sdk::TIP_DISTRIBUTION_SIZE,
+        jito_tip_payment_sdk::{CONFIG_ACCOUNT_SEED, Config},
+        serde_json::json,
+        solana_runtime::{
+            bank::{Bank, SlotLeader},
+            genesis_utils::create_genesis_config_with_leader,
+        },
+        solana_stake_interface::state::StakeStateV2,
+        solana_vote::vote_account::VoteAccount,
+        std::sync::Arc,
+    };
+
+    /// Stores the tip payment config and its tip accounts, each holding `tips` above rent.
+    pub(crate) fn store_tip_payment_accounts(
+        bank: &Bank,
+        program_id: &Pubkey,
+        tip_receiver: Pubkey,
+        tips: u64,
+    ) {
+        // Borsh layout: discriminator, tip_receiver, block_builder, commission_pct, 9 bumps.
+        let config = [
+            &Config::DISCRIMINATOR[..],
+            tip_receiver.as_ref(),
+            Pubkey::new_unique().as_ref(),
+            &5u64.to_le_bytes(),
+            &[0; 9],
+        ]
+        .concat();
+        let rent = bank.get_minimum_balance_for_rent_exemption(config.len());
+        let (config_pda, _) = Pubkey::find_program_address(&[CONFIG_ACCOUNT_SEED], program_id);
+        bank.store_account(
+            &config_pda,
+            &AccountSharedData::new_with_data(rent, config, program_id),
+        );
+        for seed in capture::TIP_ACCOUNT_SEEDS {
+            let (tip_account, _) = Pubkey::find_program_address(&[seed], program_id);
+            let lamports = bank.get_minimum_balance_for_rent_exemption(8) + tips;
+            let account = AccountSharedData::new_with_data(lamports, vec![0; 8], program_id);
+            bank.store_account(&tip_account, &account);
+        }
+    }
+
+    #[test]
+    fn stake_meta_collection_output_is_stable() {
+        let mut genesis_config = create_genesis_config_with_leader(
+            1_000_000_000_000,
+            &Pubkey::new_unique(),
+            10_000_000_000,
+        )
+        .genesis_config;
+        genesis_config.rent = Default::default();
+        let (stake_pubkey, stake_state) = genesis_config
+            .accounts
+            .iter()
+            .find(|(_, account)| account.owner == solana_stake_interface::program::id())
+            .map(|(pubkey, account)| {
+                (
+                    *pubkey,
+                    bincode::deserialize::<StakeStateV2>(&account.data).unwrap(),
+                )
+            })
+            .unwrap();
+        let (delegation, authorized) = (
+            stake_state.delegation().unwrap(),
+            stake_state.authorized().unwrap(),
+        );
+        let vote_account =
+            AccountSharedData::from(genesis_config.accounts[&delegation.voter_pubkey].clone());
+        let vote_account = VoteAccount::try_from(vote_account).unwrap();
+        let vote_state = vote_account.vote_state_view();
+
+        let (genesis_bank, _bank_forks) = Bank::new_with_bank_forks_for_tests(&genesis_config);
+        let bank = Bank::new_from_parent(genesis_bank, SlotLeader::default(), 1);
+        let [
+            tip_distribution_program_id,
+            priority_fee_program_id,
+            tip_payment_program_id,
+        ] = [1, 2, 3].map(|byte| Pubkey::new_from_array([byte; 32]));
+        let (tip_distribution_pubkey, bump) = derive_tip_distribution_account_address(
+            &tip_distribution_program_id,
+            &delegation.voter_pubkey,
+            0,
+        );
+        // 8 tip accounts hold 1_000 each; the receiver gets 95% after the block builder's 5%.
+        store_tip_payment_accounts(
+            &bank,
+            &tip_payment_program_id,
+            tip_distribution_pubkey,
+            1_000,
+        );
+        let merkle_root_upload_authority = Pubkey::new_unique();
+        let mut data = TipDistributionAccount::DISCRIMINATOR.to_vec();
+        borsh::to_writer(
+            &mut data,
+            &TipDistributionAccount {
+                validator_vote_account: delegation.voter_pubkey,
+                merkle_root_upload_authority,
+                merkle_root: None,
+                epoch_created_at: 0,
+                validator_commission_bps: 800,
+                expires_at: 3,
+                bump,
+            },
+        )
+        .unwrap();
+        data.resize(TIP_DISTRIBUTION_SIZE, 0);
+        let lamports = bank.get_minimum_balance_for_rent_exemption(data.len()) + 50_000;
+        let account =
+            AccountSharedData::new_with_data(lamports, data, &tip_distribution_program_id);
+        bank.store_account(&tip_distribution_pubkey, &account);
+        bank.freeze();
+        let bank_hash = bank.hash().to_string();
+
+        let collection = generate_stake_meta_collection(
+            StakeMetaCapture::new(Arc::new(bank)).unwrap(),
+            &tip_distribution_program_id,
+            &priority_fee_program_id,
+            &tip_payment_program_id,
+        )
+        .unwrap();
+        assert_eq!(
+            serde_json::to_value(&collection).unwrap(),
+            json!({
+                "stake_metas": [{
+                    "validator_vote_account": delegation.voter_pubkey.to_string(),
+                    "validator_node_pubkey": vote_state.node_pubkey().to_string(),
+                    "maybe_tip_distribution_meta": {
+                        "merkle_root_upload_authority": merkle_root_upload_authority.to_string(),
+                        "tip_distribution_pubkey": tip_distribution_pubkey.to_string(),
+                        "total_tips": 50_000 + 7_600,
+                        "validator_fee_bps": 800,
+                    },
+                    "maybe_priority_fee_distribution_meta": null,
+                    "delegations": [{
+                        "stake_account_pubkey": stake_pubkey.to_string(),
+                        "staker_pubkey": authorized.staker.to_string(),
+                        "withdrawer_pubkey": authorized.withdrawer.to_string(),
+                        "lamports_delegated": delegation.stake,
+                    }],
+                    "total_delegated": delegation.stake,
+                    "commission": vote_state.commission(),
+                }],
+                "tip_distribution_program_id": tip_distribution_program_id.to_string(),
+                "priority_fee_distribution_program_id": priority_fee_program_id.to_string(),
+                "bank_hash": bank_hash,
+                "epoch": 0,
+                "slot": 1,
+            })
+        );
+    }
+}

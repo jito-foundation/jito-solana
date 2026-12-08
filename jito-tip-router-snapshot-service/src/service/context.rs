@@ -1,13 +1,16 @@
 use {
     super::{
         TipRouterSnapshotServiceError, TipRouterSnapshotServiceResult,
-        metrics::{report_publication_failure, report_spawn_failure, report_worker_outcome},
+        metrics::{
+            CandidateFailureEvent, report_candidate_failure, report_publication_failure,
+            report_spawn_failure, report_worker_outcome,
+        },
         publication_state::SnapshotPublicationTracker,
         worker_pool::{SnapshotWorkerPool, WorkerShutdownTimeout},
     },
     crate::{
         CandidateIdentity,
-        artifact_store::{ArtifactStore, ArtifactStoreError, PublishError},
+        artifact_store::{ArtifactStore, PublishError},
         config::TipRouterSnapshotConfig,
         snapshot_worker::{WorkerCompletion, WorkerOutcome},
     },
@@ -92,8 +95,13 @@ impl TipRouterSnapshotServiceContext {
                     ("slot", winner.slot as i64, i64),
                 );
                 self.publication_state.record_winner_published(winner);
+                // The canonical artifact is already visible; leftover candidates only use disk.
+                if let Err(err) = artifact_store.remove_candidates_for_epoch(winner.epoch) {
+                    warn!("published tip-router snapshot winner {winner}, but {err}");
+                    report_candidate_failure(CandidateFailureEvent::Cleanup, &err, winner);
+                }
             }
-            Err(ArtifactStoreError::PublishError(PublishError::AlreadyPublished { path })) => {
+            Err(PublishError::AlreadyPublished { path }) => {
                 warn!(
                     "tip-router snapshot epoch {} was already published at {}",
                     winner.epoch,
@@ -284,7 +292,10 @@ impl TipRouterSnapshotServiceContext {
 mod tests {
     use {
         super::TipRouterSnapshotServiceContext,
-        crate::{artifact_store::ArtifactStore, config::TipRouterSnapshotConfig},
+        crate::{
+            artifact_store::ArtifactStore, config::TipRouterSnapshotConfig,
+            stake_meta::tests::store_tip_payment_accounts,
+        },
         crossbeam_channel::{RecvTimeoutError, unbounded},
         solana_epoch_schedule::EpochSchedule,
         solana_pubkey::Pubkey,
@@ -297,7 +308,7 @@ mod tests {
     };
 
     #[test]
-    fn sibling_boundary_child_does_not_spawn_second_worker() {
+    fn sibling_boundary_children_share_one_worker_and_publish() {
         let output_dir = tempfile::tempdir().unwrap();
         let config = TipRouterSnapshotConfig {
             output_dir: output_dir.path().to_path_buf(),
@@ -318,17 +329,25 @@ mod tests {
             SlotLeader::default(),
             31,
         ));
-        for child_slot in [32, 33] {
-            let child_bank = Arc::new(Bank::new_from_parent(
+        store_tip_payment_accounts(
+            &parent_bank,
+            &config.tip_payment_program_id,
+            Pubkey::new_unique(),
+            0,
+        );
+        let child_banks = [32, 33].map(|child_slot| {
+            Arc::new(Bank::new_from_parent(
                 parent_bank.clone(),
                 SlotLeader::default(),
                 child_slot,
-            ));
+            ))
+        });
+        for child_bank in &child_banks {
             context
                 .handle_bank_notification(
                     &config,
                     &artifact_store,
-                    (BankNotification::Frozen(child_bank), None),
+                    (BankNotification::Frozen(child_bank.clone()), None),
                 )
                 .unwrap();
         }
@@ -343,5 +362,39 @@ mod tests {
             completion_receiver.recv_timeout(Duration::from_secs(2)),
             Err(RecvTimeoutError::Timeout)
         ));
+
+        // Cleanup that fails after the canonical link exists doesn't undo the publication.
+        std::fs::create_dir(
+            output_dir
+                .path()
+                .join("candidates/1_1_0_stake_meta_collection.json"),
+        )
+        .unwrap();
+        let rooted_child = &child_banks[0];
+        context
+            .handle_bank_notification(
+                &config,
+                &artifact_store,
+                (
+                    BankNotification::NewRootedChain(
+                        vec![(rooted_child.slot(), rooted_child.bank_id())],
+                        31,
+                    ),
+                    None,
+                ),
+            )
+            .unwrap();
+        assert!(
+            output_dir
+                .path()
+                .join("0_stake_meta_collection.json")
+                .is_file()
+        );
+        assert!(
+            context
+                .publication_state
+                .eligible_candidate_from_boundary_child(rooted_child.clone())
+                .is_none()
+        );
     }
 }
