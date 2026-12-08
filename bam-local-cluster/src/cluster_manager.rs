@@ -100,8 +100,6 @@ impl BamValidator {
         .arg("--rpc-faucet-address")
         .arg(cluster_config.faucet_address.to_string())
         .arg("--rpc-pubsub-enable-block-subscription")
-        .arg("--account-index")
-        .arg("program-id")
         .arg("--allow-private-addr")
         .arg("--full-rpc-api")
         .arg("--enable-rpc-transaction-history")
