@@ -319,6 +319,22 @@ impl FetchStageTpuStateMachine {
 
     /// Evaluate the current state and make transitions as needed
     fn state_machine_tick(&mut self) -> bool {
+        // An address set outside this state machine (admin RPC) is this validator's own TPU.
+        // Recording it as advertised also re-advertises a relayer or BAM TPU below.
+        let contact_info = self.cluster_info.my_contact_info();
+        if let Some(addr) = contact_info.tpu(Protocol::QUIC)
+            && addr != self.current_tpu_state.addr
+        {
+            self.original_tpu_info.tpu_addr = addr;
+            self.current_tpu_state.addr = addr;
+        }
+        if let Some(addr) = contact_info.tpu_forwards(Protocol::QUIC)
+            && addr != self.current_tpu_state.fwd_addr
+        {
+            self.original_tpu_info.tpu_forward_addr = addr;
+            self.current_tpu_state.fwd_addr = addr;
+        }
+
         // Increment the state machine using latest gathered data
         let prev_state = self.current_tpu_state;
         self.current_tpu_state = self.get_next_tpu_state();
@@ -594,6 +610,16 @@ mod tests {
         // Initially should be original and packets should be forwarded
         check_state(&mut brain, &cluster_info, &packet_rx, original);
 
+        // An address set by the admin RPC is kept
+        let admin_fwd_addr: SocketAddr = "127.0.0.1:6101".parse().unwrap();
+        cluster_info.set_tpu_forwards_quic(admin_fwd_addr).unwrap();
+        assert!(brain.state_machine_tick());
+        let original = TpuState {
+            fwd_addr: admin_fwd_addr,
+            ..original
+        };
+        check_state(&mut brain, &cluster_info, &packet_rx, original);
+
         // Simulate relayer heartbeat
         let relayer_tpu_addr: SocketAddr = "127.0.0.1:6000".parse().unwrap();
         let relayer_tpu_fwd_addr: SocketAddr = "127.0.0.1:6001".parse().unwrap();
@@ -626,10 +652,20 @@ mod tests {
         };
         check_state(&mut brain, &cluster_info, &packet_rx, expected_relayer);
 
+        // An address set by the admin RPC while the relayer TPU is advertised is kept for later
+        let admin_tpu_addr: SocketAddr = "127.0.0.1:6100".parse().unwrap();
+        cluster_info.set_tpu_quic(admin_tpu_addr).unwrap();
+        assert!(brain.state_machine_tick());
+        check_state(&mut brain, &cluster_info, &packet_rx, expected_relayer);
+
         // Simulate relayer heartbeat timeout by waiting longer than heartbeat_check_interval
         thread::sleep(heartbeat_check_interval.saturating_mul(2));
         assert!(brain.state_machine_tick());
         // Should have switched back to original and packets should be forwarded
+        let original = TpuState {
+            addr: admin_tpu_addr,
+            ..original
+        };
         check_state(&mut brain, &cluster_info, &packet_rx, original);
     }
 

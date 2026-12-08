@@ -8,6 +8,7 @@ use {
         leader_slot_timing_metrics::LeaderExecuteAndCommitTimings,
         qos_service::QosService,
         scheduler_messages::MaxAge,
+        transaction_scheduler::bam_utils::recover_dependent_nonce_error,
     },
     smallvec::SmallVec,
     solana_measure::measure_us,
@@ -83,11 +84,17 @@ impl BundleConsumer {
             false,
             &mut error_counters,
         );
-        if let Some((index, err)) = check_results
+        // A durable-nonce transaction may rely on an authority change made earlier in the bundle.
+        let failure = check_results
             .into_iter()
             .enumerate()
-            .find_map(|(index, result)| result.err().map(|err| (index, err)))
-        {
+            .find_map(|(index, result)| {
+                let result = result.map(|_| ());
+                let result =
+                    recover_dependent_nonce_error(bank, &txs[index], txs[..index].iter(), result);
+                result.err().map(|err| (index, err))
+            });
+        if let Some((index, err)) = failure {
             let mut commit_transactions_result =
                 vec![
                     CommitTransactionDetails::NotCommitted(TransactionError::CommitCancelled);
@@ -159,6 +166,9 @@ mod tests {
                     ProcessTransactionBatchOutput,
                 },
                 scheduler_messages::MaxAge,
+                transaction_scheduler::bam_utils::tests::{
+                    NoncePrecheckCase, NonceRotationFixture,
+                },
             },
             bundle_stage::{BundleExecutionError, BundleStage, bundle_consumer::BundleConsumer},
         },
@@ -632,6 +642,26 @@ mod tests {
                 .unwrap()[0],
             CommitTransactionDetails::NotCommitted(TransactionError::AccountInUse)
         );
+    }
+
+    #[test]
+    fn test_bundle_nonce_authority_rotation() {
+        let (_genesis_config, _mint_keypair, bank, _bank_forks) = test_bank();
+        let (consumer, _record_receiver) = new_test_consumer(&bank);
+        let fixture = NonceRotationFixture::new(&bank);
+        let transactions = fixture.transactions(&bank, NoncePrecheckCase::Rotation);
+
+        let results = process_bundle(&consumer, &bank, &sanitize_transactions(transactions))
+            .0
+            .unwrap();
+        assert!(
+            results.iter().all(|result| matches!(
+                result,
+                CommitTransactionDetails::Committed { result: Ok(()), .. }
+            )),
+            "{results:?}"
+        );
+        assert_eq!(bank.get_balance(&fixture.recipient), 1);
     }
 
     #[test]

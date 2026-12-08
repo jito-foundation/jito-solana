@@ -59,21 +59,11 @@ impl ArtifactStore {
         Ok(candidate_path)
     }
 
-    /// Takes a tmp file, removes the forks from the epoch, and moves the winner to the toplevel
-    /// artifact_dir
-    pub(crate) fn publish_candidate(
-        &self,
-        winner: CandidateIdentity,
-    ) -> Result<(), ArtifactStoreError> {
-        self.move_winner(winner)?;
-        self.remove_candidates_for_epoch(winner.epoch)
-    }
-
     /// Publishes `winner` without allowing an existing canonical artifact to be replaced.
     ///
     /// A hard link makes the canonical name visible atomically while retaining the candidate
     /// file for later cleanup.
-    fn move_winner(&self, winner: CandidateIdentity) -> Result<(), PublishError> {
+    pub(crate) fn publish_candidate(&self, winner: CandidateIdentity) -> Result<(), PublishError> {
         let winner_path = self.candidate_path(winner);
         let publish_path = self.canonical_path(winner.epoch);
 
@@ -113,7 +103,10 @@ impl ArtifactStore {
         self.artifact_path.join(format!("{epoch}{ARTIFACT_SUFFIX}"))
     }
 
-    fn remove_candidates_for_epoch(&self, epoch: Epoch) -> Result<(), ArtifactStoreError> {
+    pub(crate) fn remove_candidates_for_epoch(
+        &self,
+        epoch: Epoch,
+    ) -> Result<(), ArtifactStoreError> {
         let candidates_directory = self.candidates_directory();
         let candidates_to_remove = fs::read_dir(&candidates_directory)
             .map_err(|source| ArtifactStoreError::CleanupFailed { epoch, source })?
@@ -145,9 +138,6 @@ pub(crate) enum ArtifactStoreError {
 
     #[error("stake_meta serialization error: {0}")]
     Serialiazation(#[from] serde_json::Error),
-
-    #[error(transparent)]
-    PublishError(#[from] PublishError),
 
     #[error("failed to clean up candidate artifacts for epoch {epoch}: {source}")]
     CleanupFailed {

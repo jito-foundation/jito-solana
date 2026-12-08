@@ -643,7 +643,7 @@ mod tests {
                     {
                         "skipSigVerify": true,
                         "replaceRecentBlockhash": replace_recent_blockhash,
-                        "slot": bank.slot(),
+                        "simulationBank": {"slot": bank.slot()},
                         "preExecutionAccountsConfigs": [
                             {
                                 "encoding": "base64",

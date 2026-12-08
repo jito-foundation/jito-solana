@@ -28,7 +28,7 @@ use {
     std::sync::Arc,
 };
 
-const TIP_ACCOUNT_SEEDS: [&[u8]; 8] = [
+pub(super) const TIP_ACCOUNT_SEEDS: [&[u8]; 8] = [
     TIP_ACCOUNT_SEED_0,
     TIP_ACCOUNT_SEED_1,
     TIP_ACCOUNT_SEED_2,

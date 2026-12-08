@@ -40,7 +40,9 @@ Key configuration options:
 - `tip_payment_program_id` / `tip_distribution_program_id`: Tip manager programs
 - `faucet_address`: Faucet service for airdrops
 - `mint_sol`: Optional faucet genesis balance in SOL
-- `ledger_base_directory`: Base directory for validator ledgers
+- `ledger_base_directory`: Required; only its parent directory is used, to write
+  `features-baseline.toml` when `--features-config` is given. Each validator's ledger is its
+  `ledger_path`.
 - `validator_build_path`: Build output directory (e.g., "target/debug" or "target/release") - required
 - `ledger_tool_build_path`: Ledger tool output directory, such as
   "dev-bins/target/debug" or "dev-bins/target/release" - required

@@ -777,8 +777,14 @@ mod bam_manager_tests {
             .bam_url
             .store(Arc::new(Some(format!("http://{}", server2.addr))));
 
-        tokio::time::sleep(Duration::from_secs(3)).await;
-
+        let start = std::time::Instant::now();
+        while server2.auth_proofs_received.load(Ordering::Relaxed) == 0 {
+            assert!(
+                start.elapsed() < Duration::from_secs(15),
+                "BAM ignored the new URL"
+            );
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
         wait_for_bam_connection(&manager.bam_enabled).await;
 
         manager.shutdown();
