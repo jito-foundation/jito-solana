@@ -1,7 +1,10 @@
 name: Backport
 
 on:
-  pull_request_target:
+  # Not pull_request_target: GitHub blocks it on public repositories by
+  # default. A PR from a fork gets no secrets or write token here; backport
+  # it with workflow_dispatch instead.
+  pull_request:
     types:
       - closed
       - labeled
@@ -34,6 +37,7 @@ jobs:
         id: pr
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          HEAD_REPO: ${{ github.event.pull_request.head.repo.full_name }}
         run: |
           if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
             PR_NUMBER="${{ inputs.pull_number }}"
@@ -44,6 +48,10 @@ jobs:
           fi
           echo "pr_number=$PR_NUMBER" >> "$GITHUB_OUTPUT"
           if echo "$LABELS" | jq -e 'index("${{ matrix.target }}")' > /dev/null 2>&1; then
+            if [ "${{ github.event_name }}" = "pull_request" ] && [ "$HEAD_REPO" != "${{ github.repository }}" ]; then
+              echo "::error::#$PR_NUMBER is from a fork, so this run has no secrets or write token. Run this workflow manually with pull_number $PR_NUMBER."
+              exit 1
+            fi
             echo "match=true" >> "$GITHUB_OUTPUT"
           fi
 
@@ -51,6 +59,8 @@ jobs:
         if: steps.pr.outputs.match == 'true'
         uses: actions/checkout@v6
         with:
+          # The backport action fetches the PR and the target branch itself.
+          ref: master
           fetch-depth: 0
 
       - name: Import backport signing key
@@ -69,6 +79,7 @@ jobs:
         uses: korthout/backport-action@d07416681cab29bf2661702f925f020aaa962997 # v3.4.1
         with:
           github_token: ${{ secrets.GITHUB_TOKEN }}
+          source_pr_number: ${{ steps.pr.outputs.pr_number }}
           git_committer_name: ${{ steps.import-gpg.outputs.name }}
           git_committer_email: ${{ steps.import-gpg.outputs.email }}
           experimental: '{"conflict_resolution":"draft_commit_conflicts"}'
