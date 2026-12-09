@@ -647,7 +647,7 @@ mod tests {
     #[test]
     fn test_bundle_nonce_authority_rotation() {
         let (_genesis_config, _mint_keypair, bank, _bank_forks) = test_bank();
-        let (consumer, _record_receiver) = new_test_consumer(&bank);
+        let (consumer, _record_receiver, _replay_vote_receiver) = new_test_consumer(&bank);
         let fixture = NonceRotationFixture::new(&bank);
         let transactions = fixture.transactions(&bank, NoncePrecheckCase::Rotation);
 
