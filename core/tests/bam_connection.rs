@@ -601,7 +601,9 @@ mod bam_manager_tests {
 
     fn create_test_bam_dependencies(
         cluster_info: Arc<ClusterInfo>,
+        bank_forks: &RwLock<solana_runtime::bank_forks::BankForks>,
     ) -> (BamDependencies, mpsc::Receiver<BamOutboundMessage>) {
+        let bank_forks = bank_forks.read().unwrap();
         let (batch_tx, batch_rx) = crossbeam_channel::unbounded();
         let (outbound_tx, outbound_rx) = mpsc::channel(100_000);
         let dependencies = BamDependencies {
@@ -610,6 +612,10 @@ mod bam_manager_tests {
             batch_receiver: batch_rx,
             outbound_sender: outbound_tx,
             cluster_info,
+            leader_schedule_cache: Arc::new(LeaderScheduleCache::new_from_bank(
+                &bank_forks.root_bank(),
+            )),
+            sharable_banks: bank_forks.sharable_banks(),
             block_builder_fee_info: Arc::new(ArcSwap::from_pointee(BlockBuilderFeeInfo::default())),
             bam_node_pubkey: Arc::new(ArcSwap::from_pointee(Pubkey::default())),
             bam_tpu_info: Arc::new(ArcSwap::new(Arc::new(None))),
@@ -698,7 +704,7 @@ mod bam_manager_tests {
             let cluster_info = create_test_cluster_info();
             let (exit, poh_recorder, bank_forks, ledger_path) = create_test_poh_recorder();
             let (dependencies, outbound_receiver) =
-                create_test_bam_dependencies(cluster_info.clone());
+                create_test_bam_dependencies(cluster_info.clone(), &bank_forks);
             let bam_enabled = dependencies.bam_enabled.clone();
             let block_builder_fee_info = dependencies.block_builder_fee_info.clone();
             let bam_url = Arc::new(ArcSwap::from_pointee(Some(format!("http://{server_addr}"))));
