@@ -13,7 +13,7 @@ use {
         proxy::{
             ProxyError,
             auth::{AuthInterceptor, AuthRefreshState, auth_client_from_endpoint},
-            call_with_timeout, sanitize_status_message_for_influx,
+            call_with_timeout,
         },
         tonic_endpoint,
     },
@@ -89,7 +89,8 @@ pub struct BlockEngineConfig {
     /// Block Engine URL
     pub block_engine_url: String,
 
-    /// Disables Block Engine auto-configuration. This stops the validator client from using the most performant Block Engine region. Values provided to `--block-engine-url` will be used as-is.
+    /// Disables Block Engine auto-configuration, which connects to the lowest-latency region. The
+    /// validator still asks `block_engine_url` for its endpoints and connects to the global one.
     pub disable_block_engine_autoconfig: bool,
 
     /// If set then it will be assumed the backend verified packets so signature verification will be bypassed in the validator.
@@ -929,16 +930,17 @@ impl BlockEngineStage {
     async fn get_block_engine_endpoints(
         backend_endpoint: &Endpoint,
     ) -> crate::proxy::Result<block_engine::GetBlockEngineEndpointResponse> {
-        BlockEngineValidatorClient::connect(backend_endpoint.clone())
+        let channel = timeout(CONNECTION_TIMEOUT, backend_endpoint.connect())
             .await
-            .map_err(|e| ProxyError::BlockEngineConnectionError(Box::new(e)))?
-            .get_block_engine_endpoints(GetBlockEngineEndpointRequest {})
-            .await
-            .map_err(|s| ProxyError::BlockEngineRequestError {
-                code: s.code(),
-                message: sanitize_status_message_for_influx(s.message()),
-            })
-            .map(|response| response.into_inner())
+            .map_err(|_| ProxyError::BlockEngineConnectionTimeout)?
+            .map_err(|e| ProxyError::BlockEngineConnectionError(Box::new(e)))?;
+        let mut client = BlockEngineValidatorClient::new(channel);
+        call_with_timeout(
+            "get_block_engine_endpoints",
+            CONNECTION_TIMEOUT,
+            client.get_block_engine_endpoints(GetBlockEngineEndpointRequest {}),
+        )
+        .await
     }
 
     fn resolve_shredstream_receiver_address(address: &str) -> Option<SocketAddr> {
@@ -1026,6 +1028,26 @@ mod tests {
             block_engine_url: block_engine_url.to_string(),
             ..BlockEngineConfig::default()
         }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn endpoint_discovery_times_out_when_block_engine_never_responds() {
+        // The kernel completes the TCP handshake into the backlog, so this usually ends at the
+        // request timeout; nothing ever answers.
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let endpoint = BlockEngineStage::get_endpoint(&url).unwrap();
+
+        let result = timeout(
+            CONNECTION_TIMEOUT * 3,
+            BlockEngineStage::get_block_engine_endpoints(&endpoint),
+        )
+        .await
+        .expect("endpoint discovery should time out on its own");
+        assert!(matches!(
+            result,
+            Err(ProxyError::BlockEngineConnectionTimeout | ProxyError::MethodTimeout(_))
+        ));
     }
 
     #[test]
