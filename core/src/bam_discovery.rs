@@ -98,6 +98,7 @@ struct RegistryFollower {
     resync_at: Instant,
     probe_at: Instant,
     stalled_since: Instant,
+    scheduled: bool,
 }
 
 impl RegistryFollower {
@@ -117,15 +118,11 @@ impl RegistryFollower {
             resync_at: now,
             probe_at: now,
             stalled_since: now,
+            scheduled: true,
         })
     }
 
-    async fn step(
-        &mut self,
-        bam_url: &ArcSwap<Option<String>>,
-        bam_enabled: &AtomicU8,
-        selection_lock: &Mutex<()>,
-    ) {
+    async fn refresh(&mut self, bam_enabled: &AtomicU8, scheduled: bool) {
         let now = Instant::now();
 
         if now >= self.resync_at {
@@ -141,22 +138,51 @@ impl RegistryFollower {
             self.resync_at =
                 now + rng().random_range(RESYNC_INTERVAL_LIVE / 2..=RESYNC_INTERVAL_LIVE);
         }
-        self.resync_at = BamDiscovery::resync_deadline(
-            BamDiscovery::connection_state(bam_enabled),
-            self.resync_at,
-            now,
-        );
+        // An unscheduled validator is disconnected by design, not stalled.
+        if scheduled {
+            self.resync_at = BamDiscovery::resync_deadline(
+                BamDiscovery::connection_state(bam_enabled),
+                self.resync_at,
+                now,
+            );
+        }
 
         if self.ranked.is_empty() && !self.registry_nodes.is_empty() && now >= self.probe_at {
             self.probe_at = now + PROBE_COOLDOWN;
             self.ranked = BamDiscovery::probe_and_rank(&self.registry_nodes).await;
             self.cursor = 0;
         }
+    }
 
-        // Fetching and probing can take seconds, so read the connection state afterward.
-        // BamManager goes live under this lock, so it cannot go live between this read and a
-        // publish below.
+    // BAM nodes refuse validators that lead no slot this epoch, such as a hot spare before its
+    // identity swap. Each refusal would fail over to the next node, so publish nothing until the
+    // identity is scheduled, then start from the best node.
+    fn select(
+        &mut self,
+        bam_url: &ArcSwap<Option<String>>,
+        bam_enabled: &AtomicU8,
+        selection_lock: &Mutex<()>,
+        scheduled: bool,
+    ) {
+        // BamManager goes live under this lock, so it cannot go live between the state read below
+        // and a publish.
         let _selection = selection_lock.lock().unwrap();
+        if scheduled != self.scheduled {
+            self.scheduled = scheduled;
+            if scheduled {
+                info!("BAM discovery: identity is on the leader schedule, selecting a node");
+            } else {
+                info!("BAM discovery: identity is not on the leader schedule, not connecting");
+            }
+        }
+        if !scheduled {
+            self.cursor = 0;
+            if bam_url.load().is_some() {
+                bam_url.store(Arc::new(None));
+            }
+            return;
+        }
+
         let state = BamDiscovery::connection_state(bam_enabled);
         self.stalled_since = BamDiscovery::stall_since(state, self.stalled_since);
         let stuck = self.stalled_since.elapsed() >= CONNECT_GRACE;
@@ -192,6 +218,7 @@ impl BamDiscovery {
         // Discovery only runs when the configured BAM url points to a registry.
         configured_url: &Option<String>,
         bam_enabled: Arc<AtomicU8>,
+        on_leader_schedule: impl Fn() -> bool + Send + 'static,
         runtime: impl FnOnce() -> runtime::Handle,
     ) -> Option<Self> {
         let registry_url = Self::registry_url(configured_url)?;
@@ -207,9 +234,14 @@ impl BamDiscovery {
                     return;
                 };
                 loop {
-                    follower
-                        .step(&selected_url, &bam_enabled, &selection_lock)
-                        .await;
+                    // Fetching and probing can take seconds, so check the schedule again after.
+                    follower.refresh(&bam_enabled, on_leader_schedule()).await;
+                    follower.select(
+                        &selected_url,
+                        &bam_enabled,
+                        &selection_lock,
+                        on_leader_schedule(),
+                    );
                     tokio::time::sleep(POLL_INTERVAL).await;
                 }
             }
@@ -664,6 +696,7 @@ mod tests {
         let discovery = BamDiscovery::new(
             &configured.map(str::to_owned),
             Arc::new(AtomicU8::new(BamConnectionState::Disconnected as u8)),
+            || true,
             || {
                 runtime_requested = true;
                 runtime.handle().clone()
@@ -680,6 +713,7 @@ mod tests {
         let discovery = BamDiscovery::new(
             &Some("http://127.0.0.1:1/nodes".to_string()),
             Arc::new(AtomicU8::new(BamConnectionState::Disconnected as u8)),
+            || true,
             || runtime.handle().clone(),
         )
         .unwrap();
@@ -731,6 +765,73 @@ mod tests {
         let before = bam_url.load_full();
         BamDiscovery::publish(&bam_url, &ranked_node("203.0.113.1"));
         assert!(Arc::ptr_eq(&before, &bam_url.load_full()));
+    }
+
+    fn ranked_follower(ips: &[&str]) -> RegistryFollower {
+        let mut follower = RegistryFollower::new("http://127.0.0.1:1/nodes".to_string()).unwrap();
+        follower.registry_nodes = ips.iter().map(|ip| served_node(ip)).collect();
+        follower.ranked = ips.iter().map(|ip| ranked_node(ip)).collect();
+        follower
+    }
+
+    // Each select runs after BamManager has failed to connect for longer than the grace period.
+    fn select_after_failed_connect(
+        follower: &mut RegistryFollower,
+        bam_url: &ArcSwap<Option<String>>,
+        scheduled: bool,
+    ) -> Option<String> {
+        follower.stalled_since = Instant::now().checked_sub(CONNECT_GRACE).unwrap();
+        follower.select(
+            bam_url,
+            &AtomicU8::new(BamConnectionState::Disconnected as u8),
+            &Mutex::new(()),
+            scheduled,
+        );
+        (*bam_url.load_full()).clone()
+    }
+
+    const BEST: &str = "https://203.0.113.1:50056";
+    const SECOND: &str = "https://203.0.113.2:50056";
+
+    #[test]
+    fn test_unscheduled_validator_waits_for_the_best_node() {
+        let mut follower = ranked_follower(&["203.0.113.1", "203.0.113.2", "203.0.113.3"]);
+        let bam_url = ArcSwap::from_pointee(None);
+
+        for _ in 0..5 {
+            assert_eq!(
+                select_after_failed_connect(&mut follower, &bam_url, false),
+                None
+            );
+        }
+        assert_eq!(
+            select_after_failed_connect(&mut follower, &bam_url, true).as_deref(),
+            Some(BEST)
+        );
+        assert_eq!(
+            select_after_failed_connect(&mut follower, &bam_url, true).as_deref(),
+            Some(SECOND)
+        );
+    }
+
+    #[test]
+    fn test_leaving_the_schedule_drops_the_pick_and_rewinds_to_the_best_node() {
+        let mut follower = ranked_follower(&["203.0.113.1", "203.0.113.2", "203.0.113.3"]);
+        let bam_url = ArcSwap::from_pointee(None);
+        select_after_failed_connect(&mut follower, &bam_url, true);
+        assert_eq!(
+            select_after_failed_connect(&mut follower, &bam_url, true).as_deref(),
+            Some(SECOND)
+        );
+
+        assert_eq!(
+            select_after_failed_connect(&mut follower, &bam_url, false),
+            None
+        );
+        assert_eq!(
+            select_after_failed_connect(&mut follower, &bam_url, true).as_deref(),
+            Some(BEST)
+        );
     }
 
     #[tokio::test]
