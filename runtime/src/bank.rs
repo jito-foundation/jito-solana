@@ -1064,6 +1064,7 @@ impl TxExecutionGuard<'_> {
             timings,
             error_counters,
             processing_config,
+            None,
         )
     }
 
@@ -4270,47 +4271,7 @@ impl Bank {
         )
     }
 
-    fn load_and_execute_transactions_with_program_cache(
-        &self,
-        batch: &TransactionBatch<impl TransactionWithMeta>,
-        max_age: usize,
-        timings: &mut ExecuteTimings,
-        error_counters: &mut TransactionErrorMetrics,
-        processing_config: TransactionProcessingConfig,
-        program_cache_for_tx_batch: &mut ProgramCacheForTxBatch,
-    ) -> LoadAndExecuteTransactionsOutput {
-        let Some(_execution_guard) = self.try_enter_transaction_execution() else {
-            return Self::cancelled_load_and_execute_tx_batch(batch);
-        };
-        self.load_and_execute_transactions_with_program_cache_internal(
-            batch,
-            max_age,
-            timings,
-            error_counters,
-            processing_config,
-            Some(program_cache_for_tx_batch),
-        )
-    }
-
     fn do_load_and_execute_transactions(
-        &self,
-        batch: &TransactionBatch<impl TransactionWithMeta>,
-        max_age: usize,
-        timings: &mut ExecuteTimings,
-        error_counters: &mut TransactionErrorMetrics,
-        processing_config: TransactionProcessingConfig,
-    ) -> LoadAndExecuteTransactionsOutput {
-        self.load_and_execute_transactions_with_program_cache_internal(
-            batch,
-            max_age,
-            timings,
-            error_counters,
-            processing_config,
-            None,
-        )
-    }
-
-    fn load_and_execute_transactions_with_program_cache_internal(
         &self,
         batch: &TransactionBatch<impl TransactionWithMeta>,
         max_age: usize,

@@ -133,6 +133,23 @@ fn store_loader_v3_program(
     bank.store_account(&programdata_key, &programdata_account);
 }
 
+/// Simulates `transactions` with no requested accounts and returns each simulated result.
+fn simulate(
+    bank: &Bank,
+    transactions: &[RuntimeTransaction<SanitizedTransaction>],
+) -> Vec<Result<()>> {
+    let requested_accounts = vec![vec![]; transactions.len()];
+    bank.simulate_transactions_unchecked_with_pre_accounts(
+        transactions,
+        &requested_accounts,
+        &requested_accounts,
+        None,
+    )
+    .into_iter()
+    .map(|(_pre_accounts, simulation, _post_accounts)| simulation.result)
+    .collect()
+}
+
 fn program_cache_state(bank: &Bank, program_key: &Pubkey) -> (usize, bool) {
     let program_cache = bank
         .transaction_processor
@@ -178,16 +195,9 @@ fn test_simulate_transactions_unchecked_with_pre_accounts_does_not_populate_glob
     let transaction = Transaction::new(&[&binding], message, bank.last_blockhash());
     let sanitized = RuntimeTransaction::from_transaction_for_tests(transaction);
 
-    let simulation_results = bank.simulate_transactions_unchecked_with_pre_accounts(
-        &[sanitized],
-        &vec![vec![]],
-        &vec![vec![]],
-        None,
-    );
-    assert_eq!(simulation_results.len(), 1);
     assert_eq!(
-        simulation_results[0].1.result,
-        Ok(()),
+        simulate(&bank, &[sanitized]),
+        [Ok(())],
         "simulation should execute successfully with a valid program",
     );
 
@@ -227,22 +237,12 @@ fn test_simulate_bundle_deploy_then_invoke_does_not_poison_global_program_cache(
         &[&mint_keypair],
     ));
 
-    let requested_accounts = vec![vec![]; transactions.len()];
-    let simulation_results = bank.simulate_transactions_unchecked_with_pre_accounts(
-        &transactions,
-        &requested_accounts,
-        &requested_accounts,
-        None,
-    );
-    assert_eq!(simulation_results.len(), transactions.len());
-    assert!(
-        simulation_results
-            .iter()
-            .take(simulation_results.len() - 1)
-            .all(|(_pre_accounts, result, _post_accounts)| result.result.is_ok())
-    );
+    let results = simulate(&bank, &transactions);
+    assert_eq!(results.len(), transactions.len());
+    let (last, deploy) = results.split_last().unwrap();
+    assert!(deploy.iter().all(Result::is_ok));
     assert_eq!(
-        simulation_results.last().unwrap().1.result,
+        *last,
         Err(TransactionError::InstructionError(
             0,
             InstructionError::UnsupportedProgramId
@@ -336,22 +336,15 @@ fn test_simulate_bundle_close_tombstone_applies_to_later_simulated_invoke() {
             &[&mint_keypair],
         ),
     ];
-    let requested_accounts = vec![vec![]; transactions.len()];
-    let simulation_results = bank.simulate_transactions_unchecked_with_pre_accounts(
-        &transactions,
-        &requested_accounts,
-        &requested_accounts,
-        None,
-    );
-
-    assert_eq!(simulation_results.len(), transactions.len());
-    assert_eq!(simulation_results[0].1.result, Ok(()));
     assert_eq!(
-        simulation_results[1].1.result,
-        Err(TransactionError::InstructionError(
-            0,
-            InstructionError::UnsupportedProgramId
-        )),
+        simulate(&bank, &transactions),
+        [
+            Ok(()),
+            Err(TransactionError::InstructionError(
+                0,
+                InstructionError::UnsupportedProgramId
+            )),
+        ],
     );
     assert_eq!(program_cache_state(&bank, &program_key), (1, true));
 }

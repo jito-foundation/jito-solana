@@ -24,44 +24,12 @@ fn endpoint_from_url_with_tls_config(
 mod tests {
     use {
         super::*,
-        jito_protos::proto::auth::{
-            GenerateAuthChallengeRequest, GenerateAuthChallengeResponse, GenerateAuthTokensRequest,
-            GenerateAuthTokensResponse, RefreshAccessTokenRequest, RefreshAccessTokenResponse,
-            auth_service_server::{AuthService, AuthServiceServer},
-        },
         tokio::time::{Duration, timeout},
         tonic::{
-            Request, Response, Status,
+            service::Routes,
             transport::{Identity, Server, ServerTlsConfig},
         },
     };
-
-    #[derive(Default)]
-    struct ProbeAuthService;
-
-    #[tonic::async_trait]
-    impl AuthService for ProbeAuthService {
-        async fn generate_auth_challenge(
-            &self,
-            _request: Request<GenerateAuthChallengeRequest>,
-        ) -> Result<Response<GenerateAuthChallengeResponse>, Status> {
-            Err(Status::unimplemented("not needed for TLS probe"))
-        }
-
-        async fn generate_auth_tokens(
-            &self,
-            _request: Request<GenerateAuthTokensRequest>,
-        ) -> Result<Response<GenerateAuthTokensResponse>, Status> {
-            Err(Status::unimplemented("not needed for TLS probe"))
-        }
-
-        async fn refresh_access_token(
-            &self,
-            _request: Request<RefreshAccessTokenRequest>,
-        ) -> Result<Response<RefreshAccessTokenResponse>, Status> {
-            Err(Status::unimplemented("not needed for TLS probe"))
-        }
-    }
 
     // Self-signed for `localhost`, valid until 2126. Generated once for these tests only.
     const LOCALHOST_CERT_PEM: &str = "\
@@ -93,7 +61,7 @@ FjbM62CHmc++iReKhOtQ1WmOXIKSqrVAPYjstqh40akSHCjwTG6iKgww
             Server::builder()
                 .tls_config(ServerTlsConfig::new().identity(identity))
                 .unwrap()
-                .add_service(AuthServiceServer::new(ProbeAuthService))
+                .add_routes(Routes::default())
                 .serve_with_incoming(tokio_stream::wrappers::TcpListenerStream::new(listener))
                 .await
                 .unwrap();

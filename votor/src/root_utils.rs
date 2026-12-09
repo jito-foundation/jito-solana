@@ -74,13 +74,17 @@ pub(crate) fn set_root(
             .dependency_tracker
             .as_ref()
             .map(|s| s.get_current_declared_work());
-        config
-            .sender
-            .send((
+        if let Err(chanel_name) = nonblocking_broadcast(
+            my_pubkey,
+            &config.sender,
+            (
                 BankNotification::OptimisticallyConfirmed(new_root_slot, bank_hash),
                 dependency_work,
-            ))
-            .unwrap_or_else(|err| info!("{my_pubkey}: bank_notification_sender failed: {err:?}"));
+            ),
+            "bank_notification_sender",
+        ) {
+            info!("{my_pubkey}: channel {chanel_name} disconnected");
+        }
     }
 }
 
@@ -162,24 +166,30 @@ pub fn check_and_handle_new_root<CB>(
             .dependency_tracker
             .as_ref()
             .map(|s| s.get_current_declared_work());
-        sender
-            .sender
-            .send((BankNotification::NewRootBank(root_bank), dependency_work))
-            .unwrap_or_else(|err| info!("{my_pubkey}: bank_notification_sender failed: {err:?}"));
+        if let Err(channel_name) = nonblocking_broadcast(
+            my_pubkey,
+            &sender.sender,
+            (BankNotification::NewRootBank(root_bank), dependency_work),
+            "bank_notification_sender",
+        ) {
+            info!("{my_pubkey} channel {channel_name} disconnected");
+        }
         if let Some((new_chain, oldest_parent)) = rooted_slot_notifications {
             let dependency_work = sender
                 .dependency_tracker
                 .as_ref()
                 .map(|s| s.get_current_declared_work());
-            sender
-                .sender
-                .send((
+            if let Err(channel_name) = nonblocking_broadcast(
+                my_pubkey,
+                &sender.sender,
+                (
                     BankNotification::NewRootedChain(new_chain, oldest_parent),
                     dependency_work,
-                ))
-                .unwrap_or_else(|err| {
-                    info!("{my_pubkey}: bank_notification_sender failed: {err:?}")
-                });
+                ),
+                "bank_notification_sender",
+            ) {
+                info!("{my_pubkey} channel {channel_name} disconnected");
+            }
         }
     }
     info!("{my_pubkey}: new root {new_root}");
@@ -261,6 +271,17 @@ pub fn set_bank_forks_root<CB>(
     }
     let r_bank_forks = bank_forks.read().unwrap();
     callback(&r_bank_forks);
+}
+
+/// `nonblocking_send` for the bank-notification broadcaster, whose unbounded
+/// channels fail only on disconnect.
+fn nonblocking_broadcast(
+    _my_pubkey: &Pubkey,
+    sender: &solana_rpc::optimistically_confirmed_bank_tracker::BankNotificationBroadcaster,
+    msg: solana_rpc::optimistically_confirmed_bank_tracker::BankNotificationWithDependencyWork,
+    channel_name: &'static str,
+) -> Result<(), &'static str> {
+    sender.send(msg).map_err(|_| channel_name)
 }
 
 #[cfg(test)]

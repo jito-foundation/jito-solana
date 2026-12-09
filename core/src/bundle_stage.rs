@@ -7,13 +7,13 @@ use {
         banking_stage::{
             committer::{CommitTransactionDetails, Committer},
             consume_worker::ConsumeWorkerMetrics,
-            consumer::ProcessTransactionBatchOutput,
+            consumer::{Consumer, ProcessTransactionBatchOutput},
             decision_maker::{BufferedPacketsDecision, DecisionMaker},
             scheduler_messages::MaxAge,
         },
         bundle_stage::{
             bundle_account_locker::BundleAccountLocker,
-            bundle_consumer::BundleConsumer,
+            bundle_consumer::process_and_record_bundle,
             bundle_storage::{BundleStorage, BundleStorageEntry, BundleStorageError},
         },
         packet_bundle::VerifiedPacketBundle,
@@ -26,7 +26,6 @@ use {
     crossbeam_channel::{Receiver, RecvTimeoutError},
     smallvec::SmallVec,
     solana_gossip::cluster_info::ClusterInfo,
-    solana_keypair::Keypair,
     solana_measure::measure_us,
     solana_poh::{poh_recorder::PohRecorder, transaction_recorder::TransactionRecorder},
     solana_pubkey::Pubkey,
@@ -57,8 +56,9 @@ const MAX_BUNDLE_RETRY_DURATION: Duration = Duration::from_millis(40);
 const SLOT_BOUNDARY_CHECK_PERIOD: Duration = Duration::from_millis(10);
 
 // Stats emitted periodically
+#[derive(Default)]
 pub struct BundleStageLoopMetrics {
-    last_report: Instant,
+    last_report: Option<Instant>,
 
     // total received
     num_bundles_received: Saturating<u64>,
@@ -92,42 +92,10 @@ pub struct BundleStageLoopMetrics {
     num_bundles_dropped_duplicate_transaction: Saturating<u64>,
 
     tip_programs_error: Saturating<u64>,
-    // Not reported: the bank whose retryable tip upkeep error was already counted.
-    tip_programs_error_bank_id: Option<solana_runtime::bank::BankId>,
     bundle_lock_errors: Saturating<u64>,
     bundles_processed: Saturating<u64>,
     bundles_failed: Saturating<u64>,
     bundles_retried: Saturating<u64>,
-}
-
-impl Default for BundleStageLoopMetrics {
-    fn default() -> Self {
-        BundleStageLoopMetrics {
-            last_report: Instant::now(),
-            num_bundles_received: Saturating(0),
-            num_packets_received: Saturating(0),
-            newly_buffered_bundles_count: Saturating(0),
-            current_buffered_bundles_count: Saturating(0),
-            current_buffered_packets_count: Saturating(0),
-            cost_model_buffered_bundles_count: Saturating(0),
-            num_bundles_dropped: Saturating(0),
-            num_bundles_cleared: Saturating(0),
-            receive_and_buffer_bundles_elapsed_us: Saturating(0),
-            process_buffered_bundles_elapsed_us: Saturating(0),
-            num_bundles_dropped_empty_batch: Saturating(0),
-            num_bundles_dropped_container_full: Saturating(0),
-            num_bundles_dropped_packet_marked_discard: Saturating(0),
-            num_bundles_dropped_packet_filter_error: Saturating(0),
-            num_bundles_dropped_bundle_too_large: Saturating(0),
-            num_bundles_dropped_duplicate_transaction: Saturating(0),
-            tip_programs_error: Saturating(0),
-            tip_programs_error_bank_id: None,
-            bundle_lock_errors: Saturating(0),
-            bundles_processed: Saturating(0),
-            bundles_failed: Saturating(0),
-            bundles_retried: Saturating(0),
-        }
-    }
 }
 
 impl BundleStageLoopMetrics {
@@ -156,101 +124,87 @@ impl BundleStageLoopMetrics {
     }
 
     fn maybe_report(&mut self, report_interval_ms: u64) {
-        let interval_passed = self.last_report.elapsed().as_millis() >= report_interval_ms as u128;
+        let interval_passed = self.last_report.is_none_or(|last_report| {
+            last_report.elapsed().as_millis() >= report_interval_ms as u128
+        });
         if interval_passed && self.has_data() {
             datapoint_info!(
                 "bundle_stage-loop_stats",
-                (
-                    "num_bundles_received",
-                    self.num_bundles_received.0 as i64,
-                    i64
-                ),
-                (
-                    "num_packets_received",
-                    self.num_packets_received.0 as i64,
-                    i64
-                ),
+                ("num_bundles_received", self.num_bundles_received.0, i64),
+                ("num_packets_received", self.num_packets_received.0, i64),
                 (
                     "newly_buffered_bundles_count",
-                    self.newly_buffered_bundles_count.0 as i64,
+                    self.newly_buffered_bundles_count.0,
                     i64
                 ),
                 (
                     "current_buffered_bundles_count",
-                    self.current_buffered_bundles_count.0 as i64,
+                    self.current_buffered_bundles_count.0,
                     i64
                 ),
                 (
                     "current_buffered_packets_count",
-                    self.current_buffered_packets_count.0 as i64,
+                    self.current_buffered_packets_count.0,
                     i64
                 ),
                 (
                     "cost_model_buffered_bundles_count",
-                    self.cost_model_buffered_bundles_count.0 as i64,
+                    self.cost_model_buffered_bundles_count.0,
                     i64
                 ),
-                (
-                    "num_bundles_dropped",
-                    self.num_bundles_dropped.0 as i64,
-                    i64
-                ),
-                (
-                    "num_bundles_cleared",
-                    self.num_bundles_cleared.0 as i64,
-                    i64
-                ),
+                ("num_bundles_dropped", self.num_bundles_dropped.0, i64),
+                ("num_bundles_cleared", self.num_bundles_cleared.0, i64),
                 (
                     "receive_and_buffer_bundles_elapsed_us",
-                    self.receive_and_buffer_bundles_elapsed_us.0 as i64,
+                    self.receive_and_buffer_bundles_elapsed_us.0,
                     i64
                 ),
                 (
                     "process_buffered_bundles_elapsed_us",
-                    self.process_buffered_bundles_elapsed_us.0 as i64,
+                    self.process_buffered_bundles_elapsed_us.0,
                     i64
                 ),
                 (
                     "num_bundles_dropped_empty_batch",
-                    self.num_bundles_dropped_empty_batch.0 as i64,
+                    self.num_bundles_dropped_empty_batch.0,
                     i64
                 ),
                 (
                     "num_bundles_dropped_container_full",
-                    self.num_bundles_dropped_container_full.0 as i64,
+                    self.num_bundles_dropped_container_full.0,
                     i64
                 ),
                 (
                     "num_bundles_dropped_packet_marked_discard",
-                    self.num_bundles_dropped_packet_marked_discard.0 as i64,
+                    self.num_bundles_dropped_packet_marked_discard.0,
                     i64
                 ),
                 (
                     "num_bundles_dropped_packet_filter_error",
-                    self.num_bundles_dropped_packet_filter_error.0 as i64,
+                    self.num_bundles_dropped_packet_filter_error.0,
                     i64
                 ),
                 (
                     "num_bundles_dropped_bundle_too_large",
-                    self.num_bundles_dropped_bundle_too_large.0 as i64,
+                    self.num_bundles_dropped_bundle_too_large.0,
                     i64
                 ),
                 (
                     "num_bundles_dropped_duplicate_transaction",
-                    self.num_bundles_dropped_duplicate_transaction.0 as i64,
+                    self.num_bundles_dropped_duplicate_transaction.0,
                     i64
                 ),
-                ("tip_programs_error", self.tip_programs_error.0 as i64, i64),
-                ("bundle_lock_errors", self.bundle_lock_errors.0 as i64, i64),
-                ("bundles_processed", self.bundles_processed.0 as i64, i64),
-                ("bundles_failed", self.bundles_failed.0 as i64, i64),
-                ("bundles_retried", self.bundles_retried.0 as i64, i64),
+                ("tip_programs_error", self.tip_programs_error.0, i64),
+                ("bundle_lock_errors", self.bundle_lock_errors.0, i64),
+                ("bundles_processed", self.bundles_processed.0, i64),
+                ("bundles_failed", self.bundles_failed.0, i64),
+                ("bundles_retried", self.bundles_retried.0, i64),
             );
         }
         if interval_passed {
             // Also drops the elapsed time of idle loops, which `has_data` ignores.
             *self = Self {
-                tip_programs_error_bank_id: self.tip_programs_error_bank_id,
+                last_report: Some(Instant::now()),
                 ..Self::default()
             };
         }
@@ -317,8 +271,7 @@ impl BundleStage {
             alpenglow_slot_clock,
         );
 
-        let consumer =
-            BundleConsumer::new(committer, transaction_recorder, log_messages_bytes_limit);
+        let consumer = Consumer::new(committer, transaction_recorder, log_messages_bytes_limit);
 
         let block_builder_fee_info = block_builder_fee_info.clone();
         let cluster_info = cluster_info.clone();
@@ -354,7 +307,7 @@ impl BundleStage {
         sharable_banks: SharableBanks,
         mut bundle_receiver: Receiver<VerifiedPacketBundle>,
         mut decision_maker: DecisionMaker,
-        consumer: BundleConsumer,
+        consumer: Consumer,
         exit: Arc<AtomicBool>,
         blacklisted_accounts: HashSet<Pubkey>,
         bundle_account_locker: BundleAccountLocker,
@@ -366,10 +319,13 @@ impl BundleStage {
         let mut last_metrics_update = Instant::now();
         let mut bundle_storage = BundleStorage::with_capacity(2_000);
 
-        let mut bundle_stage_metrics = BundleStageLoopMetrics::default();
+        let mut bundle_stage_metrics = BundleStageLoopMetrics {
+            last_report: Some(Instant::now()),
+            ..BundleStageLoopMetrics::default()
+        };
         let consume_worker_metrics = ConsumeWorkerMetrics::new();
 
-        let mut last_tip_update_bank_id = None;
+        let mut last_tip_update = None;
         while !exit.load(Ordering::Relaxed) {
             let block_engine_processing = Self::block_engine_processing_enabled(
                 &bam_enabled,
@@ -388,7 +344,7 @@ impl BundleStage {
                         &mut bundle_storage,
                         &bundle_account_locker,
                         &mut bundle_stage_metrics,
-                        &mut last_tip_update_bank_id,
+                        &mut last_tip_update,
                         &block_builder_fee_info,
                         &tip_manager,
                         &cluster_info,
@@ -493,11 +449,11 @@ impl BundleStage {
     #[allow(clippy::too_many_arguments)]
     fn process_buffered_bundles(
         decision_maker: &mut DecisionMaker,
-        consumer: &BundleConsumer,
+        consumer: &Consumer,
         bundle_storage: &mut BundleStorage,
         bundle_account_locker: &BundleAccountLocker,
         bundle_stage_metrics: &mut BundleStageLoopMetrics,
-        last_tip_update_bank_id: &mut Option<BankId>,
+        last_tip_update: &mut Option<(BankId, bool)>,
         block_builder_fee_info: &Arc<ArcSwap<BlockBuilderFeeInfo>>,
         tip_manager: &TipManager,
         cluster_info: &Arc<ClusterInfo>,
@@ -513,7 +469,7 @@ impl BundleStage {
                     bundle_account_locker,
                     consumer,
                     bundle_stage_metrics,
-                    last_tip_update_bank_id,
+                    last_tip_update,
                     block_builder_fee_info,
                     tip_manager,
                     cluster_info,
@@ -537,9 +493,9 @@ impl BundleStage {
         bank: &Arc<Bank>,
         bundle_storage: &mut BundleStorage,
         bundle_account_locker: &BundleAccountLocker,
-        consumer: &BundleConsumer,
+        consumer: &Consumer,
         bundle_stage_metrics: &mut BundleStageLoopMetrics,
-        last_tip_update_bank_id: &mut Option<BankId>,
+        last_tip_update: &mut Option<(BankId, bool)>,
         block_builder_fee_info: &Arc<ArcSwap<BlockBuilderFeeInfo>>,
         tip_manager: &TipManager,
         cluster_info: &Arc<ClusterInfo>,
@@ -550,7 +506,8 @@ impl BundleStage {
         let mut bundles = VecDeque::with_capacity(BUNDLE_WINDOW_SIZE.get());
 
         // Tip state lives in the bank, so a same-slot replacement bank needs its own upkeep.
-        if *last_tip_update_bank_id != Some(bank.bank_id()) {
+        // `last_tip_update` is `(bank id, done)`; `false` marks a counted retryable failure.
+        if *last_tip_update != Some((bank.bank_id(), true)) {
             match Self::handle_tip_programs(
                 bank,
                 bundle_account_locker,
@@ -561,14 +518,12 @@ impl BundleStage {
                 consume_worker_metrics,
             ) {
                 Ok(()) => {
-                    *last_tip_update_bank_id = Some(bank.bank_id());
+                    *last_tip_update = Some((bank.bank_id(), true));
                 }
                 Err(BundleExecutionError::ErrorRetryable) => {
                     // Retried every poll until it succeeds, so count and log it once per bank.
-                    if bundle_stage_metrics
-                        .tip_programs_error_bank_id
-                        .replace(bank.bank_id())
-                        != Some(bank.bank_id())
+                    if last_tip_update.replace((bank.bank_id(), false))
+                        != Some((bank.bank_id(), false))
                     {
                         bundle_stage_metrics.tip_programs_error += 1;
                         error!("tip programs error, not processing bundles");
@@ -580,7 +535,7 @@ impl BundleStage {
                     // on this bank. Advance so we do not tight-loop every 10ms poll.
                     bundle_stage_metrics.tip_programs_error += 1;
                     error!("tip programs error, not processing bundles: {err:?}");
-                    *last_tip_update_bank_id = Some(bank.bank_id());
+                    *last_tip_update = Some((bank.bank_id(), true));
                     return;
                 }
             }
@@ -665,7 +620,7 @@ impl BundleStage {
     fn handle_tip_programs(
         bank: &Arc<Bank>,
         bundle_account_locker: &BundleAccountLocker,
-        consumer: &BundleConsumer,
+        consumer: &Consumer,
         tip_manager: &TipManager,
         cluster_info: &Arc<ClusterInfo>,
         block_builder_fee_info: &Arc<ArcSwap<BlockBuilderFeeInfo>>,
@@ -681,81 +636,25 @@ impl BundleStage {
         }
 
         let keypair = cluster_info.keypair();
-
-        Self::handle_initialize_tip_programs(
-            bank,
-            bundle_account_locker,
-            consumer,
-            tip_manager,
-            consume_worker_metrics,
-            &keypair,
-        )?;
-
-        Self::handle_crank_tip_programs(
-            bank,
-            bundle_account_locker,
-            consumer,
-            tip_manager,
-            block_builder_fee_info,
-            consume_worker_metrics,
-            &keypair,
-        )?;
-
-        Ok(())
-    }
-
-    fn handle_initialize_tip_programs(
-        bank: &Arc<Bank>,
-        bundle_account_locker: &BundleAccountLocker,
-        consumer: &BundleConsumer,
-        tip_manager: &TipManager,
-        consume_worker_metrics: &ConsumeWorkerMetrics,
-        keypair: &Keypair,
-    ) -> BundleExecutionResult<()> {
-        let initialize_tip_program_transactions = tip_manager
-            .get_initialize_tip_programs_bundle(bank, keypair)
-            .map_err(|e| {
-                warn!("tip programs initialize error: {e:?}");
-                BundleExecutionError::ErrorNonRetryable
-            })?;
-        if initialize_tip_program_transactions.is_empty() {
-            return Ok(());
-        }
-
         Self::execute_tip_bundle(
             "initialize",
             bank,
-            &initialize_tip_program_transactions,
+            &tip_manager.get_initialize_tip_programs_bundle(bank, &keypair),
             bundle_account_locker,
             consumer,
             consume_worker_metrics,
-        )
-    }
+        )?;
 
-    fn handle_crank_tip_programs(
-        bank: &Arc<Bank>,
-        bundle_account_locker: &BundleAccountLocker,
-        consumer: &BundleConsumer,
-        tip_manager: &TipManager,
-        block_builder_fee_info: &Arc<ArcSwap<BlockBuilderFeeInfo>>,
-        consume_worker_metrics: &ConsumeWorkerMetrics,
-        keypair: &Keypair,
-    ) -> BundleExecutionResult<()> {
         let block_builder_fee_info = block_builder_fee_info.load();
         if block_builder_fee_info.block_builder == Pubkey::default() {
             return Err(BundleExecutionError::ErrorRetryable);
         }
         let crank_tip_program_transactions = tip_manager
-            .get_tip_programs_crank_bundle(bank, keypair, &block_builder_fee_info)
+            .get_tip_programs_crank_bundle(bank, &keypair, &block_builder_fee_info)
             .map_err(|e| {
                 warn!("tip programs crank error: {e:?}");
                 BundleExecutionError::ErrorNonRetryable
             })?;
-
-        if crank_tip_program_transactions.is_empty() {
-            return Ok(());
-        }
-
         Self::execute_tip_bundle(
             "crank",
             bank,
@@ -771,9 +670,12 @@ impl BundleStage {
         bank: &Arc<Bank>,
         transactions: &[impl TransactionWithMeta],
         bundle_account_locker: &BundleAccountLocker,
-        consumer: &BundleConsumer,
+        consumer: &Consumer,
         consume_worker_metrics: &ConsumeWorkerMetrics,
     ) -> BundleExecutionResult<()> {
+        if transactions.is_empty() {
+            return Ok(());
+        }
         let max_age = MaxAge {
             sanitized_epoch: bank.epoch(),
             alt_invalidation_slot: bank.slot(),
@@ -781,7 +683,8 @@ impl BundleStage {
         // SmallVec 2: tip-manager init and crank bundles each have at most two transactions.
         let max_ages: SmallVec<[MaxAge; 2]> = SmallVec::from_elem(max_age, transactions.len());
         let _ = bundle_account_locker.lock_bundle(transactions, bank);
-        let output = consumer.process_and_record_aged_transactions(
+        let output = process_and_record_bundle(
+            consumer,
             bank,
             transactions,
             &max_ages,
@@ -803,56 +706,49 @@ impl BundleStage {
     }
 
     fn to_bundle_result(output: &ProcessTransactionBatchOutput) -> BundleExecutionResult<()> {
-        // If the commit transactions result is ok and all the commit transactions results are committed without an error, return ok.
-        if output
+        // A PoH record error is retryable.
+        let Ok(results) = &output
             .execute_and_commit_transactions_output
             .commit_transactions_result
-            .as_ref()
-            .is_ok_and(|results| {
-                results
-                    .iter()
-                    .all(|r| matches!(r, CommitTransactionDetails::Committed { result: Ok(_), .. }))
+        else {
+            return Err(BundleExecutionError::ErrorRetryable);
+        };
+        // If all the commit transactions results are committed without an error, return ok.
+        if results
+            .iter()
+            .all(|r| matches!(r, CommitTransactionDetails::Committed { result: Ok(_), .. }))
+        {
+            Ok(())
+        }
+        // If there were any cost model throttled transactions or account in use, it's retryable
+        else if output.cost_model_throttled_transactions_count > 0
+            || results.iter().any(|r| {
+                matches!(
+                    r,
+                    CommitTransactionDetails::NotCommitted(TransactionError::AccountInUse)
+                )
             })
         {
-            return Ok(());
+            Err(BundleExecutionError::ErrorRetryable)
         }
-        // If there were any cost model throttled transactions, account in use, or PoH record error, it's retryable
-        else if output.cost_model_throttled_transactions_count > 0
-            || output
-                .execute_and_commit_transactions_output
-                .commit_transactions_result
-                .is_err()
-            || output
-                .execute_and_commit_transactions_output
-                .commit_transactions_result
-                .as_ref()
-                .unwrap()
-                .iter()
-                .any(|r| {
-                    matches!(
-                        r,
-                        CommitTransactionDetails::NotCommitted(TransactionError::AccountInUse)
-                    )
-                })
-        {
-            return Err(BundleExecutionError::ErrorRetryable);
-        }
-
         // If there were any other errors, it's non-retryable
-        Err(BundleExecutionError::ErrorNonRetryable)
+        else {
+            Err(BundleExecutionError::ErrorNonRetryable)
+        }
     }
 
     fn process_bundle(
         bank: &Arc<Bank>,
         bundle: &BundleStorageEntry,
-        consumer: &BundleConsumer,
+        consumer: &Consumer,
         consume_worker_metrics: &ConsumeWorkerMetrics,
     ) -> BundleExecutionResult<()> {
         if bank.is_complete() {
             return Err(BundleExecutionError::ErrorRetryable);
         }
 
-        let output = consumer.process_and_record_aged_transactions(
+        let output = process_and_record_bundle(
+            consumer,
             bank,
             &bundle.transactions,
             &bundle.max_ages,
@@ -889,13 +785,16 @@ impl BundleStage {
 mod tests {
     use {
         super::*,
-        crate::tip_manager::{
-            TipDistributionAccountConfig, TipManagerConfig,
-            tip_distribution::{JitoTipDistributionConfig, TipDistributionAccount},
-            tip_payment::JitoTipPaymentConfig,
+        crate::{
+            bundle_stage::bundle_storage::tests::insert_tx,
+            tip_manager::{
+                TipDistributionAccountConfig, TipManagerConfig, tip_payment::JitoTipPaymentConfig,
+            },
         },
         agave_feature_set::FeatureSet,
+        borsh::BorshDeserialize,
         crossbeam_channel::{Sender, bounded},
+        solana_account::{AccountSharedData, ReadableAccount},
         solana_cluster_type::ClusterType,
         solana_fee_calculator::{DEFAULT_TARGET_LAMPORTS_PER_SIGNATURE, FeeRateGovernor},
         solana_genesis_config::GenesisConfig,
@@ -931,40 +830,36 @@ mod tests {
         tempfile::TempDir,
     };
 
-    /// Creates a recorder with `bank` installed as the working bank. Recorded batches stay in the
-    /// returned receiver; `BlockCreationLoop` drains it in production.
-    fn create_test_recorder(
-        bank: Arc<Bank>,
-        blockstore: Arc<Blockstore>,
-    ) -> (
-        Arc<AtomicBool>,
-        Arc<RwLock<PohRecorder>>,
-        TransactionRecorder,
-        RecordReceiver,
-    ) {
-        let leader_schedule_cache = Arc::new(LeaderScheduleCache::new_from_bank(&bank));
-        let exit = Arc::new(AtomicBool::new(false));
-        let (mut poh_recorder, _entry_receiver) = PohRecorder::new(
-            bank.tick_height(),
-            bank.last_blockhash(),
-            bank.clone(),
-            Some((4, 4)),
-            bank.ticks_per_slot(),
-            blockstore,
-            &leader_schedule_cache,
-            exit.clone(),
-        );
-        poh_recorder.set_bank_for_test(bank.clone());
+    fn cluster_info_for(keypair: Arc<Keypair>) -> Arc<ClusterInfo> {
+        Arc::new(ClusterInfo::new(
+            ContactInfo::new_localhost(&keypair.pubkey(), timestamp()),
+            keypair,
+            SocketAddrSpace::Unspecified,
+        ))
+    }
 
-        let (record_sender, mut record_receiver) = record_channels(false);
-        record_receiver.restart(bank.bank_id());
-
-        (
-            exit,
-            Arc::new(RwLock::new(poh_recorder)),
+    /// Recorded batches stay in the returned receiver; `BlockCreationLoop` drains it in production.
+    fn new_consumer() -> (Consumer, RecordReceiver) {
+        let (record_sender, record_receiver) = record_channels(false);
+        let consumer = Consumer::new(
+            Committer::new(None, None),
             TransactionRecorder::new(record_sender),
-            record_receiver,
-        )
+            None,
+        );
+        (consumer, record_receiver)
+    }
+
+    /// A `TipManager` for the real tip programs that the test genesis deploys.
+    fn jito_tip_manager(merkle_root_upload_authority: Pubkey, vote_account: Pubkey) -> TipManager {
+        TipManager::new(TipManagerConfig {
+            tip_payment_program_id: Pubkey::from(jito_tip_payment::id().to_bytes()),
+            tip_distribution_program_id: Pubkey::from(jito_tip_distribution::id().to_bytes()),
+            tip_distribution_account_config: TipDistributionAccountConfig {
+                merkle_root_upload_authority,
+                vote_account,
+                commission_bps: 10,
+            },
+        })
     }
 
     /// Waits briefly for the next recorded batch and returns its transaction count.
@@ -975,6 +870,16 @@ mod tests {
             .ok()?;
         record_receiver.on_received_record();
         Some(record.transactions.len())
+    }
+
+    /// Returns how many transactions are recorded within two seconds.
+    fn recorded_tx_count_for_2s(record_receiver: &RecordReceiver) -> usize {
+        let start = Instant::now();
+        let mut tx_count = 0;
+        while start.elapsed() < Duration::from_secs(2) {
+            tx_count += recv_recorded_transaction_count(record_receiver).unwrap_or(0);
+        }
+        tx_count
     }
 
     struct TestFixture {
@@ -1040,19 +945,9 @@ mod tests {
         bool,
         crate::tip_manager::Result<SmallVec<[RuntimeTransaction<SanitizedTransaction>; 2]>>,
     ) {
-        let tip_manager = TipManager::new(TipManagerConfig {
-            tip_payment_program_id: Pubkey::from(jito_tip_payment::id().to_bytes()),
-            tip_distribution_program_id: Pubkey::from(jito_tip_distribution::id().to_bytes()),
-            tip_distribution_account_config: TipDistributionAccountConfig {
-                merkle_root_upload_authority: leader_keypair.pubkey(),
-                vote_account,
-                commission_bps: 10,
-            },
-        });
+        let tip_manager = jito_tip_manager(leader_keypair.pubkey(), vote_account);
 
-        let init_txs = tip_manager
-            .get_initialize_tip_programs_bundle(bank, leader_keypair)
-            .unwrap();
+        let init_txs = tip_manager.get_initialize_tip_programs_bundle(bank, leader_keypair);
         let batch = bank.prepare_sanitized_batch(&init_txs);
         let (results, _) = bank.load_execute_and_commit_transactions(
             &batch,
@@ -1091,30 +986,11 @@ mod tests {
         // Clock observations arrive after the decision maker is created.
 
         let mut storage = BundleStorage::with_capacity(1);
-        storage
-            .insert_bundle(
-                VerifiedPacketBundle::new(PacketBatch::from(vec![
-                    BytesPacket::from_data(test_tx()).unwrap(),
-                ])),
-                &bank,
-                &bank,
-                &HashSet::default(),
-            )
-            .unwrap();
-        let (record_sender, _record_receiver) = solana_poh::record_channels::record_channels(false);
-        let consumer = BundleConsumer::new(
-            Committer::new(None, None),
-            TransactionRecorder::new(record_sender),
-            None,
-        );
+        insert_tx(&mut storage, &bank, &bank, &test_tx());
+        let (consumer, _record_receiver) = new_consumer();
         let mut metrics = BundleStageLoopMetrics::default();
-        let mut last_tip_update_bank_id = None;
-        let identity = Arc::new(Keypair::new());
-        let cluster_info = Arc::new(ClusterInfo::new(
-            ContactInfo::new_localhost(&identity.pubkey(), timestamp()),
-            identity,
-            SocketAddrSpace::Unspecified,
-        ));
+        let mut last_tip_update = None;
+        let cluster_info = cluster_info_for(Arc::new(Keypair::new()));
 
         // Hold before and during our leader window, then drop after it ends.
         // PoH stays at tick zero throughout, far outside the PoH buffering window.
@@ -1126,7 +1002,7 @@ mod tests {
                 &mut storage,
                 &BundleAccountLocker::default(),
                 &mut metrics,
-                &mut last_tip_update_bank_id,
+                &mut last_tip_update,
                 &Arc::new(ArcSwap::from_pointee(BlockBuilderFeeInfo::default())),
                 &TipManager::new(TipManagerConfig::default()),
                 &cluster_info,
@@ -1144,19 +1020,34 @@ mod tests {
     #[test]
     fn test_missing_block_builder_fee_info_is_retryable() {
         let bank = Arc::new(Bank::new_for_tests(&GenesisConfig::default()));
-        let (record_sender, _record_receiver) = solana_poh::record_channels::record_channels(false);
-        let committer = Committer::new(None, None);
-        let consumer =
-            BundleConsumer::new(committer, TransactionRecorder::new(record_sender), None);
+        let config = TipManagerConfig::default();
+        let tip_manager = TipManager::new(config.clone());
+        // Both tip programs are initialized, so only the crank needs block-builder info.
+        for (config_pubkey, program_id) in [
+            (
+                tip_manager.tip_payment_config_pubkey(),
+                config.tip_payment_program_id,
+            ),
+            (
+                tip_manager.tip_distribution_config_pubkey(),
+                config.tip_distribution_program_id,
+            ),
+        ] {
+            bank.store_account(
+                &config_pubkey,
+                &AccountSharedData::new_with_data(1, vec![0; 8], &program_id),
+            );
+        }
+        let (consumer, _record_receiver) = new_consumer();
 
-        let result = BundleStage::handle_crank_tip_programs(
+        let result = BundleStage::handle_tip_programs(
             &bank,
             &BundleAccountLocker::default(),
             &consumer,
-            &TipManager::new(TipManagerConfig::default()),
+            &tip_manager,
+            &cluster_info_for(Arc::new(Keypair::new())),
             &Arc::new(ArcSwap::from_pointee(BlockBuilderFeeInfo::default())),
             &ConsumeWorkerMetrics::new(),
-            &Keypair::new(),
         );
 
         assert_matches!(result, Err(BundleExecutionError::ErrorRetryable));
@@ -1167,21 +1058,8 @@ mod tests {
         let bank = Bank::new_for_tests(&GenesisConfig::default());
         let mut bundle_storage = BundleStorage::with_capacity(2);
         let bam_enabled = AtomicU8::new(BamConnectionState::Disconnected as u8);
-        let insert_bundle = |storage: &mut BundleStorage| {
-            storage
-                .insert_bundle(
-                    VerifiedPacketBundle::new(PacketBatch::from(vec![
-                        BytesPacket::from_data(test_tx()).unwrap(),
-                    ])),
-                    &bank,
-                    &bank,
-                    &HashSet::default(),
-                )
-                .unwrap();
-        };
-
         for _ in 0..2 {
-            insert_bundle(&mut bundle_storage);
+            insert_tx(&mut bundle_storage, &bank, &bank, &test_tx());
         }
         let retryable_bundle = bundle_storage.pop_bundle(bank.slot()).unwrap();
         bundle_storage.retry_bundle(retryable_bundle);
@@ -1217,10 +1095,8 @@ mod tests {
             assert!(!block_engine_processing);
 
             // A stream response received during this iteration must also be discarded.
-            insert_bundle(&mut bundle_storage);
-            if !block_engine_processing {
-                bundle_storage.clear();
-            }
+            insert_tx(&mut bundle_storage, &bank, &bank, &test_tx());
+            bundle_storage.clear();
             manager.join().unwrap();
         });
 
@@ -1263,11 +1139,7 @@ mod tests {
             transfer(mint, &forked, 1, p1.last_blockhash()),
             transfer(mint, &recipient, 1, root.last_blockhash()),
         ] {
-            let packet = BytesPacket::from_data(tx).unwrap();
-            let bundle = VerifiedPacketBundle::new(PacketBatch::from(vec![packet]));
-            storage
-                .insert_bundle(bundle, &root, &b1, &HashSet::default())
-                .unwrap();
+            insert_tx(&mut storage, &root, &b1, &tx);
         }
 
         let mut leader_state = SharedLeaderState::new(0, None, None);
@@ -1280,19 +1152,9 @@ mod tests {
         )));
         let mut decision_maker =
             DecisionMaker::new(leader_state.clone(), SharedAlpenglowSlotClock::default());
-        let (record_sender, mut record_receiver) = record_channels(false);
+        let (consumer, mut record_receiver) = new_consumer();
         record_receiver.restart(b2.bank_id());
-        let consumer = BundleConsumer::new(
-            Committer::new(None, None),
-            TransactionRecorder::new(record_sender),
-            None,
-        );
-        let identity = Arc::new(Keypair::new());
-        let cluster_info = Arc::new(ClusterInfo::new(
-            ContactInfo::new_localhost(&identity.pubkey(), timestamp()),
-            identity,
-            SocketAddrSpace::Unspecified,
-        ));
+        let cluster_info = cluster_info_for(Arc::new(Keypair::new()));
         // Free rent skips tip upkeep, so any starting marker works.
         let mut last_tip_update = <_ as Default>::default();
         let mut process = |storage: &mut BundleStorage| {
@@ -1402,35 +1264,40 @@ mod tests {
                 .expect("Expected to be able to open database ledger"),
         );
 
-        let (exit, poh_recorder, transaction_recorder, record_receiver) =
-            create_test_recorder(bank.clone(), blockstore);
-
-        let cluster_info = Arc::new(ClusterInfo::new(
-            ContactInfo::new_localhost(&leader_keypair.pubkey(), timestamp()),
-            Arc::new(leader_keypair.insecure_clone()),
-            SocketAddrSpace::Unspecified,
-        ));
+        // A recorder with `bank` installed as the working bank. Recorded batches stay in
+        // `record_receiver`; `BlockCreationLoop` drains it in production.
+        let leader_schedule_cache = Arc::new(LeaderScheduleCache::new_from_bank(&bank));
+        let exit = Arc::new(AtomicBool::new(false));
+        let (mut poh_recorder, _entry_receiver) = PohRecorder::new(
+            bank.tick_height(),
+            bank.last_blockhash(),
+            bank.clone(),
+            Some((4, 4)),
+            bank.ticks_per_slot(),
+            blockstore,
+            &leader_schedule_cache,
+            exit.clone(),
+        );
+        poh_recorder.set_bank_for_test(bank.clone());
+        let poh_recorder = Arc::new(RwLock::new(poh_recorder));
+        let (record_sender, mut record_receiver) = record_channels(false);
+        record_receiver.restart(bank.bank_id());
 
         let (verified_bundle_sender, verified_bundle_receiver) = bounded(1024);
         let bundle_stage = BundleStage::new(
-            &cluster_info,
+            &cluster_info_for(Arc::new(leader_keypair)),
             bank_forks,
             &poh_recorder,
             SharedAlpenglowSlotClock::default(),
-            transaction_recorder,
+            TransactionRecorder::new(record_sender),
             verified_bundle_receiver,
             None,
             None,
             exit.clone(),
-            TipManager::new(TipManagerConfig {
-                tip_payment_program_id: Pubkey::from(jito_tip_payment::id().to_bytes()),
-                tip_distribution_program_id: Pubkey::from(jito_tip_distribution::id().to_bytes()),
-                tip_distribution_account_config: TipDistributionAccountConfig {
-                    merkle_root_upload_authority: Pubkey::new_unique(),
-                    vote_account: genesis_config_info.voting_keypair.pubkey(),
-                    commission_bps: 10,
-                },
-            }),
+            jito_tip_manager(
+                Pubkey::new_unique(),
+                genesis_config_info.voting_keypair.pubkey(),
+            ),
             BundleAccountLocker::default(),
             &Arc::new(ArcSwap::from_pointee(BlockBuilderFeeInfo {
                 block_builder: genesis_config_info.validator_pubkey,
@@ -1462,33 +1329,19 @@ mod tests {
         } = create_genesis_config(2);
         let (root, bank_forks) =
             Bank::new_with_bank_forks_for_tests(&genesis_config_info.genesis_config);
-        let tip_manager = TipManager::new(TipManagerConfig {
-            tip_payment_program_id: Pubkey::from(jito_tip_payment::id().to_bytes()),
-            tip_distribution_program_id: Pubkey::from(jito_tip_distribution::id().to_bytes()),
-            tip_distribution_account_config: TipDistributionAccountConfig {
-                merkle_root_upload_authority: Pubkey::new_unique(),
-                vote_account: genesis_config_info.voting_keypair.pubkey(),
-                commission_bps: 10,
-            },
-        });
+        let tip_manager = jito_tip_manager(
+            Pubkey::new_unique(),
+            genesis_config_info.voting_keypair.pubkey(),
+        );
         let block_builder_fee_info = Arc::new(ArcSwap::from_pointee(BlockBuilderFeeInfo {
             block_builder: leader_keypair.pubkey(),
             block_builder_commission: 10,
         }));
-        let cluster_info = Arc::new(ClusterInfo::new(
-            ContactInfo::new_localhost(&leader_keypair.pubkey(), timestamp()),
-            Arc::new(leader_keypair),
-            SocketAddrSpace::Unspecified,
-        ));
-        let (record_sender, mut record_receiver) = record_channels(false);
-        let consumer = BundleConsumer::new(
-            Committer::new(None, None),
-            TransactionRecorder::new(record_sender),
-            None,
-        );
+        let cluster_info = cluster_info_for(Arc::new(leader_keypair));
+        let (consumer, mut record_receiver) = new_consumer();
 
         // A bank, then its same-slot replacement: each needs its own tip upkeep.
-        let mut last_tip_update_bank_id = None;
+        let mut last_tip_update = None;
         for which in ["first", "replacement"] {
             let bank = Bank::new_from_parent(root.clone(), SlotLeader::new_unique(), 1);
             bank_forks.write().unwrap().insert(bank);
@@ -1500,7 +1353,7 @@ mod tests {
                 &BundleAccountLocker::default(),
                 &consumer,
                 &mut BundleStageLoopMetrics::default(),
-                &mut last_tip_update_bank_id,
+                &mut last_tip_update,
                 &block_builder_fee_info,
                 &tip_manager,
                 &cluster_info,
@@ -1527,16 +1380,8 @@ mod tests {
         // initialize tip distribution account
         // change tip receiver and block builder
         const NUM_TXS_EXPECTED: usize = 4;
-        let mut tx_count = 0;
-        let start = Instant::now();
-        while start.elapsed() < Duration::from_secs(2) {
-            if let Some(num_transactions) =
-                recv_recorded_transaction_count(&fixture.record_receiver)
-            {
-                tx_count += num_transactions;
-            }
-            assert!(tx_count <= NUM_TXS_EXPECTED, "tx_count: {tx_count}");
-        }
+        let tx_count = recorded_tx_count_for_2s(&fixture.record_receiver);
+        assert!(tx_count <= NUM_TXS_EXPECTED, "tx_count: {tx_count}");
 
         let tip_payment_config_account = fixture
             .bank
@@ -1545,7 +1390,7 @@ mod tests {
         let tip_distribution_config_account = fixture
             .bank
             .get_account(
-                &JitoTipDistributionConfig::find_program_address(&jito_tip_distribution::id()).0,
+                &JitoTipPaymentConfig::find_program_address(&jito_tip_distribution::id()).0,
             )
             .unwrap();
 
@@ -1554,18 +1399,27 @@ mod tests {
             &jito_tip_payment::id(),
         )
         .unwrap();
-        let tip_distribution_config = JitoTipDistributionConfig::from_account_shared_data(
-            &tip_distribution_config_account,
-            &jito_tip_distribution::id(),
-        )
-        .unwrap();
+        assert_eq!(
+            tip_distribution_config_account.owner(),
+            &jito_tip_distribution::id()
+        );
+        let (discriminator, tip_distribution_config) =
+            tip_distribution_config_account.data().split_at(8);
+        // Both programs' `Config` accounts use Anchor's `Config` discriminator.
+        assert_eq!(discriminator, JitoTipPaymentConfig::DISCRIMINATOR);
+        let (authority, expired_funds_account, num_epochs_valid, max_validator_commission_bps, _) =
+            <(Pubkey, Pubkey, u64, u16, u8)>::try_from_slice(&tip_distribution_config[..75])
+                .unwrap();
 
         assert_eq!(
             tip_payment_config.tip_receiver(),
-            TipDistributionAccount::find_program_address(
+            Pubkey::find_program_address(
+                &[
+                    b"TIP_DISTRIBUTION_ACCOUNT",
+                    fixture.genesis_config_info.voting_keypair.pubkey().as_ref(),
+                    &fixture.bank.epoch().to_le_bytes(),
+                ],
                 &jito_tip_distribution::id(),
-                &fixture.genesis_config_info.voting_keypair.pubkey(),
-                fixture.bank.epoch()
             )
             .0
         );
@@ -1575,19 +1429,13 @@ mod tests {
         );
         assert_eq!(tip_payment_config.block_builder_commission_pct(), 10);
 
+        assert_eq!(authority, fixture.genesis_config_info.validator_pubkey);
         assert_eq!(
-            tip_distribution_config.authority(),
+            expired_funds_account,
             fixture.genesis_config_info.validator_pubkey
         );
-        assert_eq!(
-            tip_distribution_config.expired_funds_account(),
-            fixture.genesis_config_info.validator_pubkey
-        );
-        assert_eq!(tip_distribution_config.num_epochs_valid(), 10);
-        assert_eq!(
-            tip_distribution_config.max_validator_commission_bps(),
-            10000
-        );
+        assert_eq!(num_epochs_valid, 10);
+        assert_eq!(max_validator_commission_bps, 10000);
 
         drop(fixture.bundle_sender);
         fixture.exit.store(true, Ordering::Relaxed);
@@ -1681,17 +1529,9 @@ mod tests {
 
         fixture.bundle_sender.send(verified_bundle).unwrap();
 
-        let start = Instant::now();
         const MAX_EXPECTED_TXS: usize = 4; // 4 initial for tips
-        let mut tx_count = 0;
-        while start.elapsed() < Duration::from_secs(2) {
-            if let Some(num_transactions) =
-                recv_recorded_transaction_count(&fixture.record_receiver)
-            {
-                tx_count += num_transactions;
-                assert!(tx_count <= MAX_EXPECTED_TXS, "tx_count: {tx_count}");
-            }
-        }
+        let tx_count = recorded_tx_count_for_2s(&fixture.record_receiver);
+        assert!(tx_count <= MAX_EXPECTED_TXS, "tx_count: {tx_count}");
 
         fixture.exit.store(true, Ordering::Relaxed);
         fixture.bundle_stage.join().unwrap();
@@ -1716,17 +1556,9 @@ mod tests {
 
         fixture.bundle_sender.send(verified_bundle).unwrap();
 
-        let start = Instant::now();
         const MAX_EXPECTED_TXS: usize = 5; // 4 initial for tips
-        let mut tx_count = 0;
-        while start.elapsed() < Duration::from_secs(2) {
-            if let Some(num_transactions) =
-                recv_recorded_transaction_count(&fixture.record_receiver)
-            {
-                tx_count += num_transactions;
-                assert!(tx_count <= MAX_EXPECTED_TXS, "tx_count: {tx_count}");
-            }
-        }
+        let tx_count = recorded_tx_count_for_2s(&fixture.record_receiver);
+        assert!(tx_count <= MAX_EXPECTED_TXS, "tx_count: {tx_count}");
 
         assert_eq!(
             fixture.bank.get_balance(&kp.pubkey()),
@@ -1746,16 +1578,8 @@ mod tests {
         ]));
         fixture.bundle_sender.send(verified_bundle).unwrap();
 
-        let start = Instant::now();
-        let mut tx_count = 0;
-        while start.elapsed() < Duration::from_secs(2) {
-            if let Some(num_transactions) =
-                recv_recorded_transaction_count(&fixture.record_receiver)
-            {
-                tx_count += num_transactions;
-                assert_eq!(tx_count, 0, "tx_count: {tx_count}");
-            }
-        }
+        let tx_count = recorded_tx_count_for_2s(&fixture.record_receiver);
+        assert_eq!(tx_count, 0, "tx_count: {tx_count}");
 
         assert_eq!(
             fixture.bank.get_balance(&kp.pubkey()),

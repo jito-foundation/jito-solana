@@ -566,17 +566,12 @@ impl PohRecorder {
             // Only update if `set_shared_state` is true.
             // If `false` it is the caller's responsibility to set the shared state.
             if set_shared_state {
-                let atomic_batches_enabled =
-                    self.shared_leader_state.load().atomic_batches_enabled();
-                self.shared_leader_state.store(Arc::new(
-                    LeaderState::new_with_atomic_batches_enabled(
-                        None,
-                        self.tick_height(),
-                        leader_first_tick_height,
-                        next_leader_slot,
-                        atomic_batches_enabled,
-                    ),
-                ));
+                self.shared_leader_state.store(Arc::new(LeaderState::new(
+                    None,
+                    self.tick_height(),
+                    leader_first_tick_height,
+                    next_leader_slot,
+                )));
             }
 
             datapoint_info!(
@@ -1102,12 +1097,14 @@ impl SharedLeaderState {
         leader_first_tick_height: Option<u64>,
         next_leader_slot_range: Option<(Slot, Slot)>,
     ) -> Self {
-        let inner = LeaderState::new(
-            None,
-            tick_height,
+        let inner = LeaderState {
+            working_bank: None,
+            bank_slot: None,
+            atomic_batches_enabled: AtomicBool::new(true),
+            tick_height: AtomicU64::new(tick_height),
             leader_first_tick_height,
             next_leader_slot_range,
-        );
+        };
         Self(Arc::new(ArcSwap::from_pointee(inner)))
     }
 
@@ -1262,14 +1259,14 @@ mod tests {
         );
         assert!(poh_recorder.working_bank.is_some());
         poh_recorder.update_next_leader_slot(Some((8, 11))); // must keep the gate closed
-        poh_recorder.clear_bank(true);
-        assert!(poh_recorder.working_bank.is_none());
         assert!(
             !poh_recorder
                 .shared_leader_state
                 .load()
                 .atomic_batches_enabled()
         );
+        poh_recorder.clear_bank(true);
+        assert!(poh_recorder.working_bank.is_none());
     }
 
     #[test]

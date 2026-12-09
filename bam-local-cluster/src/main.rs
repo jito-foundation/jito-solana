@@ -21,16 +21,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         .arg(
             Arg::with_name("quiet")
                 .long("quiet")
-                .help("Quiet mode does not tail the validator log files to stdout")
-                .takes_value(false)
-                .required(false),
+                .help("Quiet mode does not tail the validator log files to stdout"),
         )
         .arg(
             Arg::with_name("skip-last-validator")
                 .long("skip-last-validator")
-                .help("Skip starting the last validator in the configuration")
-                .takes_value(false)
-                .required(false),
+                .help("Skip starting the last validator in the configuration"),
         )
         .arg(
             Arg::with_name("features-config")

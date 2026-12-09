@@ -34,7 +34,7 @@ pub struct JitoTipPaymentConfig {
 }
 
 impl JitoTipPaymentConfig {
-    const DISCRIMINATOR: &'static [u8] = &[155, 12, 170, 224, 30, 250, 204, 130];
+    pub(crate) const DISCRIMINATOR: &'static [u8] = &[155, 12, 170, 224, 30, 250, 204, 130];
 
     pub(crate) fn from_account_shared_data(
         account_shared_data: &AccountSharedData,
@@ -75,44 +75,5 @@ impl JitoTipPaymentConfig {
 
     pub fn block_builder_commission_pct(&self) -> u64 {
         self.block_builder_commission_pct
-    }
-}
-
-pub struct InitializeTipPaymentInstruction;
-
-impl InitializeTipPaymentInstruction {
-    const DISCRIMINATOR: &'static [u8] = &[175, 175, 109, 31, 13, 152, 155, 237];
-
-    pub fn to_instruction_data(config_bump: u8, tip_bumps: [u8; 8]) -> Vec<u8> {
-        let mut data = Vec::with_capacity(Self::DISCRIMINATOR.len() + 9);
-        data.extend_from_slice(Self::DISCRIMINATOR);
-        data.push(config_bump);
-        data.extend_from_slice(&tip_bumps);
-        data
-    }
-}
-
-pub struct ChangeTipReceiverInstruction;
-
-impl ChangeTipReceiverInstruction {
-    const DISCRIMINATOR: &'static [u8] = &[69, 99, 22, 71, 11, 231, 86, 143];
-
-    pub fn to_instruction_data() -> Vec<u8> {
-        let mut data = Vec::with_capacity(Self::DISCRIMINATOR.len());
-        data.extend_from_slice(Self::DISCRIMINATOR);
-        data
-    }
-}
-
-pub struct ChangeBlockBuilderInstruction;
-
-impl ChangeBlockBuilderInstruction {
-    const DISCRIMINATOR: &'static [u8] = &[134, 80, 38, 137, 165, 21, 114, 123];
-
-    pub fn to_instruction_data(block_builder_commission: u64) -> Vec<u8> {
-        let mut data = Vec::with_capacity(Self::DISCRIMINATOR.len() + 8);
-        data.extend_from_slice(Self::DISCRIMINATOR);
-        data.extend_from_slice(&block_builder_commission.to_le_bytes());
-        data
     }
 }

@@ -178,20 +178,8 @@ impl Consumer {
         output
     }
 
-    pub fn process_and_record_aged_transactions(
-        &self,
-        bank: &Bank,
-        txs: &[impl TransactionWithMeta],
-        max_ages: &[MaxAge],
-        flags: &ExecutionFlags,
-    ) -> ProcessTransactionBatchOutput {
-        self.process_and_record_aged_transactions_with_policy(
-            bank, txs, max_ages, flags, None, false, None,
-        )
-    }
-
     /// Supplied admission results must have reserved costs on `bank`; this call settles them.
-    pub fn process_and_record_aged_transactions_with_policy(
+    pub fn process_and_record_aged_transactions(
         &self,
         bank: &Bank,
         txs: &[impl TransactionWithMeta],
@@ -296,19 +284,13 @@ impl Consumer {
                             let Some(l_bundle_account_locker) = &l_bundle_account_locker else {
                                 return Ok(());
                             };
-                            let transactions_account_locks =
-                                TransactionAccountLocksIterator::new(tx)
-                                    .accounts_with_is_writable();
-                            for (acc, writable) in transactions_account_locks {
-                                let is_writable_conflict = writable
-                                    && (l_bundle_account_locker.write_locks().contains_key(acc)
-                                        || l_bundle_account_locker.read_locks().contains_key(acc));
-                                let is_read_conflict = !writable
-                                    && l_bundle_account_locker.write_locks().contains_key(acc);
-
-                                if is_writable_conflict || is_read_conflict {
-                                    return Err(TransactionError::AccountInUse);
-                                }
+                            if TransactionAccountLocksIterator::new(tx)
+                                .accounts_with_is_writable()
+                                .any(|(acc, writable)| {
+                                    l_bundle_account_locker.conflicts(acc, writable)
+                                })
+                            {
+                                return Err(TransactionError::AccountInUse);
                             }
                             Ok(())
                         }
@@ -751,7 +733,6 @@ mod tests {
         solana_pubkey::Pubkey,
         solana_runtime::{
             bank_forks::BankForks,
-            prioritization_fee_cache::PrioritizationFeeCache,
             transaction_execution::{TransactionStatusMessage, TransactionStatusSender},
         },
         solana_runtime_transaction::runtime_transaction::RuntimeTransaction,
@@ -812,20 +793,6 @@ mod tests {
         bank: Arc<Bank>,
         transactions: Vec<Transaction>,
     ) -> ProcessTransactionBatchOutput {
-        execute_transactions_for_test_with_policy(
-            bank,
-            transactions,
-            BundleAccountLocker::default(),
-            false,
-        )
-    }
-
-    fn execute_transactions_for_test_with_policy(
-        bank: Arc<Bank>,
-        transactions: Vec<Transaction>,
-        bundle_account_locker: BundleAccountLocker,
-        revert_on_error: bool,
-    ) -> ProcessTransactionBatchOutput {
         let transactions = sanitize_transactions(transactions);
 
         let (record_sender, mut record_receiver) = record_channels(false);
@@ -834,12 +801,7 @@ mod tests {
 
         let committer = Committer::new(None, None);
         let consumer = Consumer::new(committer, recorder, None);
-        consumer.process_and_record_transactions_with_policy(
-            &bank,
-            &transactions,
-            Some(&bundle_account_locker),
-            revert_on_error,
-        )
+        consumer.process_and_record_transactions(&bank, &transactions)
     }
 
     fn generate_new_address_lookup_table(
@@ -1742,7 +1704,7 @@ mod tests {
                 &AccountSharedData::empty(1, &system_program::id()),
             );
             let expected_error = resanitize().unwrap_err();
-            let output = consumer.process_and_record_aged_transactions_with_policy(
+            let output = consumer.process_and_record_aged_transactions(
                 &bank,
                 transactions,
                 &[max_age],
@@ -1827,7 +1789,7 @@ mod tests {
             sanitized_epoch: bank.epoch(),
             alt_invalidation_slot: bank.slot(),
         };
-        let output = consumer.process_and_record_aged_transactions_with_policy(
+        let output = consumer.process_and_record_aged_transactions(
             &bank,
             &transactions,
             &[max_age; 2],
@@ -1880,13 +1842,13 @@ mod tests {
 
     #[test]
     fn test_process_and_record_transactions_with_pre_results_with_bundle_account_locks() {
-        agave_logger::setup();
-        let GenesisConfigInfo {
-            genesis_config,
+        let TestFrame {
             mint_keypair,
+            bank,
+            record_receiver: _record_receiver,
+            consumer,
             ..
-        } = create_slow_genesis_config(10_000);
-        let (bank, _bank_forks) = Bank::new_with_bank_forks_for_tests(&genesis_config);
+        } = setup_test(None);
 
         let pubkey = solana_pubkey::new_rand();
 
@@ -1894,7 +1856,7 @@ mod tests {
             &mint_keypair,
             &pubkey,
             1,
-            genesis_config.hash(),
+            bank.last_blockhash(),
         )]);
 
         let bundle_account_locker = BundleAccountLocker::default();
@@ -1902,13 +1864,6 @@ mod tests {
         bundle_account_locker
             .lock_bundle(&transactions, &bank)
             .unwrap();
-
-        // Poh Recorder has no working bank, so should throw MaxHeightReached error on
-        // record
-        let (record_sender, _record_receiver) = record_channels(false);
-        let recorder = TransactionRecorder::new(record_sender);
-        let committer = Committer::new(None, Some(Arc::new(PrioritizationFeeCache::new(0u64))));
-        let consumer = Consumer::new(committer, recorder.clone(), None);
 
         let process_transactions_summary = consumer.process_and_record_transactions_with_policy(
             &bank,
@@ -1926,14 +1881,13 @@ mod tests {
             .unlock_bundle(&transactions, &bank)
             .unwrap();
 
-        let result = execute_and_commit_transactions_output
-            .commit_transactions_result
-            .unwrap();
-
-        assert_eq!(result.len(), 1);
         assert_eq!(
-            result[0],
-            CommitTransactionDetails::NotCommitted(TransactionError::AccountInUse)
+            execute_and_commit_transactions_output
+                .commit_transactions_result
+                .unwrap(),
+            vec![CommitTransactionDetails::NotCommitted(
+                TransactionError::AccountInUse
+            )]
         );
         assert_eq!(bank.read_cost_tracker().unwrap().block_cost(), 0);
     }
@@ -1972,15 +1926,23 @@ mod tests {
         ];
 
         let transactions_len = transactions.len();
+        let transactions = sanitize_transactions(transactions);
 
+        let (record_sender, mut record_receiver) = record_channels(false);
+        record_receiver.restart(bank.bank_id());
+        let consumer = Consumer::new(
+            Committer::new(None, None),
+            TransactionRecorder::new(record_sender),
+            None,
+        );
         let ProcessTransactionBatchOutput {
             cost_model_throttled_transactions_count: _cost_model_throttled_transactions_count,
             cost_model_us: _cost_model_us,
             execute_and_commit_transactions_output,
-        } = execute_transactions_for_test_with_policy(
-            bank,
-            transactions,
-            BundleAccountLocker::default(),
+        } = consumer.process_and_record_transactions_with_policy(
+            &bank,
+            &transactions,
+            Some(&BundleAccountLocker::default()),
             true,
         );
 
@@ -2093,7 +2055,7 @@ mod tests {
             true,
         )
         .unwrap();
-        let output = consumer.process_and_record_aged_transactions_with_policy(
+        let output = consumer.process_and_record_aged_transactions(
             &bank,
             &transactions,
             &[max_age; 2],

@@ -149,7 +149,7 @@ use {
         streamer::StakedNodes,
     },
     solana_time_utils::timestamp,
-    solana_turbine::ShredReceiverAddresses,
+    solana_turbine::{ShredReceiverAddresses, ShredReceivers},
     solana_unified_scheduler_pool::DefaultSchedulerPool,
     solana_validator_exit::Exit,
     solana_vote_program::vote_state::handler::VoteStateHandler,
@@ -408,8 +408,6 @@ pub struct ValidatorConfig {
     /// Configured external receivers for TVU retransmit-stage shreds.
     /// Does not apply to this validator's own direct leader broadcast path.
     pub shred_retransmit_receiver_addresses: Arc<ArcSwap<ShredReceiverAddresses>>,
-    /// Automatically detected multicast destination for leader shreds.
-    pub multicast_receiver_address: Arc<ArcSwap<Option<SocketAddr>>>,
     pub tip_manager_config: TipManagerConfig,
     pub bam_url: Arc<ArcSwap<Option<String>>>,
     /// Skips automatic multicast route detection and multicast receiver updates.
@@ -494,7 +492,6 @@ impl ValidatorConfig {
             block_engine_config: Arc::default(),
             shred_receiver_addresses: Arc::default(),
             shred_retransmit_receiver_addresses: Arc::default(),
-            multicast_receiver_address: Arc::default(),
             tip_manager_config: TipManagerConfig::default(),
             bam_url: Arc::default(),
             disable_multicast_shred_check: false,
@@ -1598,9 +1595,16 @@ impl Validator {
         let (block_creation_loop, reward_aggregates_sender) =
             BlockCreationLoop::new(block_creation_loop_config);
 
-        let bam_shred_receiver_addresses: Arc<ArcSwap<ShredReceiverAddresses>> = Arc::default();
-        let shredstream_receiver_address = Arc::new(ArcSwap::from_pointee(None)); // set by BlockEngineStage
-        let multicast_root_receiver_address = Arc::new(ArcSwap::from_pointee(None));
+        // Both share the BAM and shredstream receivers, set by BamManager and BlockEngineStage.
+        let retransmit_shred_receivers = ShredReceivers {
+            configured: config.shred_retransmit_receiver_addresses.clone(),
+            ..ShredReceivers::default()
+        };
+        let broadcast_shred_receivers = ShredReceivers {
+            configured: config.shred_receiver_addresses.clone(),
+            multicast: Arc::default(),
+            ..retransmit_shred_receivers.clone()
+        };
         let (verified_vote_sender, verified_vote_receiver) = EvictingSender::new_bounded(4096);
 
         let serve_repair_service = ServeRepairService::new(
@@ -1696,10 +1700,7 @@ impl Validator {
                 highest_finalized,
             },
             reward_aggregates_sender,
-            shredstream_receiver_address.clone(),
-            config.shred_retransmit_receiver_addresses.clone(),
-            bam_shred_receiver_addresses.clone(),
-            multicast_root_receiver_address.clone(),
+            retransmit_shred_receivers.clone(),
         )
         .map_err(ValidatorError::Other)?;
 
@@ -1767,10 +1768,7 @@ impl Validator {
             config.block_engine_config.clone(),
             config.relayer_config.clone(),
             config.tip_manager_config.clone(),
-            shredstream_receiver_address,
-            config.shred_receiver_addresses.clone(),
-            bam_shred_receiver_addresses,
-            config.multicast_receiver_address.clone(),
+            broadcast_shred_receivers.clone(),
             config.bam_url.clone(),
         );
 
@@ -1818,12 +1816,12 @@ impl Validator {
                 vec![
                     MulticastShredCheckService::new(
                         exit.clone(),
-                        config.multicast_receiver_address.clone(),
+                        broadcast_shred_receivers.multicast,
                         leader_addr,
                     ),
                     MulticastShredCheckService::new(
                         exit.clone(),
-                        multicast_root_receiver_address,
+                        retransmit_shred_receivers.multicast,
                         root_addr,
                     ),
                 ]

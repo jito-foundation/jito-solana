@@ -19,33 +19,27 @@ pub fn shred_retransmit_receiver_command<'a>() -> App<'a, 'a> {
         .arg(jito_args::shred_retransmit_receiver_address().required(true))
 }
 
-pub fn set_shred_receiver_execute(
+pub fn execute(
     subcommand_matches: &ArgMatches,
     ledger_path: &Path,
+    retransmit: bool,
 ) -> Result<()> {
-    let addr = values_t_or_exit!(subcommand_matches, "shred_receiver_address", String).join(",");
-    let admin_client = admin_rpc_service::connect(ledger_path);
-    admin_rpc_service::runtime()
-        .block_on(async move { admin_client.await?.set_shred_receiver_address(addr).await })?;
-    Ok(())
-}
-
-pub fn set_shred_retransmit_receiver_execute(
-    subcommand_matches: &ArgMatches,
-    ledger_path: &Path,
-) -> Result<()> {
-    let addr = values_t_or_exit!(
-        subcommand_matches,
-        "shred_retransmit_receiver_address",
-        String
-    )
-    .join(",");
+    let arg = if retransmit {
+        "shred_retransmit_receiver_address"
+    } else {
+        "shred_receiver_address"
+    };
+    let addr = values_t_or_exit!(subcommand_matches, arg, String).join(",");
     let admin_client = admin_rpc_service::connect(ledger_path);
     admin_rpc_service::runtime().block_on(async move {
-        admin_client
-            .await?
-            .set_shred_retransmit_receiver_address(addr)
-            .await
+        let admin_client = admin_client.await?;
+        if retransmit {
+            admin_client
+                .set_shred_retransmit_receiver_address(addr)
+                .await
+        } else {
+            admin_client.set_shred_receiver_address(addr).await
+        }
     })?;
     Ok(())
 }

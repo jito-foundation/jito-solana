@@ -1,7 +1,10 @@
 use {
     reqwest::header::CONTENT_TYPE,
     serde_json::{Value, json},
-    solana_account_decoder::UiAccountEncoding::{self, Base58, Base64},
+    solana_account_decoder::{
+        UiAccount,
+        UiAccountEncoding::{self, Base58, Base64},
+    },
     solana_fee_calculator::FeeRateGovernor,
     solana_hash::Hash,
     solana_keypair::Keypair,
@@ -33,16 +36,6 @@ fn bundle_transaction_inputs(rpc_client: &RpcClient) -> (Hash, u64) {
             .get_minimum_balance_for_rent_exemption(0)
             .unwrap(),
     )
-}
-
-fn single_transfer(rpc_client: &RpcClient, mint_keypair: &Keypair) -> Vec<Transaction> {
-    let (latest_blockhash, rent) = bundle_transaction_inputs(rpc_client);
-    vec![system_transaction::transfer(
-        mint_keypair,
-        &Pubkey::new_unique(),
-        rent,
-        latest_blockhash,
-    )]
 }
 
 fn accounts(
@@ -91,281 +84,111 @@ fn test_simulate_bundle() {
         .expect("validator start failed");
     let rpc_client = RpcClient::new(validator.rpc_url());
 
-    test_too_many_bundles(&rpc_client, &mint_keypair);
-    test_wrong_number_pre_accounts(&rpc_client, &mint_keypair);
-    test_wrong_number_post_accounts(&rpc_client, &mint_keypair);
-    test_invalid_transaction_encoding(&rpc_client, &mint_keypair);
-    test_wrong_pre_account_encoding(&rpc_client, &mint_keypair);
-    test_wrong_post_account_encoding(&rpc_client, &mint_keypair);
-    test_bad_signature(&rpc_client, &mint_keypair);
-    test_bad_pubkey_pre_accounts(&rpc_client, &mint_keypair);
-    test_bad_pubkey_post_accounts(&rpc_client, &mint_keypair);
-    test_single_tx_ok(&rpc_client, &mint_keypair);
+    test_invalid_requests(&rpc_client, &mint_keypair);
     test_chained_transfers_ok(&rpc_client, &mint_keypair);
     test_last_tx_fails(&rpc_client, &mint_keypair);
-    test_duplicate_transactions(&rpc_client, &mint_keypair);
     test_program_execution_error(&rpc_client, &mint_keypair);
     test_batch_size_limit(&rpc_client);
 }
 
-fn test_too_many_bundles(rpc_client: &RpcClient, mint_keypair: &Keypair) {
+fn test_invalid_requests(rpc_client: &RpcClient, mint_keypair: &Keypair) {
     let (latest_blockhash, rent) = bundle_transaction_inputs(rpc_client);
+    let transfer =
+        |to: &Pubkey| system_transaction::transfer(mint_keypair, to, rent, latest_blockhash);
+    let single_transfer = || vec![transfer(&Pubkey::new_unique())];
+    let mint = mint_keypair.pubkey();
+    let mut bad_signature = single_transfer();
+    bad_signature[0].signatures[0] = Signature::default();
+    let duplicate = transfer(&Pubkey::new_unique());
 
-    let transactions: Vec<_> = (0..21)
-        .map(|_| {
-            system_transaction::transfer(
-                mint_keypair,
-                &Pubkey::new_unique(),
-                rent,
-                latest_blockhash,
-            )
-        })
-        .collect();
-
-    let simulate_result = rpc_client
-        .simulate_bundle_with_config(&transactions, RpcSimulateBundleConfig::default())
-        .unwrap_err();
-
-    assert_invalid_params(
-        &simulate_result,
-        "bundle size too large, max 20 transactions",
-    );
-}
-
-fn test_wrong_number_pre_accounts(rpc_client: &RpcClient, mint_keypair: &Keypair) {
-    let transactions = single_transfer(rpc_client, mint_keypair);
-
-    let simulate_result = rpc_client
-        .simulate_bundle_with_config(
-            &transactions,
+    let cases = [
+        (
+            (0..21).map(|_| transfer(&Pubkey::new_unique())).collect(),
+            RpcSimulateBundleConfig::default(),
+            "bundle size too large, max 20 transactions",
+        ),
+        (
+            single_transfer(),
             RpcSimulateBundleConfig {
-                pre_execution_accounts_configs: vec![None; transactions.len().saturating_add(1)],
-                post_execution_accounts_configs: vec![None; transactions.len()],
-                ..bundle_config(transactions.len())
+                pre_execution_accounts_configs: vec![None; 2],
+                ..bundle_config(1)
             },
-        )
-        .unwrap_err();
-
-    assert_invalid_params(
-        &simulate_result,
-        "pre/post_execution_accounts_configs must be equal in length to the number of transactions",
-    );
-}
-
-fn test_wrong_number_post_accounts(rpc_client: &RpcClient, mint_keypair: &Keypair) {
-    let transactions = single_transfer(rpc_client, mint_keypair);
-
-    let simulate_result = rpc_client
-        .simulate_bundle_with_config(
-            &transactions,
+            "pre/post_execution_accounts_configs must be equal in length to the number of \
+             transactions",
+        ),
+        (
+            single_transfer(),
             RpcSimulateBundleConfig {
-                pre_execution_accounts_configs: vec![None; transactions.len()],
-                post_execution_accounts_configs: vec![None; transactions.len().saturating_add(1)],
-                ..bundle_config(transactions.len())
+                post_execution_accounts_configs: vec![None; 2],
+                ..bundle_config(1)
             },
-        )
-        .unwrap_err();
-    assert_invalid_params(
-        &simulate_result,
-        "pre/post_execution_accounts_configs must be equal in length to the number of transactions",
-    );
-}
-
-fn test_invalid_transaction_encoding(rpc_client: &RpcClient, mint_keypair: &Keypair) {
-    let transactions = single_transfer(rpc_client, mint_keypair);
-
-    let simulate_result = rpc_client
-        .simulate_bundle_with_config(
-            &transactions,
+            "pre/post_execution_accounts_configs must be equal in length to the number of \
+             transactions",
+        ),
+        (
+            single_transfer(),
             RpcSimulateBundleConfig {
-                pre_execution_accounts_configs: vec![None; transactions.len()],
-                post_execution_accounts_configs: vec![None; transactions.len()],
                 transaction_encoding: Some(UiTransactionEncoding::Base58),
-                simulation_bank: Some(SimulationSlotConfig::Tip),
-                skip_sig_verify: false,
-                replace_recent_blockhash: false,
+                ..bundle_config(1)
             },
-        )
-        .unwrap_err();
-    assert_invalid_params(
-        &simulate_result,
-        "Base64 is the only supported encoding for transactions",
-    );
-}
-
-fn test_wrong_pre_account_encoding(rpc_client: &RpcClient, mint_keypair: &Keypair) {
-    let transactions = single_transfer(rpc_client, mint_keypair);
-
-    let simulate_result = rpc_client
-        .simulate_bundle_with_config(
-            &transactions,
+            "Base64 is the only supported encoding for transactions",
+        ),
+        (
+            single_transfer(),
             RpcSimulateBundleConfig {
-                pre_execution_accounts_configs: vec![accounts(Base58, &[mint_keypair.pubkey()])],
-                post_execution_accounts_configs: vec![None; transactions.len()],
-                ..bundle_config(transactions.len())
+                pre_execution_accounts_configs: vec![accounts(Base58, &[mint])],
+                ..bundle_config(1)
             },
-        )
-        .unwrap_err();
-    assert_invalid_params(
-        &simulate_result,
-        "Base64 is the only supported encoding for pre-execution accounts",
-    );
-}
-
-fn test_wrong_post_account_encoding(rpc_client: &RpcClient, mint_keypair: &Keypair) {
-    let transactions = single_transfer(rpc_client, mint_keypair);
-
-    let simulate_result = rpc_client
-        .simulate_bundle_with_config(
-            &transactions,
+            "Base64 is the only supported encoding for pre-execution accounts",
+        ),
+        (
+            single_transfer(),
             RpcSimulateBundleConfig {
-                pre_execution_accounts_configs: vec![accounts(Base64, &[mint_keypair.pubkey()])],
-                post_execution_accounts_configs: vec![accounts(Base58, &[mint_keypair.pubkey()])],
-                ..bundle_config(transactions.len())
+                pre_execution_accounts_configs: vec![accounts(Base64, &[mint])],
+                post_execution_accounts_configs: vec![accounts(Base58, &[mint])],
+                ..bundle_config(1)
             },
-        )
-        .unwrap_err();
-    assert_invalid_params(
-        &simulate_result,
-        "Base64 is the only supported encoding for post-execution accounts",
-    );
-}
-
-fn test_duplicate_transactions(rpc_client: &RpcClient, mint_keypair: &Keypair) {
-    let (latest_blockhash, rent) = bundle_transaction_inputs(rpc_client);
-
-    let pubkey = Pubkey::new_unique();
-    let transactions = vec![
-        system_transaction::transfer(mint_keypair, &pubkey, rent, latest_blockhash),
-        system_transaction::transfer(mint_keypair, &pubkey, rent, latest_blockhash),
-    ];
-
-    let simulate_result = rpc_client
-        .simulate_bundle_with_config(&transactions, bundle_config(transactions.len()))
-        .unwrap_err();
-    assert_invalid_params(&simulate_result, "duplicate transactions");
-}
-
-fn test_bad_signature(rpc_client: &RpcClient, mint_keypair: &Keypair) {
-    let mut transactions = single_transfer(rpc_client, mint_keypair);
-    transactions.get_mut(0).unwrap().signatures[0] = Signature::default();
-
-    let simulate_result = rpc_client
-        .simulate_bundle_with_config(
-            &transactions,
+            "Base64 is the only supported encoding for post-execution accounts",
+        ),
+        (
+            bad_signature,
             RpcSimulateBundleConfig {
-                pre_execution_accounts_configs: vec![accounts(Base64, &[mint_keypair.pubkey()])],
-                post_execution_accounts_configs: vec![accounts(Base64, &[mint_keypair.pubkey()])],
-                ..bundle_config(transactions.len())
+                pre_execution_accounts_configs: vec![accounts(Base64, &[mint])],
+                post_execution_accounts_configs: vec![accounts(Base64, &[mint])],
+                ..bundle_config(1)
             },
-        )
-        .unwrap_err();
-    assert_invalid_params(
-        &simulate_result,
-        "transaction signature is invalid: Transaction did not pass signature verification",
-    );
-}
-
-fn test_bad_pubkey_pre_accounts(rpc_client: &RpcClient, mint_keypair: &Keypair) {
-    let transactions = single_transfer(rpc_client, mint_keypair);
-
-    let simulate_result = rpc_client
-        .simulate_bundle_with_config(
-            &transactions,
+            "transaction signature is invalid: Transaction did not pass signature verification",
+        ),
+        (
+            single_transfer(),
             RpcSimulateBundleConfig {
                 pre_execution_accounts_configs: vec![accounts(Base64, &["testing123"])],
-                post_execution_accounts_configs: vec![accounts(Base64, &[mint_keypair.pubkey()])],
-                ..bundle_config(transactions.len())
+                post_execution_accounts_configs: vec![accounts(Base64, &[mint])],
+                ..bundle_config(1)
             },
-        )
-        .unwrap_err();
-    assert_invalid_params(
-        &simulate_result,
-        "invalid pubkey for pre/post accounts provided: testing123",
-    );
-}
-
-fn test_bad_pubkey_post_accounts(rpc_client: &RpcClient, mint_keypair: &Keypair) {
-    let transactions = single_transfer(rpc_client, mint_keypair);
-
-    let simulate_result = rpc_client
-        .simulate_bundle_with_config(
-            &transactions,
+            "invalid pubkey for pre/post accounts provided: testing123",
+        ),
+        (
+            single_transfer(),
             RpcSimulateBundleConfig {
-                pre_execution_accounts_configs: vec![accounts(Base64, &[mint_keypair.pubkey()])],
+                pre_execution_accounts_configs: vec![accounts(Base64, &[mint])],
                 post_execution_accounts_configs: vec![accounts(Base64, &["testing123"])],
-                ..bundle_config(transactions.len())
+                ..bundle_config(1)
             },
-        )
-        .unwrap_err();
-    assert_invalid_params(
-        &simulate_result,
-        "invalid pubkey for pre/post accounts provided: testing123",
-    );
-}
-
-fn test_single_tx_ok(rpc_client: &RpcClient, mint_keypair: &Keypair) {
-    let (latest_blockhash, rent) = bundle_transaction_inputs(rpc_client);
-
-    let bob = Keypair::new();
-    let transactions = vec![system_transaction::transfer(
-        mint_keypair,
-        &bob.pubkey(),
-        rent,
-        latest_blockhash,
-    )];
-
-    let mint_balance = rpc_client.get_balance(&mint_keypair.pubkey()).unwrap();
-
-    let mint = mint_keypair.pubkey();
-    let simulate_result = rpc_client
-        .simulate_bundle_with_config(
-            &transactions,
-            RpcSimulateBundleConfig {
-                pre_execution_accounts_configs: vec![accounts(Base64, &[mint, bob.pubkey()])],
-                post_execution_accounts_configs: vec![accounts(Base64, &[mint, bob.pubkey()])],
-                ..bundle_config(transactions.len())
-            },
-        )
-        .unwrap()
-        .value;
-    assert_eq!(
-        simulate_result.summary,
-        RpcBundleSimulationSummary::Succeeded
-    );
-    assert_eq!(simulate_result.transaction_results.len(), 1);
-    let result = simulate_result.transaction_results.first().unwrap();
-    assert_eq!(result.err, None);
-    assert_eq!(result.fee, Some(5000));
-    assert_eq!(result.pre_balances, Some(vec![mint_balance, 0, 1]));
-    assert_eq!(
-        result.post_balances,
-        Some(vec![
-            mint_balance.saturating_sub(rent).saturating_sub(5000),
-            rent,
-            1
-        ])
-    );
-    assert_eq!(result.pre_token_balances, Some(vec![]));
-    assert_eq!(result.post_token_balances, Some(vec![]));
-    assert!(result.loaded_accounts_data_size.is_some());
-    let loaded_addresses = result.loaded_addresses.as_ref().unwrap();
-    assert!(loaded_addresses.readonly.is_empty());
-    assert!(loaded_addresses.writable.is_empty());
-
-    let pre_execution_accounts = result.pre_execution_accounts.as_ref().unwrap();
-    assert_eq!(pre_execution_accounts.len(), 2);
-    assert_eq!(pre_execution_accounts[0].lamports, mint_balance); // mint keypair balance
-    assert_eq!(pre_execution_accounts[1].lamports, 0); // bob balance
-
-    // mint keypair covers cost of rent for bob
-    let post_execution_accounts = result.post_execution_accounts.as_ref().unwrap();
-    assert_eq!(post_execution_accounts.len(), 2);
-    assert_eq!(
-        post_execution_accounts[0].lamports,
-        mint_balance.saturating_sub(rent).saturating_sub(5000)
-    );
-    assert_eq!(post_execution_accounts[1].lamports, rent);
+            "invalid pubkey for pre/post accounts provided: testing123",
+        ),
+        (
+            vec![duplicate.clone(), duplicate],
+            bundle_config(2),
+            "duplicate transactions",
+        ),
+    ];
+    for (transactions, config, expected_message) in cases {
+        let error = rpc_client
+            .simulate_bundle_with_config(&transactions, config)
+            .unwrap_err();
+        assert_invalid_params(&error, expected_message);
+    }
 }
 
 fn test_chained_transfers_ok(rpc_client: &RpcClient, mint_keypair: &Keypair) {
@@ -373,17 +196,17 @@ fn test_chained_transfers_ok(rpc_client: &RpcClient, mint_keypair: &Keypair) {
 
     let bob = Keypair::new();
     let alice = Keypair::new();
+    let bob_funding = rent.saturating_mul(2).saturating_add(5000);
     let transactions = vec![
-        system_transaction::transfer(
-            mint_keypair,
-            &bob.pubkey(),
-            rent.saturating_mul(2).saturating_add(5000),
-            latest_blockhash,
-        ),
+        system_transaction::transfer(mint_keypair, &bob.pubkey(), bob_funding, latest_blockhash),
         system_transaction::transfer(&bob, &alice.pubkey(), rent, latest_blockhash),
     ];
 
     let mint_balance = rpc_client.get_balance(&mint_keypair.pubkey()).unwrap();
+    // mint tx fee + extra fees for bob tx
+    let mint_after = mint_balance
+        .saturating_sub(rent.saturating_mul(2))
+        .saturating_sub(10_000);
 
     let mint = mint_keypair.pubkey();
     let simulate_result = rpc_client
@@ -391,7 +214,7 @@ fn test_chained_transfers_ok(rpc_client: &RpcClient, mint_keypair: &Keypair) {
             &transactions,
             RpcSimulateBundleConfig {
                 pre_execution_accounts_configs: vec![
-                    accounts(Base64, &[mint]),
+                    accounts(Base64, &[mint, bob.pubkey()]),
                     accounts(Base64, &[mint, bob.pubkey()]),
                 ],
                 post_execution_accounts_configs: vec![
@@ -408,81 +231,79 @@ fn test_chained_transfers_ok(rpc_client: &RpcClient, mint_keypair: &Keypair) {
         simulate_result.summary,
         RpcBundleSimulationSummary::Succeeded
     );
-    assert_eq!(simulate_result.transaction_results.len(), 2);
+    let [first, second] = &simulate_result.transaction_results[..] else {
+        panic!("expected 2 transaction results");
+    };
+    for result in [first, second] {
+        assert_eq!(result.err, None);
+        assert_eq!(result.fee, Some(5000));
+        assert_eq!(result.pre_token_balances, Some(vec![]));
+        assert_eq!(result.post_token_balances, Some(vec![]));
+        assert!(result.loaded_accounts_data_size.is_some());
+        let loaded_addresses = result.loaded_addresses.as_ref().unwrap();
+        assert!(loaded_addresses.readonly.is_empty());
+        assert!(loaded_addresses.writable.is_empty());
+    }
+    let lamports = |accounts: &Option<Vec<UiAccount>>| -> Vec<u64> {
+        accounts
+            .as_ref()
+            .unwrap()
+            .iter()
+            .map(|account| account.lamports)
+            .collect()
+    };
 
-    let result = simulate_result.transaction_results.first().unwrap();
-    assert_eq!(result.err, None);
-    assert_eq!(result.fee, Some(5000));
-    assert_eq!(result.pre_balances, Some(vec![mint_balance, 0, 1]));
+    assert_eq!(first.pre_balances, Some(vec![mint_balance, 0, 1]));
+    assert_eq!(first.post_balances, Some(vec![mint_after, bob_funding, 1]));
+    // bob's account doesn't exist before the bundle
+    assert_eq!(lamports(&first.pre_execution_accounts), [mint_balance, 0]);
     assert_eq!(
-        result.post_balances,
-        Some(vec![
-            mint_balance
-                .saturating_sub(rent.saturating_mul(2))
-                .saturating_sub(10_000), // mint tx fee + extra fees for bob tx
-            rent.saturating_mul(2).saturating_add(5000),
-            1,
-        ])
+        lamports(&first.post_execution_accounts),
+        [mint_after, bob_funding]
     );
-    assert_eq!(result.pre_token_balances, Some(vec![]));
-    assert_eq!(result.post_token_balances, Some(vec![]));
-    assert!(result.loaded_accounts_data_size.is_some());
-    let loaded_addresses = result.loaded_addresses.as_ref().unwrap();
-    assert!(loaded_addresses.readonly.is_empty());
-    assert!(loaded_addresses.writable.is_empty());
-    let pre_execution_accounts = result.pre_execution_accounts.as_ref().unwrap();
-    assert_eq!(pre_execution_accounts.len(), 1);
-    assert_eq!(pre_execution_accounts[0].lamports, mint_balance); // mint
-    let post_execution_accounts = result.post_execution_accounts.as_ref().unwrap();
-    assert_eq!(post_execution_accounts.len(), 2);
-    assert_eq!(
-        post_execution_accounts[0].lamports,
-        mint_balance
-            .saturating_sub(rent.saturating_mul(2))
-            .saturating_sub(10_000)
-    );
-    assert_eq!(
-        post_execution_accounts[1].lamports,
-        rent.saturating_mul(2).saturating_add(5000)
-    ); // bob now has 2x rent
 
-    let result = simulate_result.transaction_results.get(1).unwrap();
-    assert_eq!(result.err, None);
-    assert_eq!(result.fee, Some(5000));
+    assert_eq!(second.pre_balances, Some(vec![bob_funding, 0, 1]));
+    assert_eq!(second.post_balances, Some(vec![rent, rent, 1]));
     assert_eq!(
-        result.pre_balances,
-        Some(vec![rent.saturating_mul(2).saturating_add(5000), 0, 1])
+        lamports(&second.pre_execution_accounts),
+        [mint_after, bob_funding]
     );
-    assert_eq!(result.post_balances, Some(vec![rent, rent, 1]));
-    assert_eq!(result.pre_token_balances, Some(vec![]));
-    assert_eq!(result.post_token_balances, Some(vec![]));
-    assert!(result.loaded_accounts_data_size.is_some());
-    let loaded_addresses = result.loaded_addresses.as_ref().unwrap();
-    assert!(loaded_addresses.readonly.is_empty());
-    assert!(loaded_addresses.writable.is_empty());
-    let pre_execution_accounts = result.pre_execution_accounts.as_ref().unwrap();
-    assert_eq!(pre_execution_accounts.len(), 2);
+    // bob sent rent to alice
     assert_eq!(
-        pre_execution_accounts[0].lamports,
-        mint_balance
-            .saturating_sub(rent.saturating_mul(2))
-            .saturating_sub(10_000)
-    ); // mint
-    assert_eq!(
-        pre_execution_accounts[1].lamports,
-        rent.saturating_mul(2).saturating_add(5000)
-    ); // bob
+        lamports(&second.post_execution_accounts),
+        [mint_after, rent, rent]
+    );
+}
 
-    let post_execution_accounts = result.post_execution_accounts.as_ref().unwrap();
-    assert_eq!(post_execution_accounts.len(), 3);
+/// Simulates a bundle whose second transaction fails with `err`; results stop there.
+fn assert_second_tx_fails(
+    rpc_client: &RpcClient,
+    transactions: &[Transaction],
+    message: &str,
+    err: TransactionError,
+) {
+    let bad_tx_signature = transactions[1].signatures[0];
+    let simulate_result = rpc_client
+        .simulate_bundle_with_config(transactions, bundle_config(transactions.len()))
+        .unwrap()
+        .value;
+
     assert_eq!(
-        post_execution_accounts[0].lamports,
-        mint_balance
-            .saturating_sub(rent.saturating_mul(2))
-            .saturating_sub(10_000)
-    ); // mint
-    assert_eq!(post_execution_accounts[1].lamports, rent); // bob sent rent to alice
-    assert_eq!(post_execution_accounts[2].lamports, rent); // alice
+        simulate_result.summary,
+        RpcBundleSimulationSummary::Failed {
+            error: RpcBundleExecutionError::TransactionFailure(
+                bad_tx_signature,
+                message.to_string()
+            ),
+            tx_signature: Some(bad_tx_signature.to_string())
+        }
+    );
+    let errs: Vec<_> = simulate_result
+        .transaction_results
+        .into_iter()
+        .map(|result| result.err)
+        .collect();
+    assert_eq!(errs, [None, Some(err)]);
 }
 
 fn test_last_tx_fails(rpc_client: &RpcClient, mint_keypair: &Keypair) {
@@ -499,30 +320,12 @@ fn test_last_tx_fails(rpc_client: &RpcClient, mint_keypair: &Keypair) {
         system_transaction::transfer(mint_keypair, &Pubkey::new_unique(), rent, latest_blockhash),
     ];
 
-    let bad_tx_signature = *transactions.get(1).unwrap().signatures.first().unwrap();
-
-    let simulate_result = rpc_client
-        .simulate_bundle_with_config(&transactions, bundle_config(transactions.len()))
-        .unwrap()
-        .value;
-
-    assert_eq!(
-        simulate_result.summary,
-        RpcBundleSimulationSummary::Failed {
-            error: RpcBundleExecutionError::TransactionFailure(
-                bad_tx_signature,
-                "This account may not be used to pay transaction fees".to_string()
-            ),
-            tx_signature: Some(bad_tx_signature.to_string())
-        }
+    assert_second_tx_fails(
+        rpc_client,
+        &transactions,
+        "This account may not be used to pay transaction fees",
+        TransactionError::InvalidAccountForFee,
     );
-    // should get results back for only the first and second one
-    assert_eq!(simulate_result.transaction_results.len(), 2);
-    let result = simulate_result.transaction_results.first().unwrap();
-    assert_eq!(result.err, None);
-
-    let result = simulate_result.transaction_results.get(1).unwrap();
-    assert_eq!(result.err, Some(TransactionError::InvalidAccountForFee));
 }
 
 fn test_program_execution_error(rpc_client: &RpcClient, mint_keypair: &Keypair) {
@@ -539,33 +342,11 @@ fn test_program_execution_error(rpc_client: &RpcClient, mint_keypair: &Keypair) 
         system_transaction::transfer(&kp, &new_rand(), rent.saturating_add(1), latest_blockhash),
     ];
 
-    let bad_tx_signature = *transactions.get(1).unwrap().signatures.first().unwrap();
-
-    let simulate_result = rpc_client
-        .simulate_bundle_with_config(&transactions, bundle_config(transactions.len()))
-        .unwrap()
-        .value;
-
-    assert_eq!(
-        simulate_result.summary,
-        RpcBundleSimulationSummary::Failed {
-            error: RpcBundleExecutionError::TransactionFailure(
-                bad_tx_signature,
-                "Transaction results in an account (0) with insufficient funds for rent"
-                    .to_string()
-            ),
-            tx_signature: Some(bad_tx_signature.to_string())
-        }
-    );
-    // should get results back for only the first and second one
-    assert_eq!(simulate_result.transaction_results.len(), 2);
-    let result = simulate_result.transaction_results.first().unwrap();
-    assert_eq!(result.err, None);
-
-    let result = simulate_result.transaction_results.get(1).unwrap();
-    assert_eq!(
-        result.err,
-        Some(TransactionError::InsufficientFundsForRent { account_index: 0 })
+    assert_second_tx_fails(
+        rpc_client,
+        &transactions,
+        "Transaction results in an account (0) with insufficient funds for rent",
+        TransactionError::InsufficientFundsForRent { account_index: 0 },
     );
 }
 

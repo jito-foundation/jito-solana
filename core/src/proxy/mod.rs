@@ -16,14 +16,21 @@ pub mod fetch_stage_manager;
 pub mod relayer_stage;
 
 use {
+    crate::proto_packet_to_packet,
+    solana_perf::packet::{BytesPacket, PacketBatch},
     std::{
         net::{AddrParseError, SocketAddr},
         result,
+        thread::{Builder, JoinHandle},
         time::Duration,
     },
     thiserror::Error,
     tonic::{Response, Status},
 };
+
+const CONNECTION_TIMEOUT: Duration = Duration::from_secs(10);
+const CONNECTION_BACKOFF: Duration = Duration::from_secs(5);
+const METRICS_TICK: Duration = Duration::from_secs(1);
 
 type Result<T> = result::Result<T, ProxyError>;
 type HeartbeatEvent = (SocketAddr, SocketAddr);
@@ -103,17 +110,67 @@ pub enum ProxyError {
     MethodError { code: tonic::Code, message: String },
 }
 
+/// Runs `start()` on a new thread, in a runtime whose two workers only drive gRPC connections
+/// and the block engine's endpoint RTT probes; stream handling runs in `block_on` on the new
+/// thread.
+fn spawn_runtime_thread<F: Future<Output = ()>>(
+    name: &str,
+    runtime_name: &'static str,
+    start: impl FnOnce() -> F + Send + 'static,
+) -> JoinHandle<()> {
+    Builder::new()
+        .name(name.to_string())
+        .spawn(move || {
+            let rt = tokio::runtime::Builder::new_multi_thread()
+                .worker_threads(2)
+                .thread_name(runtime_name)
+                .enable_all()
+                .build()
+                .unwrap();
+            rt.block_on(start());
+        })
+        .unwrap()
+}
+
+// Hot spares hit this on every retry, so it is logged, not reported.
+fn warn_permission_denied(service: &str) {
+    warn!("{service} permission denied. not on leader schedule. ignore if hot-spare.")
+}
+
+/// Reports the error that ended a stage's connection attempt.
+fn report_proxy_error(err: ProxyError, service: &str, datapoint: &'static str) {
+    match err {
+        ProxyError::AuthenticationPermissionDenied => warn_permission_denied(service),
+        ProxyError::BamEnabled => {}
+        err => datapoint_warn!(
+            datapoint,
+            ("count", 1, i64),
+            ("error", err.to_string(), String),
+        ),
+    }
+}
+
+fn proto_packets_to_batch(packets: Vec<jito_protos::proto::packet::Packet>) -> PacketBatch {
+    PacketBatch::from(
+        packets
+            .into_iter()
+            .map(proto_packet_to_packet)
+            .collect::<Vec<BytesPacket>>(),
+    )
+}
+
 /// An error and its sources; tonic's transport error alone prints only "transport error".
 pub(crate) fn error_chain(err: &dyn std::error::Error) -> String {
     let mut out = err.to_string();
     let mut source = err.source();
     while let Some(err) = source {
-        // A Status prints its own sources and metadata; its code and message say enough.
-        if let Some(status) = err.downcast_ref::<tonic::Status>() {
-            return format!("{out}: {:?}: {}", status.code(), status.message());
-        }
-        // tonic's ConnectError prints its inner error, which is also its source.
-        let text = err.to_string();
+        // A Status's Display repeats its source in Debug form, so take its code and message.
+        let text = match err.downcast_ref::<tonic::Status>() {
+            Some(status) => format!("{:?}: {}", status.code(), status.message()),
+            None => err.to_string(),
+        };
+        // tonic's ConnectError prints its inner error, which is also its source, and
+        // `Status::from_error` copies its source's text into its message.
         if !out.ends_with(&text) {
             out = format!("{out}: {text}");
         }
@@ -169,13 +226,26 @@ mod tests {
     }
 
     #[test]
-    fn test_error_chain_takes_status_code_and_message() {
+    fn test_error_chain_takes_status_code_message_and_source() {
         let err = crate::bam_connection::TryInitError::from(tonic::Status::permission_denied(
             "Validator is not on the leader schedule",
         ));
         assert_eq!(
             error_chain(&err),
             "Failed to start stream: PermissionDenied: Validator is not on the leader schedule"
+        );
+
+        // `Status::from_error` copies its source's text into its message; walk on past it.
+        #[derive(Debug, thiserror::Error)]
+        #[error("h2 protocol error")]
+        struct H2Error(#[source] std::io::Error);
+        let status = tonic::Status::from_error(Box::new(H2Error(std::io::Error::other(
+            "connection reset by peer",
+        ))));
+        let err = crate::bam_connection::TryInitError::from(status);
+        assert_eq!(
+            error_chain(&err),
+            "Failed to start stream: Unknown: h2 protocol error: connection reset by peer"
         );
     }
 }

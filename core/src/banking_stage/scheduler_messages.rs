@@ -58,7 +58,6 @@ pub struct ConsumeWork<Tx> {
     pub transactions: Vec<Tx>,
     pub max_ages: Vec<MaxAge>,
     pub revert_on_error: bool,
-    pub respond_with_extra_info: bool,
     /// Admission bank and cost results, taken when settled or returned for release.
     pub admission: Option<CostAdmission>,
 }

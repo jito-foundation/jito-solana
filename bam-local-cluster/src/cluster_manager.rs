@@ -17,7 +17,6 @@ use {
     solana_local_cluster::integration_tests::DEFAULT_NODE_STAKE,
     solana_native_token::LAMPORTS_PER_SOL,
     solana_program_binaries::spl_programs,
-    solana_pubkey::Pubkey,
     solana_rent::Rent,
     solana_runtime::{
         genesis_utils::{ValidatorVoteKeypairs, create_genesis_config_with_leader_ex},
@@ -49,25 +48,20 @@ pub struct BamValidator {
 impl BamValidator {
     #[allow(clippy::too_many_arguments)]
     fn start_process(
-        ledger_path: &PathBuf,
-        log_file_path: &PathBuf,
         node_name: &str,
         gossip_port: Option<u16>,
         rpc_port: u16,
         dynamic_port_range_start: u16,
-        dynamic_port_range_end: u16,
         cluster_config: &LocalClusterConfig,
         genesis_config: &GenesisConfig,
         bootstrap_gossip: Option<&str>,
         expected_bank_hash: Option<String>,
-        identity_path: &PathBuf,
-        vote_path: &PathBuf,
-        merkle_root_upload_authority: &Pubkey,
         runtime: &Runtime,
         config: &CustomValidatorConfig,
         quiet: bool,
     ) -> Result<Self, Box<dyn std::error::Error>> {
         let validator_binary = cluster_config.validator_build_path.join("agave-validator");
+        let log_file_path = config.ledger_path.join("validator.log");
 
         let mut cmd = Command::new(validator_binary);
 
@@ -76,18 +70,19 @@ impl BamValidator {
             std::env::var("RUST_LOG").unwrap_or_else(|_| "info".to_string()),
         )
         .arg("--log")
-        .arg(log_file_path)
+        .arg(&log_file_path)
         .arg("--ledger")
-        .arg(ledger_path)
+        .arg(&config.ledger_path)
         .arg("--identity")
-        .arg(identity_path)
+        .arg(&config.node_keypair)
         .arg("--vote-account")
-        .arg(vote_path)
+        .arg(&config.vote_keypair)
         .arg("--authorized-voter")
-        .arg(vote_path)
+        .arg(&config.vote_keypair)
         .arg("--dynamic-port-range")
         .arg(format!(
-            "{dynamic_port_range_start}-{dynamic_port_range_end}"
+            "{dynamic_port_range_start}-{}",
+            dynamic_port_range_start.saturating_add(1000)
         ))
         .arg("--no-os-network-limits-test")
         // Local clusters do not always provision AF_XDP resources.  Keep the validator
@@ -100,8 +95,6 @@ impl BamValidator {
         .arg("--rpc-faucet-address")
         .arg(cluster_config.faucet_address.to_string())
         .arg("--rpc-pubsub-enable-block-subscription")
-        .arg("--account-index")
-        .arg("program-id")
         .arg("--allow-private-addr")
         .arg("--full-rpc-api")
         .arg("--enable-rpc-transaction-history")
@@ -119,7 +112,7 @@ impl BamValidator {
         .arg("--tip-payment-program-pubkey")
         .arg(cluster_config.tip_payment_program_id.to_string())
         .arg("--merkle-root-upload-authority")
-        .arg(merkle_root_upload_authority.to_string())
+        .arg(config.node_pubkey.to_string())
         .arg("--commission-bps")
         .arg("100");
 
@@ -163,7 +156,6 @@ impl BamValidator {
         // Spawn tasks to stream the output and tail the log file
         let child_stdout = child.stdout.take();
         let child_stderr = child.stderr.take();
-        let log_file_path = log_file_path.clone();
         let node_name = node_name.to_string();
 
         if let Some(stdout) = child_stdout {
@@ -350,7 +342,7 @@ impl Drop for BamValidator {
 }
 
 pub struct BamLocalCluster {
-    validators: Arc<Mutex<Vec<BamValidator>>>,
+    validators: Vec<BamValidator>,
     runtime: Runtime,
     sigint: Signal,
     sigterm: Signal,
@@ -457,16 +449,11 @@ impl BamLocalCluster {
                 expected_bank_hash = Some(bank_hash);
             }
 
-            let log_file_path = ledger_path.join("validator.log");
-
             let dynamic_port_range_start = config
                 .dynamic_port_range_start
                 .saturating_add(i.saturating_mul(1000) as u16);
-            let dynamic_port_range_end = dynamic_port_range_start.saturating_add(1000);
 
             let validator = BamValidator::start_process(
-                &ledger_path,
-                &log_file_path,
                 &format!("validator-{}", i.saturating_add(1)),
                 is_bootstrap.then_some(BOOTSTRAP_GOSSIP_PORT),
                 if is_bootstrap {
@@ -475,14 +462,10 @@ impl BamLocalCluster {
                     dynamic_port_range_start.saturating_add(100)
                 },
                 dynamic_port_range_start,
-                dynamic_port_range_end,
                 &config,
                 &genesis_config_info.genesis_config,
                 (!is_bootstrap).then_some(BOOTSTRAP_GOSSIP),
                 expected_bank_hash.clone(),
-                &validator_config.node_keypair,
-                &validator_config.vote_keypair,
-                &validator_config.node_pubkey,
                 &runtime,
                 validator_config,
                 quiet,
@@ -496,7 +479,7 @@ impl BamLocalCluster {
         }
 
         Ok(Self {
-            validators: Arc::new(Mutex::new(validators)),
+            validators,
             runtime,
             sigint,
             sigterm,
@@ -607,62 +590,44 @@ impl BamLocalCluster {
 
     /// Runs until Ctrl+C, SIGTERM, or a validator exits, then stops the validators.
     pub fn run(mut self) -> Result<(), Box<dyn std::error::Error>> {
-        // Start process monitoring
-        let validators_ptr = self.validators.clone();
-        let (tx, mut rx) = tokio::sync::oneshot::channel();
-
-        self.runtime.spawn(async move {
-            Self::monitor_validators(validators_ptr, tx).await;
-        });
-
         // Wait for Ctrl+C, SIGTERM, or validator death
-        let (sigint, sigterm) = (&mut self.sigint, &mut self.sigterm);
+        let (sigint, sigterm, validators) =
+            (&mut self.sigint, &mut self.sigterm, &mut self.validators);
         let result = self.runtime.block_on(async {
-            tokio::select! {
-                Some(_) = sigint.recv() => {
-                    info!("Received Ctrl+C, shutting down...");
-                }
-                Some(_) = sigterm.recv() => {
-                    info!("Received SIGTERM, shutting down...");
-                }
-                _ = &mut rx => {
-                    error!("A validator died, shutting down cluster...");
-                    return Err("a validator exited".into());
-                }
-            }
-            Ok::<(), Box<dyn std::error::Error>>(())
-        });
-        self.shutdown();
-        result
-    }
-
-    async fn monitor_validators(
-        validators: std::sync::Arc<std::sync::Mutex<Vec<BamValidator>>>,
-        exit_tx: tokio::sync::oneshot::Sender<()>,
-    ) {
-        loop {
-            tokio::time::sleep(tokio::time::Duration::from_secs(5)).await;
-
-            if let Ok(mut validators_guard) = validators.lock() {
-                for (i, validator) in validators_guard.iter_mut().enumerate() {
-                    if !validator.is_running() {
-                        error!(
-                            "Validator process {} ({}) is not running - exiting cluster",
-                            i, validator.node_name
-                        );
-                        let _ = exit_tx.send(());
-                        return;
+            loop {
+                tokio::select! {
+                    Some(_) = sigint.recv() => {
+                        info!("Received Ctrl+C, shutting down...");
+                        return Ok(());
+                    }
+                    Some(_) = sigterm.recv() => {
+                        info!("Received SIGTERM, shutting down...");
+                        return Ok(());
+                    }
+                    _ = tokio::time::sleep(Duration::from_secs(5)) => {
+                        for (i, validator) in validators.iter_mut().enumerate() {
+                            if !validator.is_running() {
+                                error!(
+                                    "Validator process {} ({}) is not running - exiting cluster",
+                                    i, validator.node_name
+                                );
+                                error!("A validator died, shutting down cluster...");
+                                return Err("a validator exited".into());
+                            }
+                        }
                     }
                 }
             }
-        }
+        });
+        self.shutdown();
+        result
     }
 
     fn shutdown(self) {
         info!("Shutting down cluster...");
 
         // Terminate all validator processes
-        for mut validator in self.validators.lock().unwrap().drain(..) {
+        for mut validator in self.validators {
             if let Err(e) = validator.kill() {
                 error!("Failed to kill validator {}: {}", validator.node_name, e);
             }
