@@ -21,8 +21,10 @@ use {
         },
         bam_dependencies::{BamConnectionState, BamDependencies, BamOutboundMessage},
         bam_discovery::BamDiscovery,
+        block_creation_loop::block_timeout,
         proxy::{block_engine_stage::BlockBuilderFeeInfo, error_chain},
     },
+    agave_votor::slot_clock::SharedAlpenglowSlotClock,
     arc_swap::ArcSwap,
     jito_protos::proto::{
         bam_api::ConfigResponse,
@@ -110,6 +112,7 @@ impl BamManager {
         outbound_receiver: mpsc::Receiver<BamOutboundMessage>,
         poh_recorder: Arc<RwLock<PohRecorder>>,
         identity_notifiers: Arc<RwLock<KeyUpdaters>>,
+        alpenglow_slot_clock: SharedAlpenglowSlotClock,
     ) -> Self {
         let identity_changed = Arc::new(AtomicBool::new(false));
         let new_identity = Arc::new(ArcSwap::from_pointee(None));
@@ -136,6 +139,7 @@ impl BamManager {
                     poh_recorder,
                     identity_changed,
                     new_identity,
+                    alpenglow_slot_clock,
                 )
             }),
         }
@@ -149,6 +153,7 @@ impl BamManager {
         poh_recorder: Arc<RwLock<PohRecorder>>,
         identity_changed: Arc<AtomicBool>,
         new_identity: Arc<ArcSwap<Option<Pubkey>>>,
+        alpenglow_slot_clock: SharedAlpenglowSlotClock,
     ) {
         let runtime = tokio::runtime::Builder::new_multi_thread()
             .worker_threads(8)
@@ -255,6 +260,7 @@ impl BamManager {
                                 dependencies.cluster_info.clone(),
                                 dependencies.batch_sender.clone(),
                                 &mut outbound_receiver,
+                                alpenglow_slot_clock.clone(),
                             ) => Some(result),
                             _ = async {
                                 while !should_stop() {
@@ -406,7 +412,10 @@ impl BamManager {
                 let leader_state = Self::generate_leader_state(bank);
                 let _ = dependencies
                     .outbound_sender
-                    .try_send(BamOutboundMessage::LeaderState(leader_state));
+                    .try_send(BamOutboundMessage::LeaderState(
+                        leader_state,
+                        block_timeout(bank, bank.slot()),
+                    ));
             }
 
             // Set BAM Client Id (If not set already)
@@ -499,6 +508,8 @@ impl BamManager {
             slot: bank.slot(),
             tick: (bank.tick_height() % bank.ticks_per_slot()) as u32,
             slot_cu_budget_remaining,
+            // Filled at send time.
+            slot_tail_remaining_us: 0,
         }
     }
 

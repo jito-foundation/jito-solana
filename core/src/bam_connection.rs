@@ -6,6 +6,7 @@ use {
         bam_dependencies::{BamOutboundMessage, v0_to_versioned_proto},
         tonic_endpoint,
     },
+    agave_votor::slot_clock::{AlpenglowSlotInfo, SharedAlpenglowSlotClock},
     jito_protos::proto::{
         bam_api::{
             AuthChallengeRequest, ConfigRequest, ConfigResponse, SchedulerMessage,
@@ -18,7 +19,9 @@ use {
             ValidatorHeartBeat,
         },
     },
+    solana_clock::Slot,
     solana_gossip::cluster_info::ClusterInfo,
+    solana_runtime::leader_schedule_utils::first_of_consecutive_leader_slots,
     solana_signer::Signer,
     std::{
         sync::{
@@ -60,6 +63,30 @@ const CHILD_TASK_SHUTDOWN_GRACE: Duration = Duration::from_millis(100);
 const CONNECTION_TASK_DROP_GRACE: Duration = Duration::from_millis(250);
 pub const MAX_DURATION_BETWEEN_NODE_HEARTBEATS: Duration = Duration::from_secs(6); // 3x the nodes heartbeat interval
 pub const WAIT_TO_RECONNECT_DURATION: Duration = Duration::from_secs(1);
+const SLOT_TAIL_REMAINING_MIN: Duration = Duration::from_millis(1);
+const SLOT_TAIL_REMAINING_MAX: Duration = Duration::from_millis(100);
+
+/// Microseconds from `now` until the validator stops adding transactions to `slot`, at most
+/// `SLOT_TAIL_REMAINING_MAX`. 0 when `clock` is in another leader window or less than
+/// `SLOT_TAIL_REMAINING_MIN` remains.
+fn slot_tail_remaining_us(
+    clock: Option<AlpenglowSlotInfo>,
+    slot: Slot,
+    block_timeout: Duration,
+    now: Instant,
+) -> u32 {
+    let left = clock
+        .filter(|clock| {
+            first_of_consecutive_leader_slots(clock.slot) == first_of_consecutive_leader_slots(slot)
+        })
+        .and_then(|clock| clock.started_at.checked_add(block_timeout))
+        .map_or(Duration::ZERO, |end| end.saturating_duration_since(now));
+    if left < SLOT_TAIL_REMAINING_MIN {
+        0
+    } else {
+        left.min(SLOT_TAIL_REMAINING_MAX).as_micros() as u32
+    }
+}
 
 impl BamConnection {
     /// Try to initialize a connection to the BAM Node; if it is not possible to connect, it will return an error.
@@ -68,6 +95,7 @@ impl BamConnection {
         cluster_info: Arc<ClusterInfo>,
         batch_sender: crossbeam_channel::Sender<MultipleAtomicTxnBatch>,
         outbound_receiver: &mut Option<mpsc::Receiver<BamOutboundMessage>>,
+        alpenglow_slot_clock: SharedAlpenglowSlotClock,
     ) -> Result<Self, TryInitError> {
         // Create connection and inbound and outbound streams
         let backend_endpoint = tonic_endpoint::endpoint_from_url(&url)?
@@ -111,6 +139,7 @@ impl BamConnection {
             cluster_info,
             is_healthy.clone(),
             outbound_receiver,
+            alpenglow_slot_clock,
         ));
 
         Ok(Self {
@@ -135,6 +164,7 @@ impl BamConnection {
         cluster_info: Arc<ClusterInfo>,
         is_healthy: Arc<AtomicBool>,
         mut outbound_receiver: mpsc::Receiver<BamOutboundMessage>,
+        alpenglow_slot_clock: SharedAlpenglowSlotClock,
     ) -> (mpsc::Receiver<BamOutboundMessage>, Option<String>) {
         let mut metrics = BamConnectionMetrics::default();
         let mut last_heartbeat = None;
@@ -280,7 +310,9 @@ impl BamConnection {
                         break;
                     };
                     let leader_state_to_send = match outbound {
-                        BamOutboundMessage::LeaderState(leader_state) => Some(leader_state),
+                        BamOutboundMessage::LeaderState(leader_state, block_timeout) => {
+                            Some((leader_state, block_timeout))
+                        }
                         BamOutboundMessage::AtomicTxnBatchResult(result) => {
                             let mut results = Vec::with_capacity(MAX_OUTBOUND_RESULT_BATCH_SIZE);
                             results.push(result);
@@ -291,8 +323,8 @@ impl BamConnection {
                                     Ok(BamOutboundMessage::AtomicTxnBatchResult(result)) => {
                                         results.push(result);
                                     }
-                                    Ok(BamOutboundMessage::LeaderState(leader_state)) => {
-                                        leader_state_to_send = Some(leader_state);
+                                    Ok(BamOutboundMessage::LeaderState(leader_state, block_timeout)) => {
+                                        leader_state_to_send = Some((leader_state, block_timeout));
                                         break;
                                     }
                                     Err(_) => break,
@@ -311,7 +343,14 @@ impl BamConnection {
                         }
                     };
 
-                    if let Some(leader_state) = leader_state_to_send {
+                    if let Some((mut leader_state, block_timeout)) = leader_state_to_send {
+                        // At send time: queueing and a restarted leader window timer do not skew it.
+                        leader_state.slot_tail_remaining_us = slot_tail_remaining_us(
+                            alpenglow_slot_clock.load(),
+                            leader_state.slot,
+                            block_timeout,
+                            Instant::now(),
+                        );
                         metrics.leaderstate_sent += u64::from(Self::send_outbound(&outbound_sender, &mut metrics, Msg::LeaderState(leader_state)));
                     }
 
@@ -531,4 +570,48 @@ pub enum TryInitError {
     ConnectionTimeout(#[from] tokio::time::error::Elapsed),
     #[error("Failed to start stream")]
     StreamStartError(#[from] tonic::Status),
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const MS: Duration = Duration::from_millis(1);
+
+    fn clock(slot: Slot, started_at: Instant) -> Option<AlpenglowSlotInfo> {
+        Some(AlpenglowSlotInfo {
+            slot,
+            started_at,
+            slot_duration: 200 * MS,
+        })
+    }
+
+    #[test]
+    fn test_slot_tail_remaining_us() {
+        let now = Instant::now();
+        let tail = |clock_slot, slot, block_timeout, at| {
+            slot_tail_remaining_us(clock(clock_slot, now), slot, block_timeout, at)
+        };
+        assert_eq!(tail(8, 9, 150 * MS, now), 100_000);
+        assert_eq!(tail(8, 9, 30 * MS, now), 30_000);
+        assert_eq!(tail(8, 9, Duration::from_micros(500), now), 0);
+        assert_eq!(tail(8, 9, Duration::ZERO, now + MS), 0);
+        assert_eq!(slot_tail_remaining_us(None, 9, 30 * MS, now), 0);
+        // Another leader window.
+        assert_eq!(tail(8, 12, 30 * MS, now), 0);
+        assert_eq!(tail(4, 9, 30 * MS, now), 0);
+    }
+
+    #[test]
+    fn test_slot_tail_remaining_us_uses_send_time() {
+        let started_at = Instant::now();
+        let queued_at = started_at + 50 * MS;
+        let sent_at = queued_at + 50 * MS;
+        let tail = |started_at, at| slot_tail_remaining_us(clock(8, started_at), 8, 144 * MS, at);
+        // Queued for 50 ms: the value counts from the send.
+        assert_eq!(tail(started_at, queued_at), 94_000);
+        assert_eq!(tail(started_at, sent_at), 44_000);
+        // The leader window timer restarts while the message is queued.
+        assert_eq!(tail(started_at + 20 * MS, sent_at), 64_000);
+    }
 }

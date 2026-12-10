@@ -1,4 +1,5 @@
 use {
+    agave_votor::slot_clock::SharedAlpenglowSlotClock,
     jito_protos::proto::{
         bam_api::{
             AuthChallengeRequest, AuthChallengeResponse, ConfigRequest, ConfigResponse,
@@ -344,6 +345,7 @@ mod bam_connection_tests {
             create_test_cluster_info(),
             batch_tx,
             &mut outbound_rx,
+            SharedAlpenglowSlotClock::default(),
         )
         .await
         .expect("should connect");
@@ -395,6 +397,7 @@ mod bam_connection_tests {
             cluster_info,
             batch_tx,
             &mut outbound_rx,
+            SharedAlpenglowSlotClock::default(),
         )
         .await;
 
@@ -715,6 +718,7 @@ mod bam_manager_tests {
                 outbound_receiver,
                 poh_recorder,
                 identity_notifiers.clone(),
+                SharedAlpenglowSlotClock::default(),
             );
             Self {
                 exit,
