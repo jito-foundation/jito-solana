@@ -6,6 +6,7 @@
 //! Once alpenglow is active, this is the only thread that will touch the [`PohRecorder`].
 use {
     crate::{
+        bam_dependencies::BamConnectionState,
         banking_channels::BankingPacketSender,
         block_creation_loop::rewards::{
             certs_requestor::CertsRequestor,
@@ -59,7 +60,7 @@ use {
     std::{
         sync::{
             Arc, Condvar, LazyLock, Mutex, RwLock,
-            atomic::{AtomicBool, Ordering},
+            atomic::{AtomicBool, AtomicU8, Ordering},
         },
         thread::{self, Builder, JoinHandle},
         time::{Duration, Instant, SystemTime, UNIX_EPOCH},
@@ -161,6 +162,8 @@ pub struct BlockCreationLoopConfig {
 
     pub record_receiver: RecordReceiver,
     pub optimistic_parent_receiver: Receiver<LeaderWindowInfo>,
+    /// BAM connection state ([`BamConnectionState`]); see `fast_leader_handover_allowed`.
+    pub bam_enabled: Arc<AtomicU8>,
 
     /// Sender for packets to banking stage (used to re-inject transactions after sad leader handover).
     pub banking_stage_sender: BankingPacketSender,
@@ -276,6 +279,7 @@ fn start_loop(config: BlockCreationLoopConfig, reward_certs_requestor: CertsRequ
         replay_highest_frozen,
         highest_parent_ready,
         optimistic_parent_receiver,
+        bam_enabled,
         highest_finalized,
         block_user_agent_override,
         banking_stage_sender,
@@ -367,6 +371,9 @@ fn start_loop(config: BlockCreationLoopConfig, reward_certs_requestor: CertsRequ
             latest_optimistic_parent,
             optimistic_parent_receiver.try_iter(),
         );
+        if !fast_leader_handover_allowed(&bam_enabled) {
+            latest_optimistic_parent = None;
+        }
 
         let (info, fast_leader_handover) =
             select_freshest_window(latest_parent_ready, latest_optimistic_parent);
@@ -512,6 +519,16 @@ fn stash_parent_ready(ctx: &mut LeaderContext, info: LeaderWindowInfo) {
         Some(current) => freshest_leader_window(current, info),
         None => info,
     });
+}
+
+/// Whether a window may start on an optimistic parent (fast leader handover). Not while BAM is
+/// connected: BAM's batches wait for ParentReady (an optimistic bank starts with atomic batches
+/// disabled), so an optimistic start only takes ParentReady's delay out of BAM's first slot. And
+/// if that parent is then skipped, BAM has already treated its transactions as landed. Read once
+/// per leader window.
+fn fast_leader_handover_allowed(bam_enabled: &AtomicU8) -> bool {
+    BamConnectionState::from_u8(bam_enabled.load(Ordering::Acquire))
+        != BamConnectionState::Connected
 }
 
 /// Choose between ParentReady and optimistic leader-window notifications.
@@ -1584,6 +1601,23 @@ mod tests {
         std::num::NonZeroUsize,
         tempfile::TempDir,
     };
+
+    #[test]
+    fn fast_leader_handover_waits_for_parent_ready_while_bam_is_connected() {
+        for (state, allowed) in [
+            (BamConnectionState::Disconnected, true),
+            (BamConnectionState::Connecting, true),
+            (BamConnectionState::DrainingBlockEngine, true),
+            (BamConnectionState::BlockEngineDrained, true),
+            (BamConnectionState::Connected, false),
+        ] {
+            assert_eq!(
+                fast_leader_handover_allowed(&AtomicU8::new(state as u8)),
+                allowed,
+                "{state:?}"
+            );
+        }
+    }
 
     fn versioned_transfer(lamports: u64) -> VersionedTransaction {
         let from = Keypair::new();

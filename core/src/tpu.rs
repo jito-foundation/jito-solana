@@ -4,7 +4,7 @@
 use {
     crate::{
         admin_rpc_post_init::{KeyUpdaterType, KeyUpdaters},
-        bam_dependencies::{BamConnectionState, BamDependencies, TipProcessingDependencies},
+        bam_dependencies::{BamDependencies, TipProcessingDependencies},
         bam_manager::BamManager,
         banking_channels::Channels,
         banking_stage::{
@@ -154,6 +154,7 @@ impl Tpu {
         bam_shred_receiver_addresses: Arc<ArcSwap<ShredReceiverAddresses>>,
         multicast_receiver_address: Arc<ArcSwap<Option<SocketAddr>>>,
         bam_url: Arc<ArcSwap<Option<String>>>,
+        bam_enabled: Arc<AtomicU8>,
     ) -> Self {
         let TpuSockets {
             broadcast: broadcast_sockets,
@@ -270,7 +271,6 @@ impl Tpu {
             Arc::new(ArcSwap::from_pointee(BlockBuilderFeeInfo::default()));
 
         let (unverified_bundle_sender, unverified_bundle_receiver) = bounded(1024);
-        let bam_enabled = Arc::new(AtomicU8::new(BamConnectionState::Disconnected as u8));
 
         let block_engine_stage = BlockEngineStage::new(
             block_engine_config,

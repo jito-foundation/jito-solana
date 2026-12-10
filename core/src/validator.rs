@@ -4,6 +4,7 @@ pub use solana_perf::report_target_features;
 use {
     crate::{
         admin_rpc_post_init::{AdminRpcRequestMetadataPostInit, KeyUpdaterType, KeyUpdaters},
+        bam_dependencies::BamConnectionState,
         banking_channels::Channels,
         banking_stage::{
             BankingStage, transaction_scheduler::scheduler_controller::SchedulerConfig,
@@ -163,7 +164,7 @@ use {
         str::FromStr,
         sync::{
             Arc, Mutex, RwLock,
-            atomic::{AtomicBool, AtomicU64, Ordering},
+            atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering},
         },
         thread::{self, Builder, JoinHandle},
         time::{Duration, Instant},
@@ -1568,6 +1569,8 @@ impl Validator {
         let (optimistic_parent_sender, optimistic_parent_receiver) = bounded(100);
 
         let banking_stage_sender_for_bcl = banking_channels.non_vote_sender.clone();
+        // Shared by the TPU's BAM stages, which set it, and the block creation loop.
+        let bam_enabled = Arc::new(AtomicU8::new(BamConnectionState::Disconnected as u8));
         let entry_notification_sender = entry_notifier_service
             .as_ref()
             .map(|service| service.sender_cloned());
@@ -1590,6 +1593,7 @@ impl Validator {
             replay_highest_frozen: replay_highest_frozen.clone(),
             record_receiver,
             optimistic_parent_receiver: optimistic_parent_receiver.clone(),
+            bam_enabled: bam_enabled.clone(),
             highest_finalized: highest_finalized.clone(),
             block_user_agent_override: config.block_user_agent_override.clone(),
             banking_stage_sender: banking_stage_sender_for_bcl,
@@ -1772,6 +1776,7 @@ impl Validator {
             bam_shred_receiver_addresses,
             config.multicast_receiver_address.clone(),
             config.bam_url.clone(),
+            bam_enabled,
         );
 
         datapoint_info!(
