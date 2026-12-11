@@ -1619,6 +1619,9 @@ mod tests {
             );
             assert_eq!(bank.get_balance(&recipient), 0);
         }
+        // The retryable arm also holds bundles: check that the non-retryable arm ran.
+        assert_eq!(tip_upkeep_failed_bank_id, Some(bank.bank_id()));
+        assert_eq!(bundle_storage.unprocessed_bundles_len(), 1);
 
         // The crank never landed, so the tip payment config must not exist yet. If it did, the
         // receiver on it would be stale and any tips collected above would be swept to it.
