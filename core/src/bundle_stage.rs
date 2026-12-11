@@ -370,6 +370,7 @@ impl BundleStage {
         let consume_worker_metrics = ConsumeWorkerMetrics::new();
 
         let mut last_tip_update_bank_id = None;
+        let mut tip_upkeep_failed_bank_id = None;
         while !exit.load(Ordering::Relaxed) {
             let block_engine_processing = Self::block_engine_processing_enabled(
                 &bam_enabled,
@@ -389,6 +390,7 @@ impl BundleStage {
                         &bundle_account_locker,
                         &mut bundle_stage_metrics,
                         &mut last_tip_update_bank_id,
+                        &mut tip_upkeep_failed_bank_id,
                         &block_builder_fee_info,
                         &tip_manager,
                         &cluster_info,
@@ -498,6 +500,7 @@ impl BundleStage {
         bundle_account_locker: &BundleAccountLocker,
         bundle_stage_metrics: &mut BundleStageLoopMetrics,
         last_tip_update_bank_id: &mut Option<BankId>,
+        tip_upkeep_failed_bank_id: &mut Option<BankId>,
         block_builder_fee_info: &Arc<ArcSwap<BlockBuilderFeeInfo>>,
         tip_manager: &TipManager,
         cluster_info: &Arc<ClusterInfo>,
@@ -514,6 +517,7 @@ impl BundleStage {
                     consumer,
                     bundle_stage_metrics,
                     last_tip_update_bank_id,
+                    tip_upkeep_failed_bank_id,
                     block_builder_fee_info,
                     tip_manager,
                     cluster_info,
@@ -540,14 +544,15 @@ impl BundleStage {
         consumer: &BundleConsumer,
         bundle_stage_metrics: &mut BundleStageLoopMetrics,
         last_tip_update_bank_id: &mut Option<BankId>,
+        tip_upkeep_failed_bank_id: &mut Option<BankId>,
         block_builder_fee_info: &Arc<ArcSwap<BlockBuilderFeeInfo>>,
         tip_manager: &TipManager,
         cluster_info: &Arc<ClusterInfo>,
         consume_worker_metrics: &ConsumeWorkerMetrics,
     ) {
-        const BUNDLE_WINDOW_SIZE: NonZeroUsize = NonZeroUsize::new(10).unwrap();
-
-        let mut bundles = VecDeque::with_capacity(BUNDLE_WINDOW_SIZE.get());
+        if *tip_upkeep_failed_bank_id == Some(bank.bank_id()) {
+            return;
+        }
 
         // Tip state lives in the bank, so a same-slot replacement bank needs its own upkeep.
         if *last_tip_update_bank_id != Some(bank.bank_id()) {
@@ -576,15 +581,18 @@ impl BundleStage {
                     return;
                 }
                 Err(err) => {
-                    // Instruction failures and missing accounts will not succeed on retry
-                    // on this bank. Advance so we do not tight-loop every 10ms poll.
+                    // Instruction failures and missing accounts fail again on this bank, so do
+                    // not retry them every poll.
                     bundle_stage_metrics.tip_programs_error += 1;
                     error!("tip programs error, not processing bundles: {err:?}");
-                    *last_tip_update_bank_id = Some(bank.bank_id());
+                    *tip_upkeep_failed_bank_id = Some(bank.bank_id());
                     return;
                 }
             }
         }
+
+        const BUNDLE_WINDOW_SIZE: NonZeroUsize = NonZeroUsize::new(10).unwrap();
+        let mut bundles = VecDeque::with_capacity(BUNDLE_WINDOW_SIZE.get());
 
         // This loop shall:
         // - Pop a bundle from the bundle storage
@@ -1127,6 +1135,7 @@ mod tests {
                 &BundleAccountLocker::default(),
                 &mut metrics,
                 &mut last_tip_update_bank_id,
+                &mut None,
                 &Arc::new(ArcSwap::from_pointee(BlockBuilderFeeInfo::default())),
                 &TipManager::new(TipManagerConfig::default()),
                 &cluster_info,
@@ -1303,6 +1312,7 @@ mod tests {
                 &BundleAccountLocker::default(),
                 &mut BundleStageLoopMetrics::default(),
                 &mut last_tip_update,
+                &mut None,
                 &Arc::new(ArcSwap::from_pointee(BlockBuilderFeeInfo::default())),
                 &TipManager::new(TipManagerConfig::default()),
                 &cluster_info,
@@ -1501,6 +1511,7 @@ mod tests {
                 &consumer,
                 &mut BundleStageLoopMetrics::default(),
                 &mut last_tip_update_bank_id,
+                &mut None,
                 &block_builder_fee_info,
                 &tip_manager,
                 &cluster_info,
@@ -1516,6 +1527,117 @@ mod tests {
             // Abandon the bank as the block creation loop does, which also clears its signatures.
             bank_forks.write().unwrap().clear_bank(1, false);
         }
+    }
+
+    /// A non-retryable tip crank failure must not let bundles run against the stale tip config.
+    #[test]
+    fn test_bundles_skipped_while_tip_crank_fails() {
+        let TestFixture {
+            genesis_config_info,
+            leader_keypair,
+        } = create_genesis_config(2);
+        let (root, bank_forks) =
+            Bank::new_with_bank_forks_for_tests(&genesis_config_info.genesis_config);
+        let tip_manager = TipManager::new(TipManagerConfig {
+            tip_payment_program_id: Pubkey::from(jito_tip_payment::id().to_bytes()),
+            tip_distribution_program_id: Pubkey::from(jito_tip_distribution::id().to_bytes()),
+            tip_distribution_account_config: TipDistributionAccountConfig {
+                merkle_root_upload_authority: Pubkey::new_unique(),
+                vote_account: genesis_config_info.voting_keypair.pubkey(),
+                commission_bps: 10,
+            },
+        });
+        let block_builder_fee_info = Arc::new(ArcSwap::from_pointee(BlockBuilderFeeInfo {
+            block_builder: leader_keypair.pubkey(),
+            block_builder_commission: 101,
+        }));
+        let leader_pubkey = leader_keypair.pubkey();
+        let cluster_info = Arc::new(ClusterInfo::new(
+            ContactInfo::new_localhost(&leader_pubkey, timestamp()),
+            Arc::new(leader_keypair.insecure_clone()),
+            SocketAddrSpace::Unspecified,
+        ));
+        let (record_sender, mut record_receiver) = record_channels(false);
+        let consumer = BundleConsumer::new(
+            Committer::new(None, None),
+            TransactionRecorder::new(record_sender),
+            None,
+        );
+
+        let bank = Bank::new_from_parent(root.clone(), SlotLeader::new_unique(), 1);
+        bank_forks.write().unwrap().insert(bank);
+        let bank = bank_forks.read().unwrap().working_bank();
+        record_receiver.restart(bank.bank_id());
+
+        // Rent must be non-zero, otherwise `handle_tip_programs` takes the free-rent early return
+        // and never attempts a crank, which would make this test pass for the wrong reason.
+        assert_ne!(bank.rent_collector().rent.minimum_balance(0), 0);
+
+        // The identity stays funded: init must land so there is a config to go stale.
+        assert_ne!(bank.get_balance(&leader_pubkey), 0);
+
+        let mut bundle_storage = BundleStorage::with_capacity(16);
+        let recipient = Pubkey::new_unique();
+        let rent_exempt_minimum = bank.rent_collector().rent.minimum_balance(0);
+        bundle_storage
+            .insert_bundle(
+                VerifiedPacketBundle::new(PacketBatch::from(vec![
+                    BytesPacket::from_data(transfer(
+                        &genesis_config_info.mint_keypair,
+                        &recipient,
+                        rent_exempt_minimum,
+                        bank.last_blockhash(),
+                    ))
+                    .unwrap(),
+                ])),
+                &root,
+                &bank,
+                &HashSet::default(),
+            )
+            .unwrap();
+
+        // Two polls against the same bank. The second is the one that matters: the first call
+        // records the failure, and the bug lets the second one through.
+        let mut last_tip_update_bank_id = None;
+        let mut tip_upkeep_failed_bank_id = None;
+        for _poll in 0..2 {
+            BundleStage::consume_bundles(
+                &bank,
+                &mut bundle_storage,
+                &BundleAccountLocker::default(),
+                &consumer,
+                &mut BundleStageLoopMetrics::default(),
+                &mut last_tip_update_bank_id,
+                &mut tip_upkeep_failed_bank_id,
+                &block_builder_fee_info,
+                &tip_manager,
+                &cluster_info,
+                &ConsumeWorkerMetrics::new(),
+            );
+            assert_eq!(bank.get_balance(&recipient), 0);
+        }
+        // The retryable arm also holds bundles: check that the non-retryable arm ran.
+        assert_eq!(tip_upkeep_failed_bank_id, Some(bank.bank_id()));
+        assert_eq!(bundle_storage.unprocessed_bundles_len(), 1);
+
+        // Init landed, so the config exists. Its receiver is stale: the crank that would point
+        // it at our TDA is exactly what failed.
+        let config_account = bank
+            .get_account(&tip_manager.tip_payment_config_pubkey())
+            .expect("init should have written the tip payment config");
+        let tip_payment_config = JitoTipPaymentConfig::from_account_shared_data(
+            &config_account,
+            &tip_manager.tip_payment_program_id(),
+        )
+        .unwrap();
+
+        assert_eq!(tip_payment_config.tip_receiver(), leader_pubkey);
+        assert_eq!(tip_payment_config.block_builder(), leader_pubkey);
+        assert_eq!(tip_payment_config.block_builder_commission_pct(), 0);
+
+        record_receiver.shutdown();
+        for _ in record_receiver.drain_after_shutdown() {}
+        bank_forks.write().unwrap().clear_bank(1, false);
     }
 
     #[test]
