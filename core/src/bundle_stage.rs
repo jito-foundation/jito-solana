@@ -904,7 +904,6 @@ mod tests {
         },
         agave_feature_set::FeatureSet,
         crossbeam_channel::{Sender, bounded},
-        solana_account::AccountSharedData,
         solana_cluster_type::ClusterType,
         solana_fee_calculator::{DEFAULT_TARGET_LAMPORTS_PER_SIGNATURE, FeeRateGovernor},
         solana_genesis_config::GenesisConfig,
@@ -1550,7 +1549,7 @@ mod tests {
         });
         let block_builder_fee_info = Arc::new(ArcSwap::from_pointee(BlockBuilderFeeInfo {
             block_builder: leader_keypair.pubkey(),
-            block_builder_commission: 10,
+            block_builder_commission: 101,
         }));
         let leader_pubkey = leader_keypair.pubkey();
         let cluster_info = Arc::new(ClusterInfo::new(
@@ -1574,9 +1573,8 @@ mod tests {
         // and never attempts a crank, which would make this test pass for the wrong reason.
         assert_ne!(bank.rent_collector().rent.minimum_balance(0), 0);
 
-        // Drain the leader identity so it cannot pay fees for the tip init/crank transactions.
-        bank.store_account(&leader_pubkey, &AccountSharedData::default());
-        assert_eq!(bank.get_balance(&leader_pubkey), 0);
+        // The identity stays funded: init must land so there is a config to go stale.
+        assert_ne!(bank.get_balance(&leader_pubkey), 0);
 
         let mut bundle_storage = BundleStorage::with_capacity(16);
         let recipient = Pubkey::new_unique();
@@ -1622,12 +1620,20 @@ mod tests {
         assert_eq!(tip_upkeep_failed_bank_id, Some(bank.bank_id()));
         assert_eq!(bundle_storage.unprocessed_bundles_len(), 1);
 
-        // The crank never landed, so the tip payment config must not exist yet. If it did, the
-        // receiver on it would be stale and any tips collected above would be swept to it.
-        assert!(
-            bank.get_account(&tip_manager.tip_payment_config_pubkey())
-                .is_none()
-        );
+        // Init landed, so the config exists. Its receiver is stale: the crank that would point
+        // it at our TDA is exactly what failed.
+        let config_account = bank
+            .get_account(&tip_manager.tip_payment_config_pubkey())
+            .expect("init should have written the tip payment config");
+        let tip_payment_config = JitoTipPaymentConfig::from_account_shared_data(
+            &config_account,
+            &tip_manager.tip_payment_program_id(),
+        )
+        .unwrap();
+
+        assert_eq!(tip_payment_config.tip_receiver(), leader_pubkey);
+        assert_eq!(tip_payment_config.block_builder(), leader_pubkey);
+        assert_eq!(tip_payment_config.block_builder_commission_pct(), 0);
 
         record_receiver.shutdown();
         for _ in record_receiver.drain_after_shutdown() {}
