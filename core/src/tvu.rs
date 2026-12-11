@@ -400,15 +400,8 @@ impl Tvu {
             rpc_subscriptions.clone(),
             slot_status_notifier.clone(),
             tvu_config.turbine_xdp_sender,
-<<<<<<< HEAD
             votor_event_sender.clone(),
-            shredstream_receiver_address,
-            shred_receiver_addresses,
-            bam_shred_receiver_addresses,
-            multicast_root_receiver_address,
-=======
             shred_receivers,
->>>>>>> 171db456b7 (refactor: trim the Jito patch without changing behaviour (#1853))
         );
 
         let shred_sigverify = solana_turbine::sigverify_shreds::spawn_shred_sigverify(

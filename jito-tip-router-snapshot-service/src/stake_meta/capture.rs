@@ -81,116 +81,11 @@ pub(super) struct CapturedStakeMetaInputs {
     pub(super) voters: Vec<CapturedVoter>,
 }
 
-<<<<<<< HEAD
-impl StakeMetaCapture {
-    pub(crate) fn new(bank: Arc<Bank>) -> Result<Self, StakeMetaError> {
-        if !bank.is_frozen() {
-            return Err(StakeMetaError::NotFrozen(bank.slot()));
-        }
-        Ok(Self { bank })
-    }
-
-    pub(super) fn epoch(&self) -> Epoch {
-        self.bank.epoch()
-    }
-
-    pub(super) fn slot(&self) -> u64 {
-        self.bank.slot()
-    }
-
-    fn bank_hash(&self) -> String {
-        self.bank.hash().to_string()
-    }
-
-    fn warmup_cooldown_rate_epoch(&self) -> Option<Epoch> {
-        self.bank.new_warmup_cooldown_rate_epoch()
-    }
-
-    fn epoch_vote_accounts(&self) -> Result<&VoteAccountsHashMap, StakeMetaError> {
-        self.bank
-            .epoch_vote_accounts(self.epoch())
-            .ok_or(StakeMetaError::NoVoteAccounts(self.slot(), self.epoch()))
-    }
-
-    /// Persistent snapshot of delegated stake at this bank's slot.
-    ///
-    /// Uses `unfiltered_stakes` today because VAT-filtered epoch stakes can be
-    /// empty. If a rebase changes semantics, adapt here — not in delegation
-    /// traversal.
-    pub(super) fn delegated_stakes_snapshot(&self) -> Stakes<StakeAccount> {
-        self.bank.unfiltered_stakes()
-    }
-
-    fn stake_history(&self) -> StakeHistory {
-        let account = self
-            .get_account(&stake_history::id())
-            .expect("stake history sysvar account should be present in the loaded bank");
-        bincode::deserialize(account.data())
-            .expect("stake history sysvar account should deserialize")
-    }
-
-    fn tip_payment_config(&self, config_pubkey: &Pubkey) -> Result<Config, StakeMetaError> {
-        self.get_account(config_pubkey)
-            .ok_or_else(|| {
-                StakeMetaError::AnchorError(String::from("Config account not found in bank"))
-            })
-            .and_then(|config_account| {
-                Config::deserialize(config_account.data()).map_err(|_| {
-                    StakeMetaError::AnchorError(String::from("Failed to deserialize config"))
-                })
-            })
-    }
-
-    fn get_account(&self, pubkey: &Pubkey) -> Option<AccountSharedData> {
-        self.bank.get_account(pubkey)
-    }
-
-    fn rent_exempt_minimum(&self, data_len: usize) -> u64 {
-        self.bank.get_minimum_balance_for_rent_exemption(data_len)
-    }
-
-    /// Scan delegated stake accounts out of accounts-db, identically to the
-    /// operator CLI's `stake_meta_generator`.
-    ///
-    /// Retained as a fallback so that if a future rebase ever changes the stakes
-    /// cache semantics (as VAT did for the epoch-stakes accessors), the service
-    /// degrades to the operator-CLI-identical scan instead of silently producing
-    /// an empty, consensus-divergent stake meta. Prefer the ProgramId secondary
-    /// index when present, and fall back to a full program scan otherwise (an
-    /// absent index is reported as an empty result).
-    pub(super) fn scan_stake_accounts(
-        &self,
-    ) -> Result<Vec<(Pubkey, StakeAccount)>, StakeMetaError> {
-        let stake_program_id = stake::program::id();
-        let mut stake_accounts = self
-            .bank
-            .get_filtered_indexed_accounts(&IndexKey::ProgramId(stake_program_id), |_| true, None)
-            .map_err(StakeMetaError::ScanError)?;
-
-        if stake_accounts.is_empty() {
-            warn!("ProgramId index returned no stake accounts; falling back to full program scan");
-            stake_accounts = self
-                .bank
-                .get_program_accounts(&stake_program_id)
-                .map_err(StakeMetaError::ScanError)?;
-        }
-
-        Ok(stake_accounts
-            .into_iter()
-            .filter_map(|(stake_pubkey, account)| {
-                StakeAccount::try_from(account)
-                    .ok()
-                    .map(|stake_account| (stake_pubkey, stake_account))
-            })
-            .collect())
-    }
-=======
 fn stake_history(bank: &Bank) -> StakeHistory {
     let account = bank
         .get_account(&stake_history::id())
         .expect("stake history sysvar account should be present in the loaded bank");
     bincode::deserialize(account.data()).expect("stake history sysvar account should deserialize")
->>>>>>> 171db456b7 (refactor: trim the Jito patch without changing behaviour (#1853))
 }
 
 fn tip_payment_config(bank: &Bank, config_pubkey: &Pubkey) -> Result<Config, StakeMetaError> {
@@ -211,13 +106,21 @@ fn tip_payment_config(bank: &Bank, config_pubkey: &Pubkey) -> Result<Config, Sta
 /// Retained as a fallback so that if a future rebase ever changes the stakes
 /// cache semantics (as VAT did for the epoch-stakes accessors), the service
 /// degrades to the operator-CLI-identical scan instead of silently producing
-/// an empty, consensus-divergent stake meta. Agave no longer has account
-/// secondary indexes, so this is a full program scan.
+/// an empty, consensus-divergent stake meta. Prefer the ProgramId secondary
+/// index when present, and fall back to a full program scan otherwise (an
+/// absent index is reported as an empty result).
 fn scan_stake_accounts(bank: &Bank) -> Result<Vec<(Pubkey, StakeAccount)>, StakeMetaError> {
     let stake_program_id = stake::program::id();
-    let stake_accounts = bank
-        .get_program_accounts(&stake_program_id)
+    let mut stake_accounts = bank
+        .get_filtered_indexed_accounts(&IndexKey::ProgramId(stake_program_id), |_| true, None)
         .map_err(StakeMetaError::ScanError)?;
+
+    if stake_accounts.is_empty() {
+        warn!("ProgramId index returned no stake accounts; falling back to full program scan");
+        stake_accounts = bank
+            .get_program_accounts(&stake_program_id)
+            .map_err(StakeMetaError::ScanError)?;
+    }
 
     Ok(stake_accounts
         .into_iter()

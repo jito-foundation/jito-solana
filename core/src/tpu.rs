@@ -69,14 +69,10 @@ use {
         },
         streamer::StakedNodes,
     },
-<<<<<<< HEAD
     solana_turbine::{
-        ShredReceiverAddresses, XdpSender as TurbineXdpSender,
+        XdpSender as TurbineXdpSender,
         broadcast_stage::{BroadcastStage, BroadcastStageType},
     },
-=======
-    solana_turbine::{XdpSender as TurbineXdpSender, broadcast_stage::BroadcastStage},
->>>>>>> 171db456b7 (refactor: trim the Jito patch without changing behaviour (#1853))
     std::{
         collections::{HashMap, HashSet},
         net::{Ipv4Addr, UdpSocket},

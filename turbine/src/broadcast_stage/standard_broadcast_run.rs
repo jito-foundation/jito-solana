@@ -24,11 +24,7 @@ use {
     solana_runtime::bank::{Bank, BankId},
     solana_sha256_hasher::hashv,
     solana_time_utils::AtomicInterval,
-<<<<<<< HEAD
-    std::{borrow::Cow, collections::VecDeque, net::SocketAddr, sync::RwLock},
-=======
-    std::{collections::VecDeque, sync::RwLock},
->>>>>>> 171db456b7 (refactor: trim the Jito patch without changing behaviour (#1853))
+    std::{borrow::Cow, collections::VecDeque, sync::RwLock},
 };
 
 // Expect blacklist events to be extremely rare, so we can tightly bound the
@@ -712,12 +708,7 @@ impl BroadcastRun for StandardBroadcastRun {
             &mut process_stats,
         )
     }
-<<<<<<< HEAD
     fn transmit(
-=======
-
-    pub(super) fn transmit(
->>>>>>> 171db456b7 (refactor: trim the Jito patch without changing behaviour (#1853))
         &mut self,
         receiver: &TransmitReceiver,
         cluster_info: &ClusterInfo,

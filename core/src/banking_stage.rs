@@ -77,13 +77,9 @@ pub mod leader_slot_metrics;
 pub(crate) mod leader_slot_timing_metrics;
 pub mod qos_service;
 pub mod scheduler_messages;
-<<<<<<< HEAD
-pub mod transaction_scheduler;
 mod vote_packet_receiver;
 pub mod vote_storage;
 mod vote_worker;
-=======
->>>>>>> 171db456b7 (refactor: trim the Jito patch without changing behaviour (#1853))
 
 #[cfg(unix)]
 mod progress_tracker;
@@ -113,9 +109,6 @@ fn bind_arena(assigned_arena: Option<Arena>) -> Option<DisableThreadTcacheOnDrop
         DisableThreadTcacheOnDrop::new(arena)
     })
 }
-
-<<<<<<< HEAD
-const BAM_METRICS_ID_OFFSET: u32 = 10_000;
 
 #[derive(Debug, Default)]
 pub struct BankingStageStats {
@@ -339,8 +332,6 @@ impl BankingStageStats {
     }
 }
 
-=======
->>>>>>> 171db456b7 (refactor: trim the Jito patch without changing behaviour (#1853))
 pub struct BankingStage {
     banking_shutdown_signal: CancellationToken,
     worker_exit_signal: Arc<AtomicBool>,
@@ -1112,19 +1103,8 @@ mod tests {
         solana_runtime_transaction::runtime_transaction::RuntimeTransaction,
         solana_signer::Signer,
         solana_system_transaction as system_transaction,
-<<<<<<< HEAD
-        solana_transaction::{
-            Transaction, sanitized::SanitizedTransaction, versioned::VersionedTransaction,
-        },
-        std::{assert_matches, sync::atomic::Ordering, thread::sleep, time::Instant},
-=======
         solana_transaction::{Transaction, sanitized::SanitizedTransaction},
-        std::{
-            assert_matches,
-            thread::sleep,
-            time::{Duration, Instant},
-        },
->>>>>>> 171db456b7 (refactor: trim the Jito patch without changing behaviour (#1853))
+        std::{assert_matches, sync::atomic::Ordering, thread::sleep, time::Instant},
     };
 
     pub(crate) fn sanitize_transactions(

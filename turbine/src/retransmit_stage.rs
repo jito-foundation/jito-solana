@@ -10,12 +10,7 @@ use {
     agave_votor::event::VotorEvent,
     agave_votor_messages::migration::MigrationStatus,
     agave_worker_pool::{WorkerPool, WorkerPoolConfig},
-<<<<<<< HEAD
-    arc_swap::ArcSwap,
     crossbeam_channel::{Receiver, Sender, TrySendError},
-=======
-    crossbeam_channel::{Receiver, Sender},
->>>>>>> 171db456b7 (refactor: trim the Jito patch without changing behaviour (#1853))
     lru::LruCache,
     rand::Rng,
     solana_clock::Slot,
@@ -643,15 +638,8 @@ impl RetransmitStage {
         rpc_subscriptions: Option<Arc<RpcSubscriptions>>,
         slot_status_notifier: Option<SlotStatusNotifier>,
         xdp_sender: Option<XdpSender>,
-<<<<<<< HEAD
         votor_event_sender: Sender<VotorEvent>,
-        shredstream_receiver_address: Arc<ArcSwap<Option<SocketAddr>>>,
-        shred_receiver_addresses: Arc<ArcSwap<ShredReceiverAddresses>>,
-        bam_shred_receiver_addresses: Arc<ArcSwap<ShredReceiverAddresses>>,
-        multicast_root_receiver_address: Arc<ArcSwap<Option<SocketAddr>>>,
-=======
         shred_receivers: ShredReceivers,
->>>>>>> 171db456b7 (refactor: trim the Jito patch without changing behaviour (#1853))
     ) -> (RetransmitSender, Self) {
         let (sharable_banks, migration_status) = {
             let bank_forks = bank_forks.read().unwrap();

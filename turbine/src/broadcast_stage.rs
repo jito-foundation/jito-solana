@@ -170,10 +170,7 @@ impl BroadcastStageType {
         shred_version: u16,
         xdp_sender: Option<XdpSender>,
         votor_event_sender: VotorEventSender,
-        shredstream_receiver_address: Arc<ArcSwap<Option<SocketAddr>>>,
-        shred_receiver_addresses: Arc<ArcSwap<ShredReceiverAddresses>>,
-        bam_shred_receiver_addresses: Arc<ArcSwap<ShredReceiverAddresses>>,
-        multicast_receiver_address: Arc<ArcSwap<Option<SocketAddr>>>,
+        shred_receivers: ShredReceivers,
     ) -> BroadcastStage {
         let migration_status = bank_forks.read().unwrap().migration_status();
         match self {
@@ -192,10 +189,7 @@ impl BroadcastStageType {
                     leader_schedule_cache,
                 ),
                 xdp_sender,
-                shredstream_receiver_address,
-                shred_receiver_addresses,
-                bam_shred_receiver_addresses,
-                multicast_receiver_address,
+                shred_receivers,
             ),
 
             BroadcastStageType::BroadcastDuplicates(config) => BroadcastStage::new(
@@ -213,10 +207,10 @@ impl BroadcastStageType {
                     votor_event_sender,
                 ),
                 xdp_sender,
-                shredstream_receiver_address,
-                Arc::new(ArcSwap::from_pointee(ShredReceiverAddresses::new())),
-                Arc::default(),
-                Arc::new(ArcSwap::from_pointee(None)),
+                ShredReceivers {
+                    shredstream: shred_receivers.shredstream,
+                    ..ShredReceivers::default()
+                },
             ),
         }
     }
@@ -233,17 +227,13 @@ trait BroadcastRun {
         socket_sender: &Sender<(Arc<Vec<Shred>>, Option<BroadcastShredBatchInfo>)>,
         blockstore_sender: &Sender<(Arc<Vec<Shred>>, Option<BroadcastShredBatchInfo>)>,
     ) -> Result<()>;
-    #[allow(clippy::too_many_arguments)]
     fn transmit(
         &mut self,
         receiver: &TransmitReceiver,
         cluster_info: &ClusterInfo,
         sock: BroadcastSocket,
         bank_forks: &RwLock<BankForks>,
-        shredstream_receiver_address: &ArcSwap<Option<SocketAddr>>,
-        shred_receiver_addresses: &ArcSwap<ShredReceiverAddresses>,
-        bam_shred_receiver_addresses: &ArcSwap<ShredReceiverAddresses>,
-        multicast_receiver_address: &ArcSwap<Option<SocketAddr>>,
+        shred_receivers: &ShredReceivers,
         // Dedicated socket bound to 0.0.0.0:0 used only for BAM, multicast, shredstream and
         // ShredReceiverAddresses packets on the UDP path. Kept separate from the main broadcast
         // socket so the OS routing table (not --bind-address) selects the outbound interface
@@ -357,15 +347,7 @@ impl BroadcastStage {
         bank_forks: Arc<RwLock<BankForks>>,
         mut broadcast_stage_run: impl BroadcastRun + Send + 'static + Clone,
         xdp_sender: Option<XdpSender>,
-<<<<<<< HEAD
-        shredstream_receiver_address: Arc<ArcSwap<Option<SocketAddr>>>,
-        shred_receiver_addresses: Arc<ArcSwap<ShredReceiverAddresses>>,
-        bam_shred_receiver_addresses: Arc<ArcSwap<ShredReceiverAddresses>>,
-        multicast_receiver_address: Arc<ArcSwap<Option<SocketAddr>>>,
-=======
-        votor_event_sender: VotorEventSender,
         shred_receivers: ShredReceivers,
->>>>>>> 171db456b7 (refactor: trim the Jito patch without changing behaviour (#1853))
     ) -> Self {
         let (socket_sender, socket_receiver) = bounded(BROADCAST_CHANNEL_CAPACITY);
         let (blockstore_sender, blockstore_receiver) = bounded(BROADCAST_CHANNEL_CAPACITY);
@@ -725,11 +707,8 @@ impl<T> From<crossbeam_channel::SendError<T>> for Error {
 pub mod test {
     use {
         super::*,
-<<<<<<< HEAD
-        agave_votor_messages::migration::MigrationStatus,
-=======
         crate::MAX_SHRED_RECEIVER_ADDRESSES,
->>>>>>> 171db456b7 (refactor: trim the Jito patch without changing behaviour (#1853))
+        agave_votor_messages::migration::MigrationStatus,
         crossbeam_channel::bounded,
         rand::Rng,
         solana_entry::{entry::create_ticks, recorder_message::RecorderMessage},
@@ -1078,15 +1057,7 @@ pub mod test {
                 leader_schedule_cache,
             ),
             None,
-<<<<<<< HEAD
-            Arc::default(),
-            Arc::default(),
-            Arc::default(),
-            Arc::default(),
-=======
-            votor_event_sender,
             ShredReceivers::default(),
->>>>>>> 171db456b7 (refactor: trim the Jito patch without changing behaviour (#1853))
         );
 
         MockBroadcastStage {

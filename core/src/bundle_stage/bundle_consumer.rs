@@ -204,8 +204,7 @@ mod tests {
             .collect()
     }
 
-<<<<<<< HEAD
-    fn new_test_consumer(bank: &Bank) -> (BundleConsumer, RecordReceiver, ReplayVoteReceiver) {
+    fn new_test_consumer(bank: &Bank) -> (Consumer, RecordReceiver, ReplayVoteReceiver) {
         let (record_sender, mut record_receiver) = record_channels(false);
         record_receiver.restart(bank.bank_id());
         let (replay_vote_sender, replay_vote_receiver) = unbounded();
@@ -214,17 +213,8 @@ mod tests {
             replay_vote_sender,
             Some(Arc::new(PrioritizationFeeCache::new(0u64))),
         );
-        let consumer =
-            BundleConsumer::new(committer, TransactionRecorder::new(record_sender), None);
-        (consumer, record_receiver, replay_vote_receiver)
-=======
-    fn new_test_consumer(bank: &Bank) -> (Consumer, RecordReceiver) {
-        let (record_sender, mut record_receiver) = record_channels(false);
-        record_receiver.restart(bank.bank_id());
-        let committer = Committer::new(None, Some(Arc::new(PrioritizationFeeCache::new(0u64))));
         let consumer = Consumer::new(committer, TransactionRecorder::new(record_sender), None);
-        (consumer, record_receiver)
->>>>>>> 171db456b7 (refactor: trim the Jito patch without changing behaviour (#1853))
+        (consumer, record_receiver, replay_vote_receiver)
     }
 
     fn test_bank() -> (GenesisConfig, Keypair, Arc<Bank>, Arc<RwLock<BankForks>>) {
@@ -740,7 +730,8 @@ mod tests {
 
         let (consumer, record_receiver, _replay_vote_receiver) = new_test_consumer(&bank);
 
-        let output = consumer.process_and_record_aged_transactions(
+        let output = process_and_record_bundle(
+            &consumer,
             &bank,
             &[transaction],
             &[max_age],

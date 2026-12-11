@@ -86,48 +86,6 @@ fn deserialization_error(index: usize, reason: DeserializationErrorReason) -> Re
     })
 }
 
-<<<<<<< HEAD
-fn transaction_error(index: usize, reason: TransactionErrorReason) -> Reason {
-    Reason::TransactionError(jito_protos::proto::bam_types::TransactionError {
-        index: index as u32,
-        reason: reason as i32,
-    })
-=======
-/// Agave removed this helper from `solana_perf::sigverify` when TPU ingestion stopped
-/// classifying votes (anza-xyz/agave#16842). BAM still rejects simple vote transactions.
-fn is_simple_vote_transaction_view<D: AsRef<[u8]>>(view: &SanitizedTransactionView<D>) -> bool {
-    // vote could have 1 or 2 sigs; zero sig has already been excluded by sanitization.
-    if view.num_signatures() > 2 {
-        return false;
-    }
-
-    // simple vote should only be legacy message
-    if !matches!(view.version(), TransactionVersion::Legacy) {
-        return false;
-    }
-
-    // skip if has more than 1 instruction
-    if view.num_instructions() != 1 {
-        return false;
-    }
-
-    let mut instructions = view.instructions_iter();
-    let Some(instruction) = instructions.next() else {
-        return false;
-    };
-    if instructions.next().is_some() {
-        return false;
-    }
-
-    let program_id_index = usize::from(instruction.program_id_index);
-    let Some(program_id) = view.static_account_keys().get(program_id_index) else {
-        return false;
-    };
-
-    *program_id == solana_sdk_ids::vote::id()
->>>>>>> 171db456b7 (refactor: trim the Jito patch without changing behaviour (#1853))
-}
-
 pub struct BamReceiveAndBuffer {
     bam_enabled: Arc<AtomicU8>,
     response_sender: TokioSender<BamOutboundMessage>,
@@ -542,13 +500,6 @@ impl BamReceiveAndBuffer {
             txns_max_age.push((view, max_age));
         }
 
-<<<<<<< HEAD
-        let mut parsed_batch = ParsedBatch {
-            txns_max_age,
-            revert_on_error,
-            max_schedule_slot,
-            seq_id,
-        };
         // Batches are all-or-nothing, so derive only once every transaction has passed.
         // Buffered transactions may outlive the working bank; only drop the implicit
         // ProgramData read locks once activation is rooted (mirrors `precheck_transaction`).
@@ -558,18 +509,14 @@ impl BamReceiveAndBuffer {
             .loaderv3_programdata_size_floor
         {
             let ((), duration_us) = measure_us!(
-                parsed_batch
-                    .txns_max_age
+                txns_max_age
                     .iter_mut()
                     .for_each(|(view, _)| view.load_implicit_read_locks())
             );
             metrics.implicit_read_locks_us += duration_us;
         }
 
-        (Ok(parsed_batch), stats)
-=======
         (Ok(txns_max_age), stats)
->>>>>>> 171db456b7 (refactor: trim the Jito patch without changing behaviour (#1853))
     }
 
     fn batch_receive_until(
@@ -883,15 +830,6 @@ impl BamReceiveAndBufferMetrics {
     fn has_data(&self) -> bool {
         // The parse sub-timers are measured inside `total_us`.
         self.total_us > 0
-<<<<<<< HEAD
-            || self.resolution_us > 0
-            || self.fee_budget_extraction_us > 0
-            || self.check_transactions_us > 0
-            || self.fee_payer_check_us > 0
-            || self.blacklist_check_us > 0
-            || self.implicit_read_locks_us > 0
-=======
->>>>>>> 171db456b7 (refactor: trim the Jito patch without changing behaviour (#1853))
             || self.parsed_queue_full > 0
             || self.parsed_queue_max_len > 0
             || self.sigverify_metrics.has_data()
@@ -2062,7 +2000,7 @@ pub(crate) mod tests {
         };
 
         let (result, _stats) =
-            parse_single_batch(batch, (&root_bank, &working_bank), &HashSet::new());
+            parse_single_batch(batch, (&root_bank, &working_bank), &HashSet::new(), true);
         let parsed = result.expect("batch should parse");
         let (transaction, _max_age) = &parsed.txns_max_age[0];
         for program in [static_program, table_program] {
@@ -2101,7 +2039,7 @@ pub(crate) mod tests {
             max_schedule_slot: Slot::MAX,
         };
 
-        let (result, _stats) = parse_single_batch(batch, (&root, &working), &HashSet::new());
+        let (result, _stats) = parse_single_batch(batch, (&root, &working), &HashSet::new(), true);
         let parsed = result.expect("batch should parse");
         let (transaction, _max_age) = &parsed.txns_max_age[0];
         let implicit_locks = transaction.implicit_read_locks();

@@ -723,7 +723,7 @@ mod tests {
             transaction_scheduler::bam_scheduler::try_admit_transactions,
         },
         agave_reserved_account_keys::ReservedAccountKeys,
-        crossbeam_channel::{bounded, unbounded},
+        crossbeam_channel::bounded,
         solana_account::{AccountSharedData, state_traits::StateMutWincode as _},
         solana_address_lookup_table_interface::{
             self as address_lookup_table,
@@ -1884,22 +1884,6 @@ mod tests {
             .lock_bundle(&transactions, &bank)
             .unwrap();
 
-<<<<<<< HEAD
-        // Poh Recorder has no working bank, so should throw MaxHeightReached error on
-        // record
-        let (record_sender, _record_receiver) = record_channels(false);
-        let recorder = TransactionRecorder::new(record_sender);
-
-        let (replay_vote_sender, _replay_vote_receiver) = unbounded();
-        let committer = Committer::new(
-            None,
-            replay_vote_sender,
-            Some(Arc::new(PrioritizationFeeCache::new(0u64))),
-        );
-        let consumer = Consumer::new(committer, recorder.clone(), None);
-
-=======
->>>>>>> 171db456b7 (refactor: trim the Jito patch without changing behaviour (#1853))
         let process_transactions_summary = consumer.process_and_record_transactions_with_policy(
             &bank,
             &transactions,
@@ -1965,8 +1949,9 @@ mod tests {
 
         let (record_sender, mut record_receiver) = record_channels(false);
         record_receiver.restart(bank.bank_id());
+        let (replay_vote_sender, _replay_vote_receiver) = bounded(1024);
         let consumer = Consumer::new(
-            Committer::new(None, None),
+            Committer::new(None, replay_vote_sender, None),
             TransactionRecorder::new(record_sender),
             None,
         );

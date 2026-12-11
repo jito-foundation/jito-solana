@@ -1509,12 +1509,6 @@ mod tests {
             false,
         );
         assert!(poh_recorder.working_bank.is_some());
-<<<<<<< HEAD
-        poh_recorder.clear_bank(true);
-        assert!(poh_recorder.working_bank.is_none());
-=======
-        poh_recorder.update_next_leader_slot(Some((8, 11))); // must keep the gate closed
->>>>>>> 171db456b7 (refactor: trim the Jito patch without changing behaviour (#1853))
         assert!(
             !poh_recorder
                 .shared_leader_state

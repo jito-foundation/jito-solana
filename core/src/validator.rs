@@ -159,12 +159,10 @@ use {
         streamer::StakedNodes,
     },
     solana_time_utils::timestamp,
-<<<<<<< HEAD
     solana_tpu_client::tpu_client::{DEFAULT_TPU_CONNECTION_POOL_SIZE, DEFAULT_VOTE_USE_QUIC},
-    solana_turbine::{self, ShredReceiverAddresses, broadcast_stage::BroadcastStageType},
-=======
-    solana_turbine::{ShredReceiverAddresses, ShredReceivers},
->>>>>>> 171db456b7 (refactor: trim the Jito patch without changing behaviour (#1853))
+    solana_turbine::{
+        self, ShredReceiverAddresses, ShredReceivers, broadcast_stage::BroadcastStageType,
+    },
     solana_unified_scheduler_pool::DefaultSchedulerPool,
     solana_validator_exit::Exit,
     solana_vote_program::vote_state::{VoteStateV4, handler::VoteStateHandler},
@@ -1699,21 +1697,12 @@ impl Validator {
         let (block_creation_loop, reward_aggregates_sender) =
             BlockCreationLoop::new(block_creation_loop_config);
 
-<<<<<<< HEAD
         assert_eq!(
             blockstore.get_new_shred_signals_len(),
             1,
             "New shred signal for the TVU should be the same as the clear bank signal."
         );
 
-        let bam_shred_receiver_addresses: Arc<ArcSwap<ShredReceiverAddresses>> = Arc::default();
-        let shredstream_receiver_address = Arc::new(ArcSwap::from_pointee(None)); // set by BlockEngineStage
-        let multicast_root_receiver_address = Arc::new(ArcSwap::from_pointee(None));
-
-        let vote_tracker = Arc::<VoteTracker>::default();
-
-        let (retransmit_slots_sender, retransmit_slots_receiver) = unbounded();
-=======
         // Both share the BAM and shredstream receivers, set by BamManager and BlockEngineStage.
         let retransmit_shred_receivers = ShredReceivers {
             configured: config.shred_retransmit_receiver_addresses.clone(),
@@ -1724,7 +1713,10 @@ impl Validator {
             multicast: Arc::default(),
             ..retransmit_shred_receivers.clone()
         };
->>>>>>> 171db456b7 (refactor: trim the Jito patch without changing behaviour (#1853))
+
+        let vote_tracker = Arc::<VoteTracker>::default();
+
+        let (retransmit_slots_sender, retransmit_slots_receiver) = unbounded();
         let (verified_vote_sender, verified_vote_receiver) = EvictingSender::new_bounded(4096);
         let (gossip_verified_vote_hash_sender, gossip_verified_vote_hash_receiver) = unbounded();
         let (duplicate_confirmed_slot_sender, duplicate_confirmed_slots_receiver) = unbounded();

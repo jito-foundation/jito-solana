@@ -799,13 +799,9 @@ mod tests {
             },
         },
         agave_feature_set::FeatureSet,
-<<<<<<< HEAD
-        crossbeam_channel::{Sender, bounded, unbounded},
-=======
         borsh::BorshDeserialize,
-        crossbeam_channel::{Sender, bounded},
+        crossbeam_channel::{Sender, bounded, unbounded},
         solana_account::{AccountSharedData, ReadableAccount},
->>>>>>> 171db456b7 (refactor: trim the Jito patch without changing behaviour (#1853))
         solana_cluster_type::ClusterType,
         solana_fee_calculator::{DEFAULT_TARGET_LAMPORTS_PER_SIGNATURE, FeeRateGovernor},
         solana_genesis_config::GenesisConfig,
@@ -842,33 +838,6 @@ mod tests {
         tempfile::TempDir,
     };
 
-<<<<<<< HEAD
-    /// Creates a recorder with `bank` installed as the working bank. Recorded batches stay in the
-    /// returned receiver; `BlockCreationLoop` drains it in production.
-    fn create_test_recorder(
-        bank: Arc<Bank>,
-        blockstore: Arc<Blockstore>,
-    ) -> (
-        Arc<AtomicBool>,
-        Arc<RwLock<PohRecorder>>,
-        TransactionRecorder,
-        RecordReceiver,
-    ) {
-        let leader_schedule_cache = Arc::new(LeaderScheduleCache::new_from_bank(&bank));
-        let exit = Arc::new(AtomicBool::new(false));
-        let (mut poh_recorder, _entry_receiver) = PohRecorder::new(
-            bank.tick_height(),
-            bank.last_blockhash(),
-            bank.clone(),
-            Some((4, 4)),
-            bank.ticks_per_slot(),
-            blockstore,
-            &leader_schedule_cache,
-            &PohConfig::default(),
-            exit.clone(),
-        );
-        poh_recorder.set_bank_for_test(bank.clone());
-=======
     fn cluster_info_for(keypair: Arc<Keypair>) -> Arc<ClusterInfo> {
         Arc::new(ClusterInfo::new(
             ContactInfo::new_localhost(&keypair.pubkey(), timestamp()),
@@ -876,13 +845,13 @@ mod tests {
             SocketAddrSpace::Unspecified,
         ))
     }
->>>>>>> 171db456b7 (refactor: trim the Jito patch without changing behaviour (#1853))
 
     /// Recorded batches stay in the returned receiver; `BlockCreationLoop` drains it in production.
     fn new_consumer() -> (Consumer, RecordReceiver) {
         let (record_sender, record_receiver) = record_channels(false);
+        let (replay_vote_sender, _replay_vote_receiver) = unbounded();
         let consumer = Consumer::new(
-            Committer::new(None, None),
+            Committer::new(None, replay_vote_sender, None),
             TransactionRecorder::new(record_sender),
             None,
         );
@@ -1029,28 +998,8 @@ mod tests {
         migration_status.enable_alpenglow_for_tests();
 
         let mut storage = BundleStorage::with_capacity(1);
-<<<<<<< HEAD
-        storage
-            .insert_bundle(
-                VerifiedPacketBundle::new(PacketBatch::from(vec![
-                    BytesPacket::from_data(test_tx()).unwrap(),
-                ])),
-                &bank,
-                &bank,
-                &HashSet::default(),
-            )
-            .unwrap();
-        let (record_sender, _record_receiver) = solana_poh::record_channels::record_channels(false);
-        let (replay_vote_sender, _replay_vote_receiver) = unbounded();
-        let consumer = BundleConsumer::new(
-            Committer::new(None, replay_vote_sender, None),
-            TransactionRecorder::new(record_sender),
-            None,
-        );
-=======
         insert_tx(&mut storage, &bank, &bank, &test_tx());
         let (consumer, _record_receiver) = new_consumer();
->>>>>>> 171db456b7 (refactor: trim the Jito patch without changing behaviour (#1853))
         let mut metrics = BundleStageLoopMetrics::default();
         let mut last_tip_update = None;
         let cluster_info = cluster_info_for(Arc::new(Keypair::new()));
@@ -1083,13 +1032,6 @@ mod tests {
     #[test]
     fn test_missing_block_builder_fee_info_is_retryable() {
         let bank = Arc::new(Bank::new_for_tests(&GenesisConfig::default()));
-<<<<<<< HEAD
-        let (record_sender, _record_receiver) = solana_poh::record_channels::record_channels(false);
-        let (replay_vote_sender, _replay_vote_receiver) = unbounded();
-        let committer = Committer::new(None, replay_vote_sender, None);
-        let consumer =
-            BundleConsumer::new(committer, TransactionRecorder::new(record_sender), None);
-=======
         let config = TipManagerConfig::default();
         let tip_manager = TipManager::new(config.clone());
         // Both tip programs are initialized, so only the crank needs block-builder info.
@@ -1109,7 +1051,6 @@ mod tests {
             );
         }
         let (consumer, _record_receiver) = new_consumer();
->>>>>>> 171db456b7 (refactor: trim the Jito patch without changing behaviour (#1853))
 
         let result = BundleStage::handle_tip_programs(
             &bank,
@@ -1221,33 +1162,14 @@ mod tests {
             None,
             false,
         )));
-<<<<<<< HEAD
         let mut decision_maker = DecisionMaker::new(
             leader_state.clone(),
             Arc::default(),
             SharedAlpenglowSlotClock::default(),
         );
-        let (record_sender, mut record_receiver) = record_channels(false);
-        record_receiver.restart(b2.bank_id());
-        let (replay_vote_sender, _replay_vote_receiver) = unbounded();
-        let consumer = BundleConsumer::new(
-            Committer::new(None, replay_vote_sender, None),
-            TransactionRecorder::new(record_sender),
-            None,
-        );
-        let identity = Arc::new(Keypair::new());
-        let cluster_info = Arc::new(ClusterInfo::new(
-            ContactInfo::new_localhost(&identity.pubkey(), timestamp()),
-            identity,
-            SocketAddrSpace::Unspecified,
-        ));
-=======
-        let mut decision_maker =
-            DecisionMaker::new(leader_state.clone(), SharedAlpenglowSlotClock::default());
         let (consumer, mut record_receiver) = new_consumer();
         record_receiver.restart(b2.bank_id());
         let cluster_info = cluster_info_for(Arc::new(Keypair::new()));
->>>>>>> 171db456b7 (refactor: trim the Jito patch without changing behaviour (#1853))
         // Free rent skips tip upkeep, so any starting marker works.
         let mut last_tip_update = <_ as Default>::default();
         let mut process = |storage: &mut BundleStorage| {
@@ -1369,6 +1291,7 @@ mod tests {
             bank.ticks_per_slot(),
             blockstore,
             &leader_schedule_cache,
+            &PohConfig::default(),
             exit.clone(),
         );
         poh_recorder.set_bank_for_test(bank.clone());
@@ -1432,23 +1355,8 @@ mod tests {
             block_builder: leader_keypair.pubkey(),
             block_builder_commission: 10,
         }));
-<<<<<<< HEAD
-        let cluster_info = Arc::new(ClusterInfo::new(
-            ContactInfo::new_localhost(&leader_keypair.pubkey(), timestamp()),
-            Arc::new(leader_keypair),
-            SocketAddrSpace::Unspecified,
-        ));
-        let (record_sender, mut record_receiver) = record_channels(false);
-        let (replay_vote_sender, _replay_vote_receiver) = unbounded();
-        let consumer = BundleConsumer::new(
-            Committer::new(None, replay_vote_sender, None),
-            TransactionRecorder::new(record_sender),
-            None,
-        );
-=======
         let cluster_info = cluster_info_for(Arc::new(leader_keypair));
         let (consumer, mut record_receiver) = new_consumer();
->>>>>>> 171db456b7 (refactor: trim the Jito patch without changing behaviour (#1853))
 
         // A bank, then its same-slot replacement: each needs its own tip upkeep.
         let mut last_tip_update = None;

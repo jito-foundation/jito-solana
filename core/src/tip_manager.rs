@@ -468,26 +468,22 @@ mod programdata_lock_tests {
         let manager = TipManager::new(TipManagerConfig::default());
         let payer = &genesis.mint_keypair;
         let transactions = [
-            manager
-                .initialize_tip_payment_program_tx(&bank, payer)
-                .unwrap(),
-            manager
-                .initialize_tip_distribution_config_tx(&bank, payer)
-                .unwrap(),
-            manager
-                .initialize_tip_distribution_account_tx(&bank, payer)
-                .unwrap(),
-            manager
-                .build_change_tip_receiver_and_block_builder_tx(
-                    &Pubkey::new_unique(),
-                    &Pubkey::new_unique(),
-                    &bank,
-                    payer,
-                    &Pubkey::new_unique(),
-                    &Pubkey::new_unique(),
-                    0,
-                )
-                .unwrap(),
+            manager.initialize_tip_payment_program_tx(&bank, payer),
+            manager.initialize_tip_distribution_config_tx(&bank, payer),
+            manager.initialize_tip_distribution_account_tx(
+                &bank,
+                payer,
+                manager.tip_distribution_account(bank.epoch()),
+            ),
+            manager.build_change_tip_receiver_and_block_builder_tx(
+                &Pubkey::new_unique(),
+                &Pubkey::new_unique(),
+                &bank,
+                payer,
+                &Pubkey::new_unique(),
+                &Pubkey::new_unique(),
+                0,
+            ),
         ];
         let payment = manager.tip_payment_program_info.program_id;
         let distribution = manager.tip_distribution_program_info.program_id;

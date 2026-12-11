@@ -1301,8 +1301,8 @@ mod tests {
             Pubkey::new_unique()
         };
         let mut container = create_container(vec![
-            (&Keypair::new(), vec![program], 1000, 0, u64::MAX),
-            (&Keypair::new(), vec![second_recipient], 1000, 1, u64::MAX),
+            (&Keypair::new(), vec![program], 0, u64::MAX),
+            (&Keypair::new(), vec![second_recipient], 1, u64::MAX),
         ]);
 
         let bank = bank_forks.read().unwrap().working_bank();
