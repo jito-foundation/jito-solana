@@ -46,6 +46,7 @@ const CHECK_CHUNK: usize = 128;
 const SATURATION_BUFFER_PCT: u8 = 99;
 /// Clear the priority floor once the retained buffer drains below this watermark.
 const DESATURATION_BUFFER_PCT: u8 = 95;
+const BAM_METRICS_ID_OFFSET: u32 = 10_000;
 
 #[derive(Debug, PartialEq, Eq)]
 enum BankTransitionStatus {
@@ -189,7 +190,6 @@ where
 {
     #[allow(clippy::too_many_arguments)]
     pub fn new(
-        metrics_id: u32,
         exit: Arc<AtomicBool>,
         config: SchedulerConfig,
         decision_maker: DecisionMaker,
@@ -204,6 +204,7 @@ where
         priority_floor.clear();
         let container_capacity = TOTAL_BUFFERED_PACKETS;
         let saturation_state = SaturationState::new(priority_floor, container_capacity);
+        let metrics_id = u32::from(bam_controller) * BAM_METRICS_ID_OFFSET;
         Self {
             exit,
             config,
@@ -352,7 +353,7 @@ where
             // BAM rows report while disconnected too, so disconnect drops show up.
             let should_report = self.count_metrics.interval_has_data()
                 && (self.bam_controller || self.scheduling_enabled());
-            // BAM container priorities are a FIFO counter, not fees.
+            // BAM batches all use priority 0, ordered by arrival; not fees.
             let priority_min_max = (!self.bam_controller)
                 .then(|| self.container.get_min_max_priority())
                 .flatten();
@@ -393,13 +394,7 @@ where
                             BamConnectionState::Disconnected | BamConnectionState::Connecting
                         )
                     {
-                        let (num_drained, start) = (self.container.queue_size(), Instant::now());
-                        while let Some(id) = self.container.pop() {
-                            self.container.remove_by_id(id.id);
-                        }
-                        self.count_metrics
-                            .update(|m| m.num_dropped_on_clear += num_drained);
-                        let clear_time_us = start.elapsed().as_micros() as u64;
+                        let (_, clear_time_us) = measure_us!(self.clear_container());
                         self.timing_metrics
                             .update(|t| t.clear_time_us += clear_time_us);
                     }
@@ -433,6 +428,7 @@ where
 
                 scheduling_summary.num_scheduled
             }
+            BufferedPacketsDecision::Forward if self.bam_controller => 0,
             BufferedPacketsDecision::Forward => {
                 let (_, clear_time_us) = measure_us!(self.clear_container());
                 self.timing_metrics.update(|timing_metrics| {
@@ -472,12 +468,7 @@ where
     /// Clears the transaction state container.
     /// This only clears pending transactions, and does **not** clear in-flight transactions.
     fn clear_container(&mut self) {
-        if self.bam_controller {
-            return;
-        }
-
         let mut num_dropped_on_clear = Saturating::<usize>(0);
-
         while let Some(id) = self.container.pop() {
             self.container.remove_by_id(id.id);
             num_dropped_on_clear += 1;
@@ -859,7 +850,6 @@ mod tests {
         );
         let exit = Arc::new(AtomicBool::new(false));
         let scheduler_controller = SchedulerController::new(
-            0,
             exit,
             SchedulerConfig::default(),
             decision_maker,
@@ -1104,7 +1094,6 @@ mod tests {
                     transactions: vec![],
                     max_ages: vec![],
                     revert_on_error: false,
-                    respond_with_extra_info: false,
                     admission: None,
                 },
                 retryable_indexes: vec![],
@@ -1509,7 +1498,6 @@ mod tests {
         );
 
         let mut controller = SchedulerController::new(
-            0,
             exit.clone(),
             SchedulerConfig::default(),
             decision_maker,

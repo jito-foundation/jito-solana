@@ -10,37 +10,25 @@ fn main() -> Result<(), std::io::Error> {
         }
     }
 
-    let proto_base_path = std::path::PathBuf::from("protos");
-    let proto_files = [
-        "auth.proto",
-        "block_engine.proto",
-        "bundle.proto",
-        "packet.proto",
-        "relayer.proto",
-        "shared.proto",
+    let protos = [
+        "protos/auth.proto",
+        "protos/block_engine.proto",
+        "protos/bundle.proto",
+        "protos/packet.proto",
+        "protos/relayer.proto",
+        "protos/shared.proto",
+        "bam-protos/bam_api.proto",
+        "bam-protos/bam_types.proto",
     ];
-    let mut protos = Vec::new();
-    for proto_file in &proto_files {
-        let proto = proto_base_path.join(proto_file);
-        println!("cargo:rerun-if-changed={}", proto.display());
-        protos.push(proto);
-    }
-
-    let proto_base_path_jds = std::path::PathBuf::from("bam-protos");
-    let proto_files = ["bam_api.proto", "bam_types.proto"];
-    for proto_file in &proto_files {
-        let proto = proto_base_path_jds.join(proto_file);
-        println!("cargo:rerun-if-changed={}", proto.display());
-        protos.push(proto);
+    for proto in protos {
+        println!("cargo:rerun-if-changed={proto}");
     }
 
     configure()
         .bytes(".packet.Packet.data")
         .bytes(".bam_types.Packet.data")
         .bytes(".bam_types.MultipleAtomicTxnBatch.mss_padding")
-        .build_client(true)
-        .build_server(true)
         .server_mod_attribute(".", "#[allow(clippy::default_trait_access)]")
         .server_mod_attribute(".", "#[allow(clippy::mixed_attributes_style)]")
-        .compile_protos(&protos, &[proto_base_path, proto_base_path_jds])
+        .compile_protos(&protos, &["protos", "bam-protos"])
 }

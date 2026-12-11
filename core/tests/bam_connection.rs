@@ -54,8 +54,6 @@ fn heartbeat_response() -> SchedulerResponse {
 struct MockConfig {
     builder_pubkey: String,
     builder_commission: u32,
-    prio_fee_recipient: String,
-    commission_bps: u32,
 }
 
 impl Default for MockConfig {
@@ -63,44 +61,26 @@ impl Default for MockConfig {
         Self {
             builder_pubkey: solana_pubkey::Pubkey::new_unique().to_string(),
             builder_commission: 10,
-            prio_fee_recipient: "22222222222222222222222222222222".to_string(),
-            commission_bps: 100,
         }
     }
+}
+
+#[derive(Default)]
+struct MockState {
+    send_heartbeats: AtomicBool,
+    auth_proofs_received: AtomicU64,
+    config_requests: AtomicU64,
+    scheduler_stream_rejections: AtomicU64,
+    config: Mutex<MockConfig>,
+    config_response_delay_ms: AtomicU64,
+    batch_to_send: Mutex<Option<AtomicTxnBatch>>,
+    outbound_result_batch_size: AtomicU64,
 }
 
 struct MockBamNode {
-    send_heartbeats: Arc<AtomicBool>,
+    state: Arc<MockState>,
     heartbeat_interval: Duration,
-    auth_proofs_received: Arc<AtomicU64>,
-    config_requests: Arc<AtomicU64>,
-    scheduler_stream_rejections: Arc<AtomicU64>,
-    config: Arc<Mutex<MockConfig>>,
-    config_response_delay_ms: Arc<AtomicU64>,
-    batch_to_send: Arc<Mutex<Option<AtomicTxnBatch>>>,
     reject_scheduler_stream: bool,
-    outbound_result_batch_size: Arc<AtomicU64>,
-}
-
-impl MockBamNode {
-    fn new(
-        send_heartbeats: Arc<AtomicBool>,
-        heartbeat_interval: Duration,
-        reject_scheduler_stream: bool,
-    ) -> Self {
-        Self {
-            send_heartbeats,
-            heartbeat_interval,
-            auth_proofs_received: Arc::new(AtomicU64::new(0)),
-            config_requests: Arc::new(AtomicU64::new(0)),
-            scheduler_stream_rejections: Arc::new(AtomicU64::new(0)),
-            config: Arc::new(Mutex::new(MockConfig::default())),
-            config_response_delay_ms: Arc::new(AtomicU64::new(0)),
-            batch_to_send: Arc::new(Mutex::new(None)),
-            reject_scheduler_stream,
-            outbound_result_batch_size: Arc::new(AtomicU64::new(0)),
-        }
-    }
 }
 
 #[tonic::async_trait]
@@ -118,20 +98,20 @@ impl BamNodeApi for MockBamNode {
         &self,
         _request: Request<ConfigRequest>,
     ) -> Result<Response<ConfigResponse>, Status> {
-        self.config_requests.fetch_add(1, Ordering::Relaxed);
+        self.state.config_requests.fetch_add(1, Ordering::Relaxed);
         tokio::time::sleep(Duration::from_millis(
-            self.config_response_delay_ms.load(Ordering::Relaxed),
+            self.state.config_response_delay_ms.load(Ordering::Relaxed),
         ))
         .await;
-        let config = self.config.lock().unwrap().clone();
+        let config = self.state.config.lock().unwrap().clone();
         Ok(Response::new(ConfigResponse {
             block_engine_config: Some(BlockEngineBuilderConfig {
                 builder_pubkey: config.builder_pubkey,
                 builder_commission: config.builder_commission,
             }),
             bam_config: Some(BamConfig {
-                prio_fee_recipient_pubkey: config.prio_fee_recipient,
-                commission_bps: config.commission_bps,
+                prio_fee_recipient_pubkey: "22222222222222222222222222222222".to_string(),
+                commission_bps: 100,
                 tpu_sock: Some(Socket {
                     ip: "127.0.0.1".to_string(),
                     port: 8000,
@@ -153,13 +133,9 @@ impl BamNodeApi for MockBamNode {
     ) -> Result<Response<Self::InitSchedulerStreamStream>, Status> {
         let mut inbound = request.into_inner();
         let (tx, rx) = mpsc::channel(100);
-        let send_heartbeats = self.send_heartbeats.clone();
+        let state = self.state.clone();
         let heartbeat_interval = self.heartbeat_interval;
-        let auth_proofs_received = self.auth_proofs_received.clone();
-        let scheduler_stream_rejections = self.scheduler_stream_rejections.clone();
-        let batch_to_send = self.batch_to_send.clone();
         let reject_scheduler_stream = self.reject_scheduler_stream;
-        let outbound_result_batch_size = self.outbound_result_batch_size.clone();
 
         tokio::spawn(async move {
             let mut authenticated = false;
@@ -169,7 +145,7 @@ impl BamNodeApi for MockBamNode {
                     && let Some(Msg::AuthProof(_)) = v0.msg
                 {
                     authenticated = true;
-                    auth_proofs_received.fetch_add(1, Ordering::Relaxed);
+                    state.auth_proofs_received.fetch_add(1, Ordering::Relaxed);
                     break;
                 }
             }
@@ -179,7 +155,9 @@ impl BamNodeApi for MockBamNode {
             }
 
             if reject_scheduler_stream {
-                scheduler_stream_rejections.fetch_add(1, Ordering::Relaxed);
+                state
+                    .scheduler_stream_rejections
+                    .fetch_add(1, Ordering::Relaxed);
                 let _ = tx
                     .send(Err(Status::permission_denied(
                         "Validator is not on the leader schedule: test-validator",
@@ -188,7 +166,7 @@ impl BamNodeApi for MockBamNode {
                 return;
             }
 
-            if send_heartbeats.load(Ordering::Relaxed)
+            if state.send_heartbeats.load(Ordering::Relaxed)
                 && tx.send(Ok(heartbeat_response())).await.is_err()
             {
                 return;
@@ -207,18 +185,19 @@ impl BamNodeApi for MockBamNode {
                         if let Some(VersionedMsg::V0(v0)) = msg.versioned_msg
                             && let Some(Msg::MultipleAtomicTxnBatchResult(results)) = v0.msg
                         {
-                            outbound_result_batch_size
+                            state
+                                .outbound_result_batch_size
                                 .store(results.results.len() as u64, Ordering::Relaxed);
                         }
                     }
                     _ = heartbeat_interval.tick() => {
-                        if send_heartbeats.load(Ordering::Relaxed)
+                        if state.send_heartbeats.load(Ordering::Relaxed)
                             && tx.send(Ok(heartbeat_response())).await.is_err()
                         {
                             break;
                         }
 
-                        let batch = batch_to_send.lock().unwrap().take();
+                        let batch = state.batch_to_send.lock().unwrap().take();
                         if let Some(batch) = batch {
                             let resp = v0_response(Resp::MultipleAtomicTxnBatch(MultipleAtomicTxnBatch {
                                 batches: vec![batch],
@@ -239,57 +218,33 @@ impl BamNodeApi for MockBamNode {
 
 struct MockServerHandle {
     addr: SocketAddr,
-    send_heartbeats: Arc<AtomicBool>,
-    auth_proofs_received: Arc<AtomicU64>,
-    config_requests: Arc<AtomicU64>,
-    scheduler_stream_rejections: Arc<AtomicU64>,
-    config: Arc<Mutex<MockConfig>>,
-    config_response_delay_ms: Arc<AtomicU64>,
-    batch_to_send: Arc<Mutex<Option<AtomicTxnBatch>>>,
-    outbound_result_batch_size: Arc<AtomicU64>,
+    state: Arc<MockState>,
 }
 
 async fn start_mock_server(
-    send_heartbeats: Arc<AtomicBool>,
+    send_heartbeats: bool,
     heartbeat_interval: Duration,
     reject_scheduler_stream: bool,
 ) -> MockServerHandle {
-    let mock = MockBamNode::new(
-        send_heartbeats.clone(),
+    let state = Arc::new(MockState {
+        send_heartbeats: AtomicBool::new(send_heartbeats),
+        ..MockState::default()
+    });
+    let mock = MockBamNode {
+        state: state.clone(),
         heartbeat_interval,
         reject_scheduler_stream,
-    );
+    };
 
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
-    let handle = MockServerHandle {
-        addr,
-        send_heartbeats,
-        auth_proofs_received: Arc::clone(&mock.auth_proofs_received),
-        config_requests: Arc::clone(&mock.config_requests),
-        scheduler_stream_rejections: Arc::clone(&mock.scheduler_stream_rejections),
-        config: Arc::clone(&mock.config),
-        config_response_delay_ms: Arc::clone(&mock.config_response_delay_ms),
-        batch_to_send: Arc::clone(&mock.batch_to_send),
-        outbound_result_batch_size: Arc::clone(&mock.outbound_result_batch_size),
-    };
-
-    let server_started = Arc::new(AtomicBool::new(false));
-    let server_started_clone = server_started.clone();
-
-    tokio::spawn(async move {
-        server_started_clone.store(true, Ordering::Relaxed);
-        let _ = tonic::transport::Server::builder()
+    tokio::spawn(
+        tonic::transport::Server::builder()
             .add_service(BamNodeApiServer::new(mock))
-            .serve_with_incoming(tokio_stream::wrappers::TcpListenerStream::new(listener))
-            .await;
-    });
+            .serve_with_incoming(tokio_stream::wrappers::TcpListenerStream::new(listener)),
+    );
 
-    while !server_started.load(Ordering::Relaxed) {
-        tokio::time::sleep(Duration::from_millis(10)).await;
-    }
-
-    handle
+    MockServerHandle { addr, state }
 }
 
 fn create_test_cluster_info() -> Arc<ClusterInfo> {
@@ -314,20 +269,30 @@ fn create_channels() -> (
 }
 
 async fn wait_until_healthy(
-    connection: &solana_core::bam_connection::BamConnection,
+    connection: &mut solana_core::bam_connection::BamConnection,
     timeout: Duration,
-) -> bool {
-    let start = std::time::Instant::now();
-    while start.elapsed() < timeout {
-        if connection.get_latest_config_if_changed(&mut 0).is_some() {
-            return true;
-        }
-        tokio::time::sleep(Duration::from_millis(50)).await;
-    }
-    false
+) -> Option<ConfigResponse> {
+    let mut config = None;
+    wait_for(timeout, || {
+        config = connection.get_latest_config_if_changed();
+        config.is_some()
+    })
+    .await;
+    config
 }
 
-#[cfg(test)]
+/// Polls `done` until it holds or `timeout` passes, and returns whether it held.
+async fn wait_for(timeout: Duration, mut done: impl FnMut() -> bool) -> bool {
+    let start = std::time::Instant::now();
+    while !done() {
+        if start.elapsed() >= timeout {
+            return false;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    true
+}
+
 mod bam_connection_tests {
     use {super::*, solana_core::bam_connection::BamConnection};
 
@@ -352,18 +317,18 @@ mod bam_connection_tests {
 
     #[tokio::test]
     async fn test_connection_unhealthy_when_heartbeats_stop() {
-        let send_heartbeats = Arc::new(AtomicBool::new(true));
-        let server =
-            start_mock_server(send_heartbeats.clone(), Duration::from_millis(500), false).await;
+        let server = start_mock_server(true, Duration::from_millis(500), false).await;
 
-        let (_batch_rx, _outbound_tx, connection) = connect(&server).await;
+        let (_batch_rx, _outbound_tx, mut connection) = connect(&server).await;
 
         assert!(
-            wait_until_healthy(&connection, Duration::from_secs(10)).await,
+            wait_until_healthy(&mut connection, Duration::from_secs(10))
+                .await
+                .is_some(),
             "connection should become healthy initially"
         );
 
-        server.send_heartbeats.store(false, Ordering::Relaxed);
+        server.state.send_heartbeats.store(false, Ordering::Relaxed);
         tokio::time::sleep(Duration::from_secs(8)).await;
 
         assert!(
@@ -374,12 +339,13 @@ mod bam_connection_tests {
 
     #[tokio::test]
     async fn test_connection_stays_unhealthy_without_initial_heartbeats() {
-        let send_heartbeats = Arc::new(AtomicBool::new(false));
-        let server = start_mock_server(send_heartbeats, Duration::from_secs(2), false).await;
+        let server = start_mock_server(false, Duration::from_secs(2), false).await;
 
-        let (_batch_rx, _outbound_tx, connection) = connect(&server).await;
+        let (_batch_rx, _outbound_tx, mut connection) = connect(&server).await;
 
-        let became_healthy = wait_until_healthy(&connection, Duration::from_secs(3)).await;
+        let became_healthy = wait_until_healthy(&mut connection, Duration::from_secs(3))
+            .await
+            .is_some();
 
         assert!(!became_healthy);
         assert!(!connection.is_healthy());
@@ -403,35 +369,24 @@ mod bam_connection_tests {
 
     #[tokio::test]
     async fn test_immediate_rejection_does_not_spawn_post_auth_tasks() {
-        let server = start_mock_server(
-            Arc::new(AtomicBool::new(false)),
-            Duration::from_secs(1),
-            true,
-        )
-        .await;
+        let server = start_mock_server(false, Duration::from_secs(1), true).await;
 
         let (_batch_rx, _outbound_tx, connection) = connect(&server).await;
 
-        let start = std::time::Instant::now();
-        while start.elapsed() < Duration::from_secs(5) {
-            if server.auth_proofs_received.load(Ordering::Relaxed) == 1
-                && server.scheduler_stream_rejections.load(Ordering::Relaxed) == 1
-            {
-                break;
-            }
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
+        let state = &server.state;
+        wait_for(Duration::from_secs(5), || {
+            state.auth_proofs_received.load(Ordering::Relaxed) == 1
+                && state.scheduler_stream_rejections.load(Ordering::Relaxed) == 1
+        })
+        .await;
 
-        assert_eq!(server.auth_proofs_received.load(Ordering::Relaxed), 1);
-        assert_eq!(
-            server.scheduler_stream_rejections.load(Ordering::Relaxed),
-            1
-        );
+        assert_eq!(state.auth_proofs_received.load(Ordering::Relaxed), 1);
+        assert_eq!(state.scheduler_stream_rejections.load(Ordering::Relaxed), 1);
 
         tokio::time::sleep(Duration::from_millis(200)).await;
 
         assert_eq!(
-            server.config_requests.load(Ordering::Relaxed),
+            state.config_requests.load(Ordering::Relaxed),
             0,
             "refresh_config should not start when auth is rejected immediately"
         );
@@ -440,54 +395,36 @@ mod bam_connection_tests {
 
     #[tokio::test]
     async fn test_config_available_and_recovers_from_oversized_response() {
-        let send_heartbeats = Arc::new(AtomicBool::new(true));
-        let server = start_mock_server(send_heartbeats, Duration::from_secs(1), false).await;
+        let server = start_mock_server(true, Duration::from_secs(1), false).await;
 
-        let (_batch_rx, _outbound_tx, connection) = connect(&server).await;
+        let (_batch_rx, _outbound_tx, mut connection) = connect(&server).await;
 
-        assert!(wait_until_healthy(&connection, Duration::from_secs(10)).await);
-
-        let config = connection
-            .get_latest_config_if_changed(&mut 0)
-            .expect("config should exist");
+        let config = wait_until_healthy(&mut connection, Duration::from_secs(10))
+            .await
+            .expect("initial config should be available");
         let bam_config = config.bam_config.expect("bam_config should exist");
         assert_eq!(bam_config.commission_bps, 100);
-        let mut version = 0;
-        connection
-            .get_latest_config_if_changed(&mut version)
-            .expect("initial config should be available");
 
-        let initial_requests = server.config_requests.load(Ordering::Relaxed);
-        server.config.lock().unwrap().builder_pubkey = "x".repeat(70_000);
+        let initial_requests = server.state.config_requests.load(Ordering::Relaxed);
+        server.state.config.lock().unwrap().builder_pubkey = "x".repeat(70_000);
         // The mock increments its count before replying. A later request proves the
         // oversized response was processed, even if an old request was in flight.
-        tokio::time::timeout(Duration::from_secs(10), async {
-            while server.config_requests.load(Ordering::Relaxed) < initial_requests + 3 {
-                tokio::time::sleep(Duration::from_millis(25)).await;
-            }
-        })
-        .await
-        .expect("BAM should keep polling after an oversized config");
-
-        assert!(connection.is_healthy());
         assert!(
-            connection
-                .get_latest_config_if_changed(&mut version)
-                .is_none()
+            wait_for(Duration::from_secs(10), || {
+                server.state.config_requests.load(Ordering::Relaxed) >= initial_requests + 3
+            })
+            .await,
+            "BAM should keep polling after an oversized config"
         );
 
+        assert!(connection.is_healthy());
+        assert!(connection.get_latest_config_if_changed().is_none());
+
         let new_builder_pubkey = solana_pubkey::Pubkey::new_unique().to_string();
-        server.config.lock().unwrap().builder_pubkey = new_builder_pubkey.clone();
-        let updated_config = tokio::time::timeout(Duration::from_secs(10), async {
-            loop {
-                if let Some(config) = connection.get_latest_config_if_changed(&mut version) {
-                    break config;
-                }
-                tokio::time::sleep(Duration::from_millis(25)).await;
-            }
-        })
-        .await
-        .expect("valid config should be accepted after oversized response");
+        server.state.config.lock().unwrap().builder_pubkey = new_builder_pubkey.clone();
+        let updated_config = wait_until_healthy(&mut connection, Duration::from_secs(10))
+            .await
+            .expect("valid config should be accepted after oversized response");
         assert_eq!(
             updated_config
                 .block_engine_config
@@ -499,37 +436,33 @@ mod bam_connection_tests {
 
     #[tokio::test]
     async fn test_shutdown_cancels_inflight_config_refresh() {
-        let send_heartbeats = Arc::new(AtomicBool::new(true));
-        let server = start_mock_server(send_heartbeats, Duration::from_secs(1), false).await;
-        server
+        let server = start_mock_server(true, Duration::from_secs(1), false).await;
+        let state = &server.state;
+        state
             .config_response_delay_ms
             .store(5_000, Ordering::Relaxed);
 
         let (_batch_rx, _outbound_tx, connection) = connect(&server).await;
 
-        let start = std::time::Instant::now();
-        while start.elapsed() < Duration::from_secs(5) {
-            if server.config_requests.load(Ordering::Relaxed) > 0 {
-                break;
-            }
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
-        assert_eq!(server.config_requests.load(Ordering::Relaxed), 1);
+        wait_for(Duration::from_secs(5), || {
+            state.config_requests.load(Ordering::Relaxed) > 0
+        })
+        .await;
+        assert_eq!(state.config_requests.load(Ordering::Relaxed), 1);
 
         let shutdown_start = std::time::Instant::now();
         let _outbound_rx = connection.shutdown().await;
         assert!(
             shutdown_start.elapsed() < Duration::from_millis(100),
-            "shutdown should cancel refresh_config before the abort grace timeout"
+            "shutdown should cancel the in-flight config refresh"
         );
     }
 
     #[tokio::test]
     async fn test_batches_forwarded_to_receiver() {
-        let send_heartbeats = Arc::new(AtomicBool::new(true));
-        let server = start_mock_server(send_heartbeats, Duration::from_millis(100), false).await;
+        let server = start_mock_server(true, Duration::from_millis(100), false).await;
 
-        let (batch_rx, outbound_tx, connection) = connect(&server).await;
+        let (batch_rx, outbound_tx, mut connection) = connect(&server).await;
 
         for seq_id in 0..3 {
             outbound_tx
@@ -542,7 +475,11 @@ mod bam_connection_tests {
                 .expect("outbound result should queue");
         }
 
-        assert!(wait_until_healthy(&connection, Duration::from_secs(10)).await);
+        assert!(
+            wait_until_healthy(&mut connection, Duration::from_secs(10))
+                .await
+                .is_some()
+        );
 
         let test_batch = AtomicTxnBatch {
             seq_id: 42,
@@ -552,7 +489,7 @@ mod bam_connection_tests {
                 meta: None,
             }],
         };
-        *server.batch_to_send.lock().unwrap() = Some(test_batch);
+        *server.state.batch_to_send.lock().unwrap() = Some(test_batch);
 
         tokio::time::sleep(Duration::from_millis(500)).await;
 
@@ -562,23 +499,22 @@ mod bam_connection_tests {
         assert_eq!(received.seq_id, 42);
         assert_eq!(received.max_schedule_slot, 100);
 
-        let batch_size = tokio::time::timeout(Duration::from_secs(2), async {
-            loop {
-                let batch_size = server.outbound_result_batch_size.load(Ordering::Relaxed);
-                if batch_size != 0 {
-                    return batch_size;
-                }
-                tokio::time::sleep(Duration::from_millis(10)).await;
-            }
-        })
-        .await
-        .expect("outbound results should be sent");
-
+        let mut batch_size = 0;
+        assert!(
+            wait_for(Duration::from_secs(2), || {
+                batch_size = server
+                    .state
+                    .outbound_result_batch_size
+                    .load(Ordering::Relaxed);
+                batch_size != 0
+            })
+            .await,
+            "outbound results should be sent"
+        );
         assert_eq!(batch_size, 3);
     }
 }
 
-#[cfg(test)]
 mod bam_manager_tests {
     use {
         super::*,
@@ -634,8 +570,7 @@ mod bam_manager_tests {
     }
 
     async fn wait_for_bam_connection(bam_enabled: &AtomicU8) {
-        let start = std::time::Instant::now();
-        while start.elapsed() < Duration::from_secs(15) {
+        let connected = wait_for(Duration::from_secs(15), || {
             // These tests omit BundleStage, so acknowledge its side of the cutover.
             let _ = bam_enabled.compare_exchange(
                 BamConnectionState::DrainingBlockEngine as u8,
@@ -643,12 +578,10 @@ mod bam_manager_tests {
                 Ordering::AcqRel,
                 Ordering::Acquire,
             );
-            if bam_is_connected(bam_enabled) {
-                return;
-            }
-            tokio::time::sleep(Duration::from_millis(100)).await;
-        }
-        panic!("BAM did not connect");
+            bam_is_connected(bam_enabled)
+        })
+        .await;
+        assert!(connected, "BAM did not connect");
     }
 
     #[allow(clippy::type_complexity)]
@@ -736,22 +669,18 @@ mod bam_manager_tests {
 
     #[tokio::test]
     async fn test_bam_disabled_when_connection_unhealthy() {
-        let send_heartbeats = Arc::new(AtomicBool::new(true));
-        let server = start_mock_server(send_heartbeats, Duration::from_millis(500), false).await;
+        let server = start_mock_server(true, Duration::from_millis(500), false).await;
 
         let manager = TestManager::start(server.addr);
 
         wait_for_bam_connection(&manager.bam_enabled).await;
 
-        server.send_heartbeats.store(false, Ordering::Relaxed);
+        server.state.send_heartbeats.store(false, Ordering::Relaxed);
 
-        let start = std::time::Instant::now();
-        while start.elapsed() < Duration::from_secs(15) {
-            if !bam_is_connected(&manager.bam_enabled) {
-                break;
-            }
-            tokio::time::sleep(Duration::from_millis(100)).await;
-        }
+        wait_for(Duration::from_secs(15), || {
+            !bam_is_connected(&manager.bam_enabled)
+        })
+        .await;
 
         assert!(
             !bam_is_connected(&manager.bam_enabled),
@@ -763,10 +692,8 @@ mod bam_manager_tests {
 
     #[tokio::test]
     async fn test_reconnects_when_url_changes() {
-        let send_heartbeats = Arc::new(AtomicBool::new(true));
-        let server1 =
-            start_mock_server(send_heartbeats.clone(), Duration::from_secs(1), false).await;
-        let server2 = start_mock_server(send_heartbeats, Duration::from_secs(1), false).await;
+        let server1 = start_mock_server(true, Duration::from_secs(1), false).await;
+        let server2 = start_mock_server(true, Duration::from_secs(1), false).await;
 
         let manager = TestManager::start(server1.addr);
 
@@ -776,14 +703,13 @@ mod bam_manager_tests {
             .bam_url
             .store(Arc::new(Some(format!("http://{}", server2.addr))));
 
-        let start = std::time::Instant::now();
-        while server2.auth_proofs_received.load(Ordering::Relaxed) == 0 {
-            assert!(
-                start.elapsed() < Duration::from_secs(15),
-                "BAM ignored the new URL"
-            );
-            tokio::time::sleep(Duration::from_millis(100)).await;
-        }
+        assert!(
+            wait_for(Duration::from_secs(15), || {
+                server2.state.auth_proofs_received.load(Ordering::Relaxed) != 0
+            })
+            .await,
+            "BAM ignored the new URL"
+        );
         wait_for_bam_connection(&manager.bam_enabled).await;
 
         manager.shutdown();
@@ -791,8 +717,7 @@ mod bam_manager_tests {
 
     #[tokio::test]
     async fn test_identity_change_disconnects_before_cluster_info_updates() {
-        let send_heartbeats = Arc::new(AtomicBool::new(true));
-        let server = start_mock_server(send_heartbeats, Duration::from_secs(1), false).await;
+        let server = start_mock_server(true, Duration::from_secs(1), false).await;
 
         let manager = TestManager::start(server.addr);
 
@@ -810,13 +735,10 @@ mod bam_manager_tests {
                 .expect("BAM identity update should succeed");
         }
 
-        let start = std::time::Instant::now();
-        while start.elapsed() < Duration::from_secs(2) {
-            if bam_state(&manager.bam_enabled) == BamConnectionState::Disconnected {
-                break;
-            }
-            tokio::time::sleep(Duration::from_millis(25)).await;
-        }
+        wait_for(Duration::from_secs(2), || {
+            bam_state(&manager.bam_enabled) == BamConnectionState::Disconnected
+        })
+        .await;
         assert_eq!(
             bam_state(&manager.bam_enabled),
             BamConnectionState::Disconnected,
@@ -832,8 +754,7 @@ mod bam_manager_tests {
 
     #[tokio::test]
     async fn test_block_builder_fee_info_updated() {
-        let send_heartbeats = Arc::new(AtomicBool::new(true));
-        let server = start_mock_server(send_heartbeats, Duration::from_secs(1), false).await;
+        let server = start_mock_server(true, Duration::from_secs(1), false).await;
 
         let manager = TestManager::start(server.addr);
         let block_builder_fee_info = &manager.block_builder_fee_info;
@@ -841,13 +762,11 @@ mod bam_manager_tests {
         wait_for_bam_connection(&manager.bam_enabled).await;
         assert_eq!(block_builder_fee_info.load().block_builder_commission, 10);
 
-        server.config.lock().unwrap().builder_commission = 20;
-        let start = std::time::Instant::now();
-        while start.elapsed() < Duration::from_secs(5)
-            && block_builder_fee_info.load().block_builder_commission != 20
-        {
-            tokio::time::sleep(Duration::from_millis(100)).await;
-        }
+        server.state.config.lock().unwrap().builder_commission = 20;
+        wait_for(Duration::from_secs(5), || {
+            block_builder_fee_info.load().block_builder_commission == 20
+        })
+        .await;
         assert_eq!(block_builder_fee_info.load().block_builder_commission, 20);
 
         manager.shutdown();

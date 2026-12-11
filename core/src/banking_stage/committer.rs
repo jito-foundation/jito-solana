@@ -49,11 +49,11 @@ impl Committer {
         }
     }
 
-    pub fn transaction_status_sender_enabled(&self) -> bool {
+    pub(super) fn transaction_status_sender_enabled(&self) -> bool {
         self.transaction_status_sender.is_some()
     }
 
-    pub fn commit_transactions(
+    pub(super) fn commit_transactions(
         &self,
         batch: &TransactionBatch<impl TransactionWithMeta>,
         processing_results: Vec<TransactionProcessingResult>,

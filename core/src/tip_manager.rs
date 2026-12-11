@@ -1,17 +1,7 @@
 use {
     crate::{
         proxy::block_engine_stage::BlockBuilderFeeInfo,
-        tip_manager::{
-            tip_distribution::{
-                InitializeTipDistributionAccountInstruction,
-                InitializeTipDistributionConfigInstruction, JitoTipDistributionConfig,
-                TipDistributionAccount,
-            },
-            tip_payment::{
-                ChangeBlockBuilderInstruction, ChangeTipReceiverInstruction,
-                InitializeTipPaymentInstruction, JitoTipPaymentConfig, TipPaymentError,
-            },
-        },
+        tip_manager::tip_payment::{JitoTipPaymentConfig, TipPaymentError},
     },
     smallvec::SmallVec,
     solana_account::ReadableAccount,
@@ -32,8 +22,14 @@ use {
     thiserror::Error,
 };
 
-pub(crate) mod tip_distribution;
 pub(crate) mod tip_payment;
+
+// Anchor instruction discriminators of the tip-payment and tip-distribution programs.
+const INITIALIZE_DISCRIMINATOR: [u8; 8] = [175, 175, 109, 31, 13, 152, 155, 237];
+const INITIALIZE_TIP_DISTRIBUTION_ACCOUNT_DISCRIMINATOR: [u8; 8] =
+    [120, 191, 25, 182, 111, 49, 179, 55];
+const CHANGE_TIP_RECEIVER_DISCRIMINATOR: [u8; 8] = [69, 99, 22, 71, 11, 231, 86, 143];
+const CHANGE_BLOCK_BUILDER_DISCRIMINATOR: [u8; 8] = [134, 80, 38, 137, 165, 21, 114, 123];
 
 #[derive(Debug, Clone, PartialEq, Error)]
 pub enum TipManagerError {
@@ -67,13 +63,13 @@ struct TipDistributionProgramInfo {
 /// This config is used on each invocation to the `initialize_tip_distribution_account` instruction.
 #[derive(Debug, Clone)]
 pub struct TipDistributionAccountConfig {
-    /// The account with authority to upload merkle-roots to this validator's [TipDistributionAccount].
+    /// The account with authority to upload merkle-roots to this validator's `TipDistributionAccount`.
     pub merkle_root_upload_authority: Pubkey,
 
     /// This validator's vote account.
     pub vote_account: Pubkey,
 
-    /// This validator's commission rate BPS for tips in the [TipDistributionAccount].
+    /// This validator's commission rate BPS for tips in the `TipDistributionAccount`.
     pub commission_bps: u16,
 }
 
@@ -126,8 +122,9 @@ impl TipManager {
         let tip_payment_account_pdas =
             JitoTipPaymentConfig::find_tip_payment_account_pdas(&tip_payment_program_id);
 
+        // Both programs seed their `Config` PDA with `CONFIG_ACCOUNT`.
         let tip_distribution_config_pubkey_bump =
-            JitoTipDistributionConfig::find_program_address(&tip_distribution_program_id);
+            JitoTipPaymentConfig::find_program_address(&tip_distribution_program_id);
 
         let tip_accounts = HashSet::from_iter(tip_payment_account_pdas.iter().map(|pda| pda.0));
 
@@ -181,13 +178,15 @@ impl TipManager {
         &self,
         bank: &Bank,
         keypair: &Keypair,
-    ) -> Result<RuntimeTransaction<SanitizedTransaction>> {
+    ) -> RuntimeTransaction<SanitizedTransaction> {
         let init_ix = Instruction {
             program_id: self.tip_payment_program_info.program_id,
-            data: InitializeTipPaymentInstruction::to_instruction_data(
-                self.tip_payment_program_info.config_pda_bump.1,
-                self.tip_payment_program_info.tip_pdas.map(|(_, bump)| bump),
-            ),
+            data: [
+                &INITIALIZE_DISCRIMINATOR[..],
+                &[self.tip_payment_program_info.config_pda_bump.1],
+                &self.tip_payment_program_info.tip_pdas.map(|(_, bump)| bump),
+            ]
+            .concat(),
             accounts: self.accounts_with_tip_pdas(
                 &[AccountMeta::new(
                     self.tip_payment_program_info.config_pda_bump.0,
@@ -199,7 +198,7 @@ impl TipManager {
                 ],
             ),
         };
-        Ok(Self::runtime_transaction(&[init_ix], keypair, bank))
+        Self::runtime_transaction(&[init_ix], keypair, bank)
     }
 
     /// Instruction accounts: `before`, the eight tip PDAs in order, then `after`.
@@ -238,40 +237,23 @@ impl TipManager {
         .unwrap()
     }
 
-    /// Returns this validator's [TipDistributionAccount] PDA derived from the provided epoch.
-    pub fn get_my_tip_distribution_pda(&self, epoch: Epoch) -> Pubkey {
-        TipDistributionAccount::find_program_address(
+    /// Returns this validator's `TipDistributionAccount` PDA and bump for the provided epoch.
+    pub(crate) fn tip_distribution_account(&self, epoch: Epoch) -> (Pubkey, u8) {
+        Pubkey::find_program_address(
+            &[
+                b"TIP_DISTRIBUTION_ACCOUNT",
+                self.tip_distribution_account_config.vote_account.as_ref(),
+                &epoch.to_le_bytes(),
+            ],
             &self.tip_distribution_program_info.program_id,
-            &self.tip_distribution_account_config.vote_account,
-            epoch,
         )
-        .0
     }
 
-    /// Returns whether or not the tip-payment program should be initialized.
-    pub fn should_initialize_tip_payment_program(&self, bank: &Bank) -> bool {
-        match bank.get_account(&self.tip_payment_config_pubkey()) {
-            None => true,
-            Some(account) => account.owner() != &self.tip_payment_program_info.program_id,
-        }
-    }
-
-    /// Returns whether or not the tip-distribution program's [Config] PDA should be initialized.
-    pub fn should_initialize_tip_distribution_config(&self, bank: &Bank) -> bool {
-        match bank.get_account(&self.tip_distribution_config_pubkey()) {
-            None => true,
-            Some(account) => account.owner() != &self.tip_distribution_program_info.program_id,
-        }
-    }
-
-    /// Returns whether or not the current [TipDistributionAccount] PDA should be initialized for this epoch.
-    pub fn should_init_tip_distribution_account(&self, bank: &Bank) -> bool {
-        let pda = self.get_my_tip_distribution_pda(bank.epoch());
-        match bank.get_account(&pda) {
-            None => true,
-            // Since anyone can derive the PDA and send it lamports we must also check the owner is the program.
-            Some(account) => account.owner() != &self.tip_distribution_program_info.program_id,
-        }
+    /// Returns whether `key` should be initialized. Since anyone can derive a PDA and send it
+    /// lamports we must also check the owner is the program.
+    fn needs_init(bank: &Bank, key: &Pubkey, program_id: &Pubkey) -> bool {
+        bank.get_account(key)
+            .is_none_or(|account| account.owner() != program_id)
     }
 
     /// Creates an [Initialize] transaction object.
@@ -279,16 +261,19 @@ impl TipManager {
         &self,
         bank: &Bank,
         kp: &Keypair,
-    ) -> Result<RuntimeTransaction<SanitizedTransaction>> {
+    ) -> RuntimeTransaction<SanitizedTransaction> {
         let ix = Instruction {
             program_id: self.tip_distribution_program_info.program_id,
-            data: InitializeTipDistributionConfigInstruction::to_instruction_data(
-                kp.pubkey(),
-                kp.pubkey(),
-                10,
-                10_000,
-                self.tip_distribution_program_info.config_pda_and_bump.1,
-            ),
+            // authority, expired_funds_account, num_epochs_valid, max_validator_commission_bps, bump
+            data: [
+                &INITIALIZE_DISCRIMINATOR[..],
+                kp.pubkey().as_ref(),
+                kp.pubkey().as_ref(),
+                &10u64.to_le_bytes(),
+                &10_000u16.to_le_bytes(),
+                &[self.tip_distribution_program_info.config_pda_and_bump.1],
+            ]
+            .concat(),
             accounts: vec![
                 AccountMeta::new(
                     self.tip_distribution_program_info.config_pda_and_bump.0,
@@ -299,42 +284,39 @@ impl TipManager {
             ],
         };
 
-        Ok(Self::runtime_transaction(&[ix], kp, bank))
+        Self::runtime_transaction(&[ix], kp, bank)
     }
 
-    /// Creates an [InitializeTipDistributionAccount] transaction object using the provided Epoch.
+    /// Creates an [InitializeTipDistributionAccount] transaction object for the given PDA and bump.
     pub fn initialize_tip_distribution_account_tx(
         &self,
         bank: &Bank,
         kp: &Keypair,
-    ) -> Result<RuntimeTransaction<SanitizedTransaction>> {
-        let (tip_distribution_account, bump) = TipDistributionAccount::find_program_address(
-            &self.tip_distribution_program_info.program_id,
-            &self.tip_distribution_account_config.vote_account,
-            bank.epoch(),
-        );
-
+        (tip_distribution_account, bump): (Pubkey, u8),
+    ) -> RuntimeTransaction<SanitizedTransaction> {
+        let config = &self.tip_distribution_account_config;
         let ix = Instruction {
             program_id: self.tip_distribution_program_info.program_id,
-            data: InitializeTipDistributionAccountInstruction::to_instruction_data(
-                self.tip_distribution_account_config
-                    .merkle_root_upload_authority,
-                self.tip_distribution_account_config.commission_bps,
-                bump,
-            ),
+            data: [
+                &INITIALIZE_TIP_DISTRIBUTION_ACCOUNT_DISCRIMINATOR[..],
+                config.merkle_root_upload_authority.as_ref(),
+                &config.commission_bps.to_le_bytes(),
+                &[bump],
+            ]
+            .concat(),
             accounts: vec![
                 AccountMeta::new_readonly(
                     self.tip_distribution_program_info.config_pda_and_bump.0,
                     false,
                 ),
                 AccountMeta::new(tip_distribution_account, false),
-                AccountMeta::new_readonly(self.tip_distribution_account_config.vote_account, false),
+                AccountMeta::new_readonly(config.vote_account, false),
                 AccountMeta::new(kp.pubkey(), true),
                 AccountMeta::new_readonly(system_program::id(), false),
             ],
         };
 
-        Ok(Self::runtime_transaction(&[ix], kp, bank))
+        Self::runtime_transaction(&[ix], kp, bank)
     }
 
     /// Builds a transaction that changes the current tip receiver to new_tip_receiver.
@@ -349,10 +331,10 @@ impl TipManager {
         old_block_builder: &Pubkey,
         block_builder: &Pubkey,
         block_builder_commission: u64,
-    ) -> Result<RuntimeTransaction<SanitizedTransaction>> {
+    ) -> RuntimeTransaction<SanitizedTransaction> {
         let change_tip_ix = Instruction {
             program_id: self.tip_payment_program_info.program_id,
-            data: ChangeTipReceiverInstruction::to_instruction_data(),
+            data: CHANGE_TIP_RECEIVER_DISCRIMINATOR.to_vec(),
             accounts: self.accounts_with_tip_pdas(
                 &[
                     AccountMeta::new(self.tip_payment_program_info.config_pda_bump.0, false),
@@ -366,7 +348,11 @@ impl TipManager {
 
         let change_block_builder_ix = Instruction {
             program_id: self.tip_payment_program_info.program_id,
-            data: ChangeBlockBuilderInstruction::to_instruction_data(block_builder_commission),
+            data: [
+                &CHANGE_BLOCK_BUILDER_DISCRIMINATOR[..],
+                &block_builder_commission.to_le_bytes(),
+            ]
+            .concat(),
             accounts: self.accounts_with_tip_pdas(
                 &[
                     AccountMeta::new(self.tip_payment_program_info.config_pda_bump.0, false),
@@ -382,11 +368,7 @@ impl TipManager {
                 ],
             ),
         };
-        Ok(Self::runtime_transaction(
-            &[change_tip_ix, change_block_builder_ix],
-            keypair,
-            bank,
-        ))
+        Self::runtime_transaction(&[change_tip_ix, change_block_builder_ix], keypair, bank)
     }
 
     /// Return a bundle that is capable of calling the initialize instructions on the two tip payment programs
@@ -396,20 +378,22 @@ impl TipManager {
         &self,
         bank: &Bank,
         keypair: &Keypair,
-    ) -> Result<SmallVec<[RuntimeTransaction<SanitizedTransaction>; 2]>> {
+    ) -> SmallVec<[RuntimeTransaction<SanitizedTransaction>; 2]> {
         // SmallVec 2: only init-payment-program + init-distribution-config can be produced here.
         let mut transactions = SmallVec::with_capacity(2);
-        if self.should_initialize_tip_payment_program(bank) {
+        let program_id = &self.tip_payment_program_info.program_id;
+        if Self::needs_init(bank, &self.tip_payment_config_pubkey(), program_id) {
             info!("should_initialize_tip_payment_program=true");
-            transactions.push(self.initialize_tip_payment_program_tx(bank, keypair)?);
+            transactions.push(self.initialize_tip_payment_program_tx(bank, keypair));
         }
 
-        if self.should_initialize_tip_distribution_config(bank) {
+        let program_id = &self.tip_distribution_program_info.program_id;
+        if Self::needs_init(bank, &self.tip_distribution_config_pubkey(), program_id) {
             info!("should_initialize_tip_distribution_config=true");
-            transactions.push(self.initialize_tip_distribution_config_tx(bank, keypair)?);
+            transactions.push(self.initialize_tip_distribution_config_tx(bank, keypair));
         }
 
-        Ok(transactions)
+        transactions
     }
 
     pub fn get_tip_programs_crank_bundle(
@@ -420,13 +404,19 @@ impl TipManager {
     ) -> Result<SmallVec<[RuntimeTransaction<SanitizedTransaction>; 2]>> {
         // SmallVec 2: only init-distribution-account + change-receiver can be produced here.
         let mut transactions = SmallVec::with_capacity(2);
-        if self.should_init_tip_distribution_account(bank) {
+        let tip_distribution_account = self.tip_distribution_account(bank.epoch());
+        let program_id = &self.tip_distribution_program_info.program_id;
+        if Self::needs_init(bank, &tip_distribution_account.0, program_id) {
             info!("should_init_tip_distribution_account=true");
-            transactions.push(self.initialize_tip_distribution_account_tx(bank, keypair)?);
+            transactions.push(self.initialize_tip_distribution_account_tx(
+                bank,
+                keypair,
+                tip_distribution_account,
+            ));
         }
 
         let tip_payment_config = self.get_tip_payment_config_account(bank)?;
-        let my_tip_receiver = self.get_my_tip_distribution_pda(bank.epoch());
+        let my_tip_receiver = tip_distribution_account.0;
 
         if tip_payment_config.tip_receiver() != my_tip_receiver
             || tip_payment_config.block_builder() != block_builder_fee_info.block_builder
@@ -442,7 +432,7 @@ impl TipManager {
                 &tip_payment_config.block_builder(),
                 &block_builder_fee_info.block_builder,
                 block_builder_fee_info.block_builder_commission,
-            )?);
+            ));
         }
 
         Ok(transactions)

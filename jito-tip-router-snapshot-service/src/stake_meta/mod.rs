@@ -14,9 +14,7 @@
 
 mod capture;
 
-pub(crate) use capture::StakeMetaCapture;
 use {
-    crate::config::TipRouterSnapshotConfig,
     borsh::de::BorshDeserialize,
     capture::{CapturedStakeAccounts, CapturedStakeMetaInputs, CapturedVoter},
     jito_priority_fee_distribution_sdk::{
@@ -32,22 +30,10 @@ use {
     solana_accounts_db::accounts_scan::ScanError,
     solana_clock::Epoch,
     solana_pubkey::Pubkey,
-    solana_runtime::stakes::StakeAccount,
+    solana_runtime::{bank::Bank, stakes::StakeAccount},
     solana_stake_interface::stake_history::StakeHistory,
-    std::{collections::HashMap, mem::size_of, time::Instant},
+    std::{collections::HashMap, mem::size_of, sync::Arc, time::Instant},
 };
-
-pub(crate) fn collect_stake_meta(
-    config: &TipRouterSnapshotConfig,
-    bank: StakeMetaCapture,
-) -> Result<StakeMetaCollection, StakeMetaError> {
-    generate_stake_meta_collection(
-        bank,
-        &config.tip_distribution_program_id,
-        &config.priority_fee_distribution_program_id,
-        &config.tip_payment_program_id,
-    )
-}
 
 /// Errors surfaced while generating a [`StakeMetaCollection`].
 ///
@@ -56,8 +42,6 @@ pub(crate) fn collect_stake_meta(
 /// are not part of this port.
 #[derive(Debug, thiserror::Error)]
 pub(crate) enum StakeMetaError {
-    #[error("stake metadata requires a frozen bank at slot {0}")]
-    NotFrozen(u64),
     #[error("failed to read tip payment configuration: {0}")]
     AnchorError(String),
     #[error("overflow while calculating stake metadata")]
@@ -295,7 +279,7 @@ fn build_stake_meta_collection(captured: CapturedStakeMetaInputs) -> StakeMetaCo
 /// account reads. Delegation traversal, aggregation, and sorting operate on
 /// fully-owned inputs after the worker releases its `Arc<Bank>`.
 pub fn generate_stake_meta_collection(
-    bank: StakeMetaCapture,
+    bank: Arc<Bank>,
     tip_distribution_program_id: &Pubkey,
     priority_fee_distribution_program_id: &Pubkey,
     tip_payment_program_id: &Pubkey,
@@ -542,7 +526,7 @@ pub(crate) mod tests {
         let bank_hash = bank.hash().to_string();
 
         let collection = generate_stake_meta_collection(
-            StakeMetaCapture::new(Arc::new(bank)).unwrap(),
+            Arc::new(bank),
             &tip_distribution_program_id,
             &priority_fee_program_id,
             &tip_payment_program_id,

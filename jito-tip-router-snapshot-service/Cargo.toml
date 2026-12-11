@@ -27,10 +27,11 @@ solana-pubkey = { workspace = true }
 solana-rpc = { workspace = true }
 solana-runtime = { workspace = true }
 solana-stake-interface = { workspace = true, features = ["sysvar"] }
-solana-vote = { workspace = true }
+strum = { workspace = true, features = ["derive"] }
 thiserror.workspace = true
 
 [dev-dependencies]
 solana-runtime = { path = "../runtime", features = ["agave-unstable-api", "dev-context-only-utils"] }
+solana-vote = { path = "../vote", features = ["agave-unstable-api"] }
 tempfile = { workspace = true }
 test-case = { workspace = true }

@@ -1,27 +1,20 @@
 use {
-    crate::{CandidateIdentity, snapshot_worker::WorkerOutcome},
+    crate::{CandidateIdentity, snapshot_worker::SnapshotWorkerResult},
     solana_metrics::{datapoint_error, datapoint_info},
     std::fmt::Display,
 };
 
 const ERROR_METRIC: &str = "tip_router_snapshot_service-error";
 
+// The variant names are the datapoint's `event` values.
+#[allow(clippy::enum_variant_names)]
+#[derive(strum::IntoStaticStr)]
+#[strum(serialize_all = "snake_case")]
 pub(super) enum CandidateFailureEvent {
-    Cleanup,
-    Publication,
-    Spawn,
-    Worker,
-}
-
-impl CandidateFailureEvent {
-    fn as_str(&self) -> &'static str {
-        match self {
-            Self::Cleanup => "cleanup_failed",
-            Self::Publication => "publication_failed",
-            Self::Spawn => "spawn_failed",
-            Self::Worker => "worker_failed",
-        }
-    }
+    CleanupFailed,
+    PublicationFailed,
+    SpawnFailed,
+    WorkerFailed,
 }
 
 pub(super) fn report_candidate_failure(
@@ -29,35 +22,25 @@ pub(super) fn report_candidate_failure(
     error: impl Display,
     candidate: CandidateIdentity,
 ) {
+    let event: &'static str = event.into();
     datapoint_error!(
         ERROR_METRIC,
-        ("event", event.as_str(), String),
+        ("event", event, String),
         ("error", error.to_string(), String),
         ("epoch", candidate.epoch as i64, i64),
         ("slot", candidate.slot as i64, i64),
     );
 }
 
-pub(super) fn report_publication_failure(error: impl Display, candidate: CandidateIdentity) {
-    report_candidate_failure(CandidateFailureEvent::Publication, error, candidate);
-}
-
-pub(super) fn report_spawn_failure(error: impl Display, candidate: CandidateIdentity) {
-    report_candidate_failure(CandidateFailureEvent::Spawn, error, candidate);
-}
-
-pub(super) fn report_worker_outcome(outcome: &WorkerOutcome, candidate: CandidateIdentity) {
+pub(super) fn report_worker_outcome(outcome: &SnapshotWorkerResult, candidate: CandidateIdentity) {
     match outcome {
-        WorkerOutcome::Written(_) => datapoint_info!(
+        Ok(_) => datapoint_info!(
             "tip_router_snapshot_service-written",
             ("epoch", candidate.epoch as i64, i64),
             ("slot", candidate.slot as i64, i64),
         ),
-        WorkerOutcome::Failed(error) => {
-            report_candidate_failure(CandidateFailureEvent::Worker, error, candidate);
-        }
-        WorkerOutcome::Panicked => {
-            report_candidate_failure(CandidateFailureEvent::Worker, "worker panicked", candidate);
+        Err(error) => {
+            report_candidate_failure(CandidateFailureEvent::WorkerFailed, error, candidate);
         }
     }
 }
@@ -68,4 +51,22 @@ pub(super) fn report_fatal_exit(error: impl Display) {
         ("event", "fatal_exit", String),
         ("error", error.to_string(), String),
     );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::CandidateFailureEvent::*;
+
+    #[test]
+    fn candidate_failure_event_names_are_stable() {
+        assert_eq!(
+            [CleanupFailed, PublicationFailed, SpawnFailed, WorkerFailed].map(<&str>::from),
+            [
+                "cleanup_failed",
+                "publication_failed",
+                "spawn_failed",
+                "worker_failed"
+            ]
+        );
+    }
 }

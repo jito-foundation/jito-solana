@@ -1247,19 +1247,16 @@ impl Cluster for LocalCluster {
         socket_addr_space: SocketAddrSpace,
     ) -> ClusterValidatorInfo {
         // Restart the node
-        let ledger_path = cluster_validator_info.info.ledger_path.clone();
-        let identity = cluster_validator_info.info.keypair.pubkey();
-        let vote_account = cluster_validator_info.info.voting_keypair.pubkey();
+        let validator_info = &cluster_validator_info.info;
         LocalCluster::sync_ledger_path_across_nested_config_fields(
             &mut cluster_validator_info.config,
-            &ledger_path,
+            &validator_info.ledger_path,
         );
         LocalCluster::configure_tip_manager(
             &mut cluster_validator_info.config,
-            &identity,
-            &vote_account,
+            &validator_info.keypair.pubkey(),
+            &validator_info.voting_keypair.pubkey(),
         );
-        let validator_info = &cluster_validator_info.info;
         let restarted_node = Validator::new(
             node,
             validator_info.keypair.clone(),

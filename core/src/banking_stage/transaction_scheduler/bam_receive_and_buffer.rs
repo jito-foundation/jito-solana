@@ -15,7 +15,10 @@ use {
             scheduler_messages::MaxAge,
             transaction_scheduler::{
                 bam_scheduler::{MAX_PACKETS_PER_BUNDLE, bounded_histogram},
-                bam_utils::{convert_txn_error_to_proto, recover_dependent_nonce_error},
+                bam_utils::{
+                    convert_txn_error_to_proto, recover_dependent_nonce_error, send_not_committed,
+                    transaction_error,
+                },
                 receive_and_buffer::{
                     DisconnectedError, PacketHandlingError, ReceivingStats, calculate_max_age,
                     contains_blacklisted_account, translate_sanitized_to_runtime_view,
@@ -34,8 +37,8 @@ use {
     histogram::Histogram,
     itertools::Itertools,
     jito_protos::proto::bam_types::{
-        DeserializationErrorReason, MultipleAtomicTxnBatch, Packet, SchedulingError,
-        TransactionErrorReason, atomic_txn_batch_result, not_committed::Reason,
+        AtomicTxnBatch, DeserializationErrorReason, MultipleAtomicTxnBatch, Packet,
+        SchedulingError, TransactionErrorReason, not_committed::Reason,
     },
     rayon::prelude::*,
     smallvec::SmallVec,
@@ -65,6 +68,9 @@ use {
 type PrevalidationResult = Result<(usize, bool, u32, u64), (Reason, u32)>;
 type PacketVerificationResult =
     Result<(SanitizedTransactionView<Bytes>, bool), PacketVerificationError>;
+type ParsedTransactions = SmallVec<
+    [(RuntimeTransaction<ResolvedTransactionView<Bytes>>, MaxAge); MAX_PACKETS_PER_BUNDLE],
+>;
 
 #[derive(Debug)]
 enum PacketVerificationError {
@@ -75,13 +81,6 @@ enum PacketVerificationError {
 
 fn deserialization_error(index: usize, reason: DeserializationErrorReason) -> Reason {
     Reason::DeserializationError(jito_protos::proto::bam_types::DeserializationError {
-        index: index as u32,
-        reason: reason as i32,
-    })
-}
-
-fn transaction_error(index: usize, reason: TransactionErrorReason) -> Reason {
-    Reason::TransactionError(jito_protos::proto::bam_types::TransactionError {
         index: index as u32,
         reason: reason as i32,
     })
@@ -131,7 +130,6 @@ pub struct BamReceiveAndBuffer {
     /// stop the parsing thread without shutting anything else down.
     shutdown: Arc<AtomicBool>,
     shared_leader_state: Option<SharedLeaderState>,
-    next_fifo_priority: u64,
     #[cfg(test)]
     before_nonleader_receive: Option<Box<dyn FnOnce() + Send>>,
     #[cfg(test)]
@@ -139,9 +137,7 @@ pub struct BamReceiveAndBuffer {
 }
 
 struct ParsedBatch {
-    pub txns_max_age: SmallVec<
-        [(RuntimeTransaction<ResolvedTransactionView<Bytes>>, MaxAge); MAX_PACKETS_PER_BUNDLE],
-    >,
+    pub txns_max_age: ParsedTransactions,
     pub revert_on_error: bool,
     pub max_schedule_slot: u64,
     pub seq_id: u32,
@@ -192,7 +188,6 @@ impl BamReceiveAndBuffer {
             parsing_thread: Some(parsing_thread),
             shutdown,
             shared_leader_state,
-            next_fifo_priority: u64::MAX,
             #[cfg(test)]
             before_nonleader_receive: None,
             #[cfg(test)]
@@ -237,13 +232,8 @@ impl BamReceiveAndBuffer {
                 stats = ReceivingStats::default();
             }
 
-            let recv_info = Self::batch_receive_until(
-                &bundle_receiver,
-                &mut recv_buffer,
-                &loop_start,
-                TIMEOUT,
-                ATOMIC_TXN_BATCH_BURST,
-            );
+            let recv_info =
+                Self::batch_receive_until(&bundle_receiver, &mut recv_buffer, &loop_start);
 
             match recv_info {
                 Ok(num_batches_received) => stats.num_received += num_batches_received,
@@ -292,11 +282,11 @@ impl BamReceiveAndBuffer {
                             &mut verification_results[verification_result_offset..batch_end];
                         verification_result_offset = batch_end;
 
+                        // Every packet in the batch went through sigverify.
+                        metrics.sigverify_metrics.total_packets_verified += packet_count;
                         if let Some(index) =
                             verified_batch.iter().position(|result| result.is_err())
                         {
-                            // Every packet in the batch went through sigverify.
-                            metrics.sigverify_metrics.total_packets_verified += packet_count;
                             stats.num_dropped_on_parsing_and_sanitization += 1;
                             return Err((
                                 deserialization_error(
@@ -307,15 +297,11 @@ impl BamReceiveAndBuffer {
                             ));
                         }
 
-                        metrics.sigverify_metrics.total_packets_verified += packet_count;
                         metrics.sigverify_metrics.total_batches_verified += 1;
 
                         let ((parse_result, parse_stats), duration_us) =
                             measure_us!(Self::parse_batch(
                                 verified_batch,
-                                seq_id,
-                                revert_on_error,
-                                max_schedule_slot,
                                 (&root_bank, &working_bank),
                                 &blacklisted_accounts,
                                 bank_checks_enabled,
@@ -323,7 +309,12 @@ impl BamReceiveAndBuffer {
                             ));
                         stats.accumulate(parse_stats);
                         metrics.total_us += duration_us;
-                        let parsed_batch = parse_result.map_err(|reason| (reason, seq_id))?;
+                        let parsed_batch = ParsedBatch {
+                            txns_max_age: parse_result.map_err(|reason| (reason, seq_id))?,
+                            revert_on_error,
+                            max_schedule_slot,
+                            seq_id,
+                        };
                         if parsed_batch_sender.try_send(parsed_batch).is_err() {
                             stats.num_dropped_on_capacity += 1;
                             metrics.parsed_queue_full += 1;
@@ -334,20 +325,8 @@ impl BamReceiveAndBuffer {
                     },
                 );
 
-                match result {
-                    Ok(()) => {}
-                    Err((reason, seq_id)) => {
-                        let _ = response_sender.try_send(BamOutboundMessage::AtomicTxnBatchResult(
-                            jito_protos::proto::bam_types::AtomicTxnBatchResult {
-                                seq_id,
-                                result: Some(atomic_txn_batch_result::Result::NotCommitted(
-                                    jito_protos::proto::bam_types::NotCommitted {
-                                        reason: Some(reason),
-                                    },
-                                )),
-                            },
-                        ));
-                    }
+                if let Err((reason, seq_id)) = result {
+                    send_not_committed(&response_sender, seq_id, reason);
                 }
             }
             debug_assert_eq!(verification_result_offset, verification_results.len());
@@ -377,18 +356,8 @@ impl BamReceiveAndBuffer {
     }
 
     fn send_scheduling_error_txn_batch_result(&self, seq_id: u32, error: SchedulingError) {
-        let _ = self
-            .response_sender
-            .try_send(BamOutboundMessage::AtomicTxnBatchResult(
-                jito_protos::proto::bam_types::AtomicTxnBatchResult {
-                    seq_id,
-                    result: Some(atomic_txn_batch_result::Result::NotCommitted(
-                        jito_protos::proto::bam_types::NotCommitted {
-                            reason: Some(Reason::SchedulingError(error as i32)),
-                        },
-                    )),
-                },
-            ));
+        let reason = Reason::SchedulingError(error as i32);
+        send_not_committed(&self.response_sender, seq_id, reason);
     }
 
     fn should_buffer_batches(&self) -> bool {
@@ -399,14 +368,11 @@ impl BamReceiveAndBuffer {
 
     fn parse_batch(
         verified_batch: &mut [PacketVerificationResult],
-        seq_id: u32,
-        revert_on_error: bool,
-        max_schedule_slot: u64,
         (root_bank, working_bank): (&Bank, &Bank),
         blacklisted_accounts: &HashSet<Pubkey>,
         bank_checks_enabled: bool,
         metrics: &mut BamReceiveAndBufferMetrics,
-    ) -> (Result<ParsedBatch, Reason>, ReceivingStats) {
+    ) -> (Result<ParsedTransactions, Reason>, ReceivingStats) {
         let mut stats = ReceivingStats::default();
         let alt_resolved_slot = root_bank.slot();
         let sanitized_epoch = root_bank.epoch();
@@ -552,36 +518,27 @@ impl BamReceiveAndBuffer {
             txns_max_age.push((view, max_age));
         }
 
-        let parsed_batch = ParsedBatch {
-            txns_max_age,
-            revert_on_error,
-            max_schedule_slot,
-            seq_id,
-        };
-
-        (Ok(parsed_batch), stats)
+        (Ok(txns_max_age), stats)
     }
 
     fn batch_receive_until(
         bundle_receiver: &crossbeam_channel::Receiver<MultipleAtomicTxnBatch>,
         recv_buffer: &mut Vec<MultipleAtomicTxnBatch>,
         &start: &Instant,
-        recv_timeout: Duration,
-        batch_count_upperbound: usize,
     ) -> Result<usize, RecvTimeoutError> {
-        let batches = bundle_receiver.recv_timeout(recv_timeout)?;
+        let batches = bundle_receiver.recv_timeout(TIMEOUT)?;
         let mut num_atomic_txn_batches_received = batches.batches.len();
         let mut channel_messages_received = 1;
         recv_buffer.push(batches);
 
-        while num_atomic_txn_batches_received < batch_count_upperbound {
+        while num_atomic_txn_batches_received < ATOMIC_TXN_BATCH_BURST {
             let Ok(next_batches) = bundle_receiver.try_recv() else {
                 break;
             };
             num_atomic_txn_batches_received += next_batches.batches.len();
             recv_buffer.push(next_batches);
             channel_messages_received += 1;
-            if channel_messages_received % 8 == 1 && start.elapsed() > recv_timeout {
+            if channel_messages_received % 8 == 1 && start.elapsed() > TIMEOUT {
                 break;
             }
         }
@@ -601,67 +558,59 @@ impl BamReceiveAndBuffer {
         prevalidated.clear();
         for atomic_txn_batch_group in atomic_txn_batch_groups {
             for atomic_txn_batch in &atomic_txn_batch_group.batches {
-                if atomic_txn_batch.max_schedule_slot < current_slot {
-                    stats.num_dropped_without_parsing += 1;
-                    prevalidated.push(Err((
-                        Reason::SchedulingError(SchedulingError::OutsideLeaderSlot as i32),
-                        atomic_txn_batch.seq_id,
-                    )));
-                    continue;
+                let seq_id = atomic_txn_batch.seq_id;
+                match Self::prevalidate_batch(atomic_txn_batch, current_slot) {
+                    Ok(revert_on_error) => {
+                        let batch_packet_count = atomic_txn_batch.packets.len();
+                        packet_count += batch_packet_count;
+                        prevalidated.push(Ok((
+                            batch_packet_count,
+                            revert_on_error,
+                            seq_id,
+                            atomic_txn_batch.max_schedule_slot,
+                        )));
+                    }
+                    Err(reason) => {
+                        stats.num_dropped_without_parsing += 1;
+                        prevalidated.push(Err((reason, seq_id)));
+                    }
                 }
-
-                if atomic_txn_batch.packets.is_empty() {
-                    stats.num_dropped_without_parsing += 1;
-                    prevalidated.push(Err((
-                        deserialization_error(0, DeserializationErrorReason::Empty),
-                        atomic_txn_batch.seq_id,
-                    )));
-                    continue;
-                }
-
-                if atomic_txn_batch.packets.len() > MAX_PACKETS_PER_BUNDLE {
-                    stats.num_dropped_without_parsing += 1;
-                    prevalidated.push(Err((
-                        deserialization_error(0, DeserializationErrorReason::SanitizeError),
-                        atomic_txn_batch.seq_id,
-                    )));
-                    continue;
-                }
-
-                // Partial commits cannot be represented by a batch-wide BAM response.
-                let Some(revert_on_error) = atomic_txn_batch
-                    .packets
-                    .iter()
-                    .map(|p| {
-                        p.meta
-                            .as_ref()
-                            .and_then(|meta| meta.flags.as_ref())
-                            .is_some_and(|flags| flags.revert_on_error)
-                    })
-                    .all_equal_value()
-                    .ok()
-                    .filter(|&revert| revert || atomic_txn_batch.packets.len() == 1)
-                else {
-                    stats.num_dropped_without_parsing += 1;
-                    prevalidated.push(Err((
-                        deserialization_error(0, DeserializationErrorReason::InconsistentBundle),
-                        atomic_txn_batch.seq_id,
-                    )));
-                    continue;
-                };
-
-                let batch_packet_count = atomic_txn_batch.packets.len();
-                packet_count += batch_packet_count;
-                prevalidated.push(Ok((
-                    batch_packet_count,
-                    revert_on_error,
-                    atomic_txn_batch.seq_id,
-                    atomic_txn_batch.max_schedule_slot,
-                )));
             }
         }
 
         (stats, packet_count)
+    }
+
+    /// Returns the batch's `revert_on_error` flag.
+    fn prevalidate_batch(batch: &AtomicTxnBatch, current_slot: Slot) -> Result<bool, Reason> {
+        if batch.max_schedule_slot < current_slot {
+            return Err(Reason::SchedulingError(
+                SchedulingError::OutsideLeaderSlot as i32,
+            ));
+        }
+        if batch.packets.is_empty() {
+            return Err(deserialization_error(0, DeserializationErrorReason::Empty));
+        }
+        if batch.packets.len() > MAX_PACKETS_PER_BUNDLE {
+            return Err(deserialization_error(
+                0,
+                DeserializationErrorReason::SanitizeError,
+            ));
+        }
+        // Partial commits cannot be represented by a batch-wide BAM response.
+        batch
+            .packets
+            .iter()
+            .map(|p| {
+                p.meta
+                    .as_ref()
+                    .and_then(|meta| meta.flags.as_ref())
+                    .is_some_and(|flags| flags.revert_on_error)
+            })
+            .all_equal_value()
+            .ok()
+            .filter(|&revert| revert || batch.packets.len() == 1)
+            .ok_or_else(|| deserialization_error(0, DeserializationErrorReason::InconsistentBundle))
     }
 
     fn batch_verify(
@@ -824,7 +773,8 @@ impl ReceiveAndBuffer for BamReceiveAndBuffer {
             } else if container
                 .insert_new_batch(
                     batch.txns_max_age,
-                    self.next_fifo_priority,
+                    // FIFO: the container orders equal priorities by arrival.
+                    0,
                     batch.revert_on_error,
                     batch.max_schedule_slot,
                     batch.seq_id,
@@ -838,7 +788,6 @@ impl ReceiveAndBuffer for BamReceiveAndBuffer {
                 );
             } else {
                 stats.num_buffered += 1;
-                self.next_fifo_priority = self.next_fifo_priority.saturating_sub(1);
             }
             if !buffering {
                 // Resume scheduling with a fresh decision after recovering replacement work.
@@ -880,12 +829,8 @@ struct BamReceiveAndBufferMetrics {
 
 impl BamReceiveAndBufferMetrics {
     fn has_data(&self) -> bool {
+        // The parse sub-timers are measured inside `total_us`.
         self.total_us > 0
-            || self.resolution_us > 0
-            || self.fee_budget_extraction_us > 0
-            || self.check_transactions_us > 0
-            || self.fee_payer_check_us > 0
-            || self.blacklist_check_us > 0
             || self.parsed_queue_full > 0
             || self.parsed_queue_max_len > 0
             || self.sigverify_metrics.has_data()
@@ -1023,7 +968,7 @@ impl SigverifyMetrics {
 }
 
 #[cfg(test)]
-pub(super) mod tests {
+pub(crate) mod tests {
     use {
         super::*,
         crate::{
@@ -1035,7 +980,9 @@ pub(super) mod tests {
         },
         ahash::HashSetExt,
         crossbeam_channel::unbounded,
-        jito_protos::proto::bam_types::AtomicTxnBatch,
+        jito_protos::proto::bam_types::{
+            AtomicTxnBatchResult, NotCommitted, atomic_txn_batch_result,
+        },
         solana_hash::Hash,
         solana_instruction::Instruction,
         solana_keypair::Keypair,
@@ -1064,19 +1011,7 @@ pub(super) mod tests {
         (bank_forks, mint_keypair)
     }
 
-    fn test_bank_forks_with_tx_v1() -> (Arc<RwLock<BankForks>>, Keypair) {
-        let GenesisConfigInfo {
-            genesis_config,
-            mint_keypair,
-            ..
-        } = create_slow_genesis_config(u64::MAX);
-        let mut bank = Bank::new_for_tests(&genesis_config);
-        bank.activate_feature(&agave_feature_set::enable_tx_v1::id());
-        let (_bank, bank_forks) = bank.wrap_with_bank_forks_for_tests();
-        (bank_forks, mint_keypair)
-    }
-
-    fn child_bank(parent: &Arc<Bank>, slot: Slot) -> Arc<Bank> {
+    pub(crate) fn child_bank(parent: &Arc<Bank>, slot: Slot) -> Arc<Bank> {
         Arc::new(Bank::new_from_parent(
             parent.clone(),
             SlotLeader::new_unique(),
@@ -1127,7 +1062,10 @@ pub(super) mod tests {
         transaction
     }
 
-    fn large_v1_transfer_transaction(payer: &Keypair, blockhash: Hash) -> VersionedTransaction {
+    pub(crate) fn large_v1_transfer_transaction(
+        payer: &Keypair,
+        blockhash: Hash,
+    ) -> VersionedTransaction {
         v1_transaction_with_wire_size(payer, blockhash, PACKET_DATA_SIZE + 1)
     }
 
@@ -1165,6 +1103,40 @@ pub(super) mod tests {
 
     pub(crate) fn set_leader_bank(state: &mut SharedLeaderState, bank: Option<Arc<Bank>>) {
         state.store(Arc::new(LeaderState::new(bank, 0, None, None)));
+    }
+
+    fn send_batches(
+        sender: &crossbeam_channel::Sender<MultipleAtomicTxnBatch>,
+        batches: impl IntoIterator<Item = AtomicTxnBatch>,
+    ) {
+        let batches = batches.into_iter().collect();
+        sender
+            .send(MultipleAtomicTxnBatch {
+                batches,
+                ..Default::default()
+            })
+            .unwrap();
+    }
+
+    /// Returns the seq_id and reason of a `NotCommitted` batch result.
+    fn not_committed(response: BamOutboundMessage) -> (u32, Reason) {
+        let BamOutboundMessage::AtomicTxnBatchResult(AtomicTxnBatchResult {
+            seq_id,
+            result:
+                Some(atomic_txn_batch_result::Result::NotCommitted(NotCommitted {
+                    reason: Some(reason),
+                })),
+        }) = response
+        else {
+            panic!("expected a NotCommitted batch result");
+        };
+        (seq_id, reason)
+    }
+
+    pub(crate) fn next_not_committed(
+        responses: &mut tokio::sync::mpsc::Receiver<BamOutboundMessage>,
+    ) -> (u32, Reason) {
+        not_committed(responses.try_recv().expect("a result should be queued"))
     }
 
     impl BamReceiveAndBuffer {
@@ -1266,11 +1238,9 @@ pub(super) mod tests {
                         if let Some(index) = batch_results.iter().position(|result| result.is_err())
                         {
                             return Err((
-                                Reason::DeserializationError(
-                                    jito_protos::proto::bam_types::DeserializationError {
-                                        index: index as u32,
-                                        reason: DeserializationErrorReason::SanitizeError as i32,
-                                    },
+                                deserialization_error(
+                                    index,
+                                    DeserializationErrorReason::SanitizeError,
                                 ),
                                 seq_id,
                             ));
@@ -1283,11 +1253,12 @@ pub(super) mod tests {
         (results, stats)
     }
 
-    /// Verifies a batch that must pass sigverify, then parses it with fork checks enabled.
+    /// Verifies a batch that must pass sigverify, then parses it like `run_parsing`.
     fn parse_single_batch(
         batch: AtomicTxnBatch,
         banks: (&Bank, &Bank),
         blacklisted_accounts: &HashSet<Pubkey>,
+        bank_checks_enabled: bool,
     ) -> (Result<ParsedBatch, Reason>, ReceivingStats) {
         let mut metrics = BamReceiveAndBufferMetrics::default();
         let (results, _batch_stats) = run_batch_verify(vec![batch], Slot::MAX, &mut metrics);
@@ -1295,64 +1266,51 @@ pub(super) mod tests {
         assert!(results[0].is_ok());
         let (mut verified_packets, revert_on_error, seq_id, max_schedule_slot) =
             results.into_iter().next().unwrap().unwrap();
-        BamReceiveAndBuffer::parse_batch(
+        let (result, stats) = BamReceiveAndBuffer::parse_batch(
             &mut verified_packets,
-            seq_id,
-            revert_on_error,
-            max_schedule_slot,
             banks,
             blacklisted_accounts,
-            true,
+            bank_checks_enabled,
             &mut metrics,
-        )
+        );
+        let result = result.map(|txns_max_age| ParsedBatch {
+            txns_max_age,
+            revert_on_error,
+            max_schedule_slot,
+            seq_id,
+        });
+        (result, stats)
     }
 
     #[test]
     fn test_batch_verify_tx_v1_size_boundaries() {
-        let (bank_forks, mint_keypair) = test_bank_forks();
-        let blockhash = bank_forks.read().unwrap().root_bank().last_blockhash();
-
-        for target_size in [
-            PACKET_DATA_SIZE,
-            PACKET_DATA_SIZE + 1,
-            solana_message::v1::MAX_TRANSACTION_SIZE,
+        // Batch verify only sanitizes and sigverifies, so no bank is needed.
+        let (payer, blockhash) = (Keypair::new(), Hash::new_unique());
+        let v1 = |size| {
+            wincode::serialize(&v1_transaction_with_wire_size(&payer, blockhash, size)).unwrap()
+        };
+        for (data, verifies) in [
+            (v1(PACKET_DATA_SIZE), true),
+            (v1(PACKET_DATA_SIZE + 1), true),
+            (v1(MAX_TRANSACTION_SIZE), true),
+            (v1(MAX_TRANSACTION_SIZE + 1), false),
+            // Only v1 may exceed the legacy packet limit.
+            (vec![0; PACKET_DATA_SIZE + 1], false),
         ] {
-            let transaction = v1_transaction_with_wire_size(&mint_keypair, blockhash, target_size);
+            let size = data.len();
             let mut metrics = BamReceiveAndBufferMetrics::default();
             let (results, _batch_stats) = run_batch_verify(
-                vec![batch_with_transaction(&transaction)],
+                vec![batch_with_packet_data(data.into())],
                 Slot::MAX,
                 &mut metrics,
             );
-            assert!(
-                results[0].is_ok(),
-                "v1 transaction at {target_size} bytes should verify"
+            assert_eq!(results[0].is_ok(), verifies, "{size}-byte packet");
+            assert_eq!(
+                metrics.sigverify_metrics.oversized_packets,
+                usize::from(!verifies),
+                "{size}-byte packet"
             );
         }
-
-        let oversized =
-            v1_transaction_with_wire_size(&mint_keypair, blockhash, MAX_TRANSACTION_SIZE + 1);
-        let mut metrics = BamReceiveAndBufferMetrics::default();
-        let (results, _batch_stats) = run_batch_verify(
-            vec![batch_with_transaction(&oversized)],
-            Slot::MAX,
-            &mut metrics,
-        );
-        assert!(results[0].is_err());
-        assert_eq!(metrics.sigverify_metrics.oversized_packets, 1);
-    }
-
-    #[test]
-    fn test_batch_verify_rejects_non_v1_over_legacy_packet_limit() {
-        let mut metrics = BamReceiveAndBufferMetrics::default();
-        let (results, _batch_stats) = run_batch_verify(
-            vec![batch_with_packet_data(vec![0; PACKET_DATA_SIZE + 1].into())],
-            Slot::MAX,
-            &mut metrics,
-        );
-
-        assert!(results[0].is_err());
-        assert_eq!(metrics.sigverify_metrics.oversized_packets, 1);
     }
 
     #[test]
@@ -1399,14 +1357,10 @@ pub(super) mod tests {
                 )
             }
         });
-        sender
-            .send(MultipleAtomicTxnBatch {
-                batches: (0..=CAPACITY)
-                    .map(|seq_id| transfer_batch(&mint, &bank, seq_id as u32))
-                    .collect(),
-                ..Default::default()
-            })
-            .unwrap();
+        send_batches(
+            &sender,
+            (0..=CAPACITY).map(|seq_id| transfer_batch(&mint, &bank, seq_id as u32)),
+        );
 
         let deadline = Instant::now() + Duration::from_secs(30);
         let response = loop {
@@ -1416,19 +1370,13 @@ pub(super) mod tests {
                 Err(err) => panic!("parser did not reject the overflow batch: {err:?}"),
             }
         };
-        assert!(matches!(
-            response,
-            BamOutboundMessage::AtomicTxnBatchResult(
-                jito_protos::proto::bam_types::AtomicTxnBatchResult {
-                    seq_id,
-                    result: Some(atomic_txn_batch_result::Result::NotCommitted(
-                        jito_protos::proto::bam_types::NotCommitted {
-                            reason: Some(Reason::SchedulingError(reason)),
-                        }
-                    )),
-                }
-            ) if seq_id == CAPACITY as u32 && reason == SchedulingError::ContainerFull as i32
-        ));
+        assert_eq!(
+            not_committed(response),
+            (
+                CAPACITY as u32,
+                Reason::SchedulingError(SchedulingError::ContainerFull as i32)
+            )
+        );
         // The parser must stop even while the queue is full and ingress is connected.
         shutdown.store(true, Ordering::Relaxed);
         while !parser.is_finished() {
@@ -1456,14 +1404,10 @@ pub(super) mod tests {
             receiver.parsed_batch_receiver.capacity(),
             Some(PARSED_BATCH_CHANNEL_CAPACITY)
         );
-        sender
-            .send(MultipleAtomicTxnBatch {
-                batches: (0..=ATOMIC_TXN_BATCH_BURST)
-                    .map(|seq_id| transfer_batch(&mint, &bank, seq_id as u32))
-                    .collect(),
-                ..Default::default()
-            })
-            .unwrap();
+        send_batches(
+            &sender,
+            (0..=ATOMIC_TXN_BATCH_BURST).map(|seq_id| transfer_batch(&mint, &bank, seq_id as u32)),
+        );
         receiver.wait_for_parsed_batches(ATOMIC_TXN_BATCH_BURST + 1);
         let mut container =
             TransactionStateContainer::with_capacity(2 * (ATOMIC_TXN_BATCH_BURST + 1));
@@ -1520,30 +1464,14 @@ pub(super) mod tests {
                         Some(shared.clone()),
                         HashSet::new(),
                     );
-                let batches = (70_001..=70_002)
-                    .map(|seq_id| transfer_batch(&mint, &replacement, seq_id))
-                    .collect();
                 // Prepare real parsed work synchronously: this test controls delivery at
                 // the receiver boundary, without a deadline on instrumented sigverify.
-                let mut metrics = BamReceiveAndBufferMetrics::default();
-                let (verified, _) = run_batch_verify(batches, replacement.slot(), &mut metrics);
-                let batches = verified
-                    .into_iter()
-                    .map(|batch| {
-                        let (mut packets, revert_on_error, seq_id, max_schedule_slot) =
-                            batch.unwrap();
-                        BamReceiveAndBuffer::parse_batch(
-                            &mut packets,
-                            seq_id,
-                            revert_on_error,
-                            max_schedule_slot,
-                            (&root, &replacement),
-                            &HashSet::new(),
-                            true,
-                            &mut metrics,
-                        )
-                        .0
-                        .unwrap()
+                let batches = (70_001..=70_002)
+                    .map(|seq_id| {
+                        let batch = transfer_batch(&mint, &replacement, seq_id);
+                        parse_single_batch(batch, (&root, &replacement), &HashSet::new(), true)
+                            .0
+                            .unwrap()
                     })
                     .collect::<Vec<_>>();
                 let (parsed_sender, parsed_receiver) = unbounded();
@@ -1641,12 +1569,7 @@ pub(super) mod tests {
             shared.set_bank_replacement();
             assert!(select().is_none());
             while receiver.replacement_wait_receiver.try_recv().is_ok() {}
-            sender
-                .send(MultipleAtomicTxnBatch {
-                    batches: vec![transfer_batch(&mint, &bank, 1)],
-                    ..Default::default()
-                })
-                .unwrap();
+            send_batches(&sender, [transfer_batch(&mint, &bank, 1)]);
             // Observe the actual parser holding raw ingress before publishing the new bank.
             receiver
                 .replacement_wait_receiver
@@ -1671,33 +1594,21 @@ pub(super) mod tests {
             .unwrap();
         assert!(container.is_empty());
         for _ in 0..2 {
-            let BamOutboundMessage::AtomicTxnBatchResult(result) = responses.try_recv().unwrap()
-            else {
-                panic!("expected batch result")
-            };
-            assert!(
-                matches!(result.result, Some(atomic_txn_batch_result::Result::NotCommitted(not_committed))
-                if not_committed.reason == Some(Reason::SchedulingError(SchedulingError::OutsideLeaderSlot as i32)))
+            assert_eq!(
+                next_not_committed(&mut responses).1,
+                Reason::SchedulingError(SchedulingError::OutsideLeaderSlot as i32)
             );
         }
         container = TransactionStateContainer::with_capacity(0);
-        sender
-            .send(MultipleAtomicTxnBatch {
-                batches: vec![transfer_batch(&mint, &root, 1)],
-                ..Default::default()
-            })
-            .unwrap();
+        send_batches(&sender, [transfer_batch(&mint, &root, 1)]);
         receiver.wait_for_parsed_batches(1);
         let stats = receiver
             .receive_and_buffer_packets(&mut container, &BufferedPacketsDecision::Hold)
             .unwrap();
         assert_eq!(stats.num_dropped_on_capacity, 1);
-        let BamOutboundMessage::AtomicTxnBatchResult(result) = responses.try_recv().unwrap() else {
-            panic!("expected batch result")
-        };
-        assert!(
-            matches!(result.result, Some(atomic_txn_batch_result::Result::NotCommitted(not_committed))
-            if not_committed.reason == Some(Reason::SchedulingError(SchedulingError::ContainerFull as i32)))
+        assert_eq!(
+            next_not_committed(&mut responses).1,
+            Reason::SchedulingError(SchedulingError::ContainerFull as i32)
         );
     }
 
@@ -1708,13 +1619,7 @@ pub(super) mod tests {
         let (exit, mut receive_and_buffer, mut container, mut response_receiver) =
             setup_bam_receive_and_buffer(receiver, bank_forks.clone(), None, HashSet::new());
 
-        let bundle = batch_with_packet_data(Bytes::new());
-        sender
-            .send(MultipleAtomicTxnBatch {
-                batches: vec![bundle],
-                ..Default::default()
-            })
-            .unwrap();
+        send_batches(&sender, [batch_with_packet_data(Bytes::new())]);
 
         let ReceivingStats { num_received, .. } = receive_and_buffer
             .receive_and_buffer_packets(&mut container, &BufferedPacketsDecision::Hold)
@@ -1722,19 +1627,15 @@ pub(super) mod tests {
 
         assert_eq!(num_received, 0);
         verify_container(&mut container, 0);
-        let response = response_receiver.blocking_recv().unwrap();
-        assert!(matches!(
-            response,
-            BamOutboundMessage::AtomicTxnBatchResult(txn_batch_result) if txn_batch_result.seq_id == 1 &&
-            matches!(&txn_batch_result.result, Some(atomic_txn_batch_result::Result::NotCommitted(not_committed)) if
-                matches!(not_committed.reason, Some(Reason::DeserializationError(_))))
-        ));
+        let (seq_id, reason) = not_committed(response_receiver.blocking_recv().unwrap());
+        assert_eq!(seq_id, 1);
+        assert!(matches!(reason, Reason::DeserializationError(_)));
         exit.store(true, Ordering::Relaxed);
     }
 
     #[test]
     fn test_receive_and_buffer_accepts_large_v1_when_feature_active() {
-        let (bank_forks, mint_keypair) = test_bank_forks_with_tx_v1();
+        let (bank_forks, mint_keypair) = test_bank_forks();
         let (sender, receiver) = unbounded();
         let (exit, mut receive_and_buffer, mut container, mut response_receiver) =
             setup_bam_receive_and_buffer(receiver, bank_forks.clone(), None, HashSet::new());
@@ -1742,24 +1643,12 @@ pub(super) mod tests {
             &mint_keypair,
             bank_forks.read().unwrap().root_bank().last_blockhash(),
         );
-        let data = wincode::serialize(&transaction).expect("serialize v1 transaction");
+        send_batches(&sender, [batch_with_transaction(&transaction)]);
 
-        sender
-            .send(MultipleAtomicTxnBatch {
-                batches: vec![batch_with_packet_data(data.into())],
-                ..Default::default()
-            })
+        receive_and_buffer.wait_for_parsed_batches(1);
+        receive_and_buffer
+            .receive_and_buffer_packets(&mut container, &BufferedPacketsDecision::Hold)
             .unwrap();
-
-        let start = Instant::now();
-        while start.elapsed() < Duration::from_secs(30) {
-            let ReceivingStats { num_received, .. } = receive_and_buffer
-                .receive_and_buffer_packets(&mut container, &BufferedPacketsDecision::Hold)
-                .unwrap();
-            if num_received > 0 || !response_receiver.is_empty() {
-                break;
-            }
-        }
 
         verify_container(&mut container, 1);
         assert!(response_receiver.try_recv().is_err());
@@ -1769,19 +1658,13 @@ pub(super) mod tests {
     #[test]
     fn test_batch_deserialize_fee_payer_doesnt_exist() {
         let (bank_forks, _) = test_bank_forks();
-        let fee_payer = Keypair::new();
-        let batch = transfer_batch(&fee_payer, &bank_forks.read().unwrap().root_bank(), 1);
+        let bank = bank_forks.read().unwrap().root_bank();
+        let batch = transfer_batch(&Keypair::new(), &bank, 1);
 
-        let bank_forks = bank_forks.read().unwrap();
-        let (result, stats) = parse_single_batch(
-            batch,
-            (&bank_forks.root_bank(), &bank_forks.working_bank()),
-            &HashSet::new(),
-        );
+        let (result, stats) = parse_single_batch(batch, (&bank, &bank), &HashSet::new(), true);
 
-        assert!(result.is_err());
+        assert!(matches!(result, Err(Reason::TransactionError(_))));
         assert_eq!(stats.num_dropped_on_fee_payer, 1);
-        assert!(matches!(result.err().unwrap(), Reason::TransactionError(_)));
     }
 
     #[test]
@@ -1809,36 +1692,19 @@ pub(super) mod tests {
         let (without_shared, checks_without_shared) =
             BamReceiveAndBuffer::select_parsing_bank(&sharable_banks, None).unwrap();
         assert!(Arc::ptr_eq(&without_shared, &provisional));
-        let parse = |bank: &Bank, checks, revert_on_error| {
-            let mut batch =
-                batch_with_transaction(&VersionedTransaction::from(transaction.clone()));
-            batch.max_schedule_slot = 4;
-            let mut metrics = BamReceiveAndBufferMetrics::default();
-            let (verified, _) = run_batch_verify(vec![batch], 4, &mut metrics);
-            let (mut packets, _, seq_id, max_schedule_slot) =
-                verified.into_iter().next().unwrap().unwrap();
-            BamReceiveAndBuffer::parse_batch(
-                &mut packets,
-                seq_id,
-                revert_on_error,
-                max_schedule_slot,
-                (&root, bank),
-                &HashSet::new(),
-                checks,
-                &mut metrics,
-            )
+        let parse = |bank: &Bank, checks| {
+            let batch = batch_with_transaction(&transaction.clone().into());
+            parse_single_batch(batch, (&root, bank), &HashSet::new(), checks)
         };
-        for revert_on_error in [false, true] {
-            assert!(parse(&selected, enabled, revert_on_error).0.is_ok());
-            let (result, stats) = parse(&without_shared, checks_without_shared, revert_on_error);
-            assert!(matches!(
-                result,
-                Err(Reason::TransactionError(error))
-                    if error.reason == TransactionErrorReason::AlreadyProcessed as i32
-            ));
-            assert_eq!(stats.num_dropped_on_already_processed, 1);
-            assert_eq!(stats.num_dropped_on_age, 0);
-        }
+        assert!(parse(&selected, enabled).0.is_ok());
+        let (result, stats) = parse(&without_shared, checks_without_shared);
+        assert!(matches!(
+            result,
+            Err(Reason::TransactionError(error))
+                if error.reason == TransactionErrorReason::AlreadyProcessed as i32
+        ));
+        assert_eq!(stats.num_dropped_on_already_processed, 1);
+        assert_eq!(stats.num_dropped_on_age, 0);
 
         // Like BankForks::clear_bank(), drop the provisional bank's slot before replacing it.
         bank_forks
@@ -1846,9 +1712,7 @@ pub(super) mod tests {
             .unwrap()
             .clear_bank(provisional.slot(), false);
         let replacement = child_bank(&root, 4);
-        for revert_on_error in [false, true] {
-            assert!(parse(&replacement, true, revert_on_error).0.is_ok());
-        }
+        assert!(parse(&replacement, true).0.is_ok());
     }
 
     #[test]
@@ -1889,27 +1753,17 @@ pub(super) mod tests {
                 .1
         );
 
+        let root = bank_forks.read().unwrap().root_bank();
         for bank_checks_enabled in [false, true] {
-            for revert_on_error in [false, true] {
-                for transaction in &transactions {
-                    let batch =
-                        batch_with_transaction(&VersionedTransaction::from(transaction.clone()));
-                    let mut metrics = BamReceiveAndBufferMetrics::default();
-                    let (verified, _) = run_batch_verify(vec![batch], bank.slot(), &mut metrics);
-                    let (mut packets, _, seq_id, max_schedule_slot) =
-                        verified.into_iter().next().unwrap().unwrap();
-                    let (result, _) = BamReceiveAndBuffer::parse_batch(
-                        &mut packets,
-                        seq_id,
-                        revert_on_error,
-                        max_schedule_slot,
-                        (&bank_forks.read().unwrap().root_bank(), &selected_bank),
-                        &HashSet::new(),
-                        bank_checks_enabled,
-                        &mut metrics,
-                    );
-                    assert_eq!(result.is_err(), bank_checks_enabled);
-                }
+            for transaction in &transactions {
+                let batch = batch_with_transaction(&transaction.clone().into());
+                let (result, _) = parse_single_batch(
+                    batch,
+                    (&root, &selected_bank),
+                    &HashSet::new(),
+                    bank_checks_enabled,
+                );
+                assert_eq!(result.is_err(), bank_checks_enabled);
             }
         }
     }
@@ -1918,40 +1772,26 @@ pub(super) mod tests {
     fn test_batch_deserialize_seeded_later_fee_payer() {
         let (bank_forks, mint_keypair) = test_bank_forks();
         let later_fee_payer = Keypair::new();
-        let root_bank = bank_forks.read().unwrap().root_bank();
-        let revert_on_error_meta = Some(jito_protos::proto::bam_types::Meta {
-            flags: Some(jito_protos::proto::bam_types::PacketFlags {
-                revert_on_error: true,
-                ..Default::default()
-            }),
-            ..Default::default()
-        });
+        let bank = bank_forks.read().unwrap().root_bank();
         let batch = AtomicTxnBatch {
             seq_id: 1,
             packets: vec![
                 Packet {
-                    meta: revert_on_error_meta,
-                    ..transfer_packet(&mint_keypair, &later_fee_payer.pubkey(), &root_bank)
+                    meta: revert_on_error_packet().meta,
+                    ..transfer_packet(&mint_keypair, &later_fee_payer.pubkey(), &bank)
                 },
                 Packet {
-                    meta: revert_on_error_meta,
-                    ..transfer_packet(&later_fee_payer, &Pubkey::new_unique(), &root_bank)
+                    meta: revert_on_error_packet().meta,
+                    ..transfer_packet(&later_fee_payer, &Pubkey::new_unique(), &bank)
                 },
             ],
             max_schedule_slot: Slot::MAX,
         };
 
-        let bank_forks = bank_forks.read().unwrap();
-        let (result, stats) = parse_single_batch(
-            batch,
-            (&bank_forks.root_bank(), &bank_forks.working_bank()),
-            &HashSet::new(),
-        );
+        let (result, stats) = parse_single_batch(batch, (&bank, &bank), &HashSet::new(), true);
 
-        assert!(result.is_ok());
         assert_eq!(stats.num_dropped_on_fee_payer, 0);
-        let parsed_batch = result.unwrap();
-        assert_eq!(parsed_batch.txns_max_age.len(), 2);
+        assert_eq!(result.unwrap().txns_max_age.len(), 2);
     }
 
     fn revert_on_error_packet() -> Packet {
@@ -2019,26 +1859,15 @@ pub(super) mod tests {
         let blacklisted_accounts = HashSet::from_iter(std::iter::once(keypair.pubkey()));
 
         let (bank_forks, mint_keypair) = test_bank_forks();
-        let batch = AtomicTxnBatch {
-            seq_id: 1,
-            packets: vec![transfer_packet(
-                &mint_keypair,
-                &keypair.pubkey(),
-                &bank_forks.read().unwrap().root_bank(),
-            )],
-            max_schedule_slot: Slot::MAX,
-        };
+        let bank = bank_forks.read().unwrap().root_bank();
+        let transaction = transfer(&mint_keypair, &keypair.pubkey(), 1, bank.last_blockhash());
+        let batch = batch_with_transaction(&transaction.into());
 
-        let bank_forks = bank_forks.read().unwrap();
-        let (result, stats) = parse_single_batch(
-            batch,
-            (&bank_forks.root_bank(), &bank_forks.working_bank()),
-            &blacklisted_accounts,
-        );
+        let (result, stats) =
+            parse_single_batch(batch, (&bank, &bank), &blacklisted_accounts, true);
 
-        assert!(result.is_err());
+        assert!(matches!(result, Err(Reason::TransactionError(_))));
         assert_eq!(stats.num_dropped_on_filter_key, 1);
-        assert!(matches!(result.err().unwrap(), Reason::TransactionError(_)));
     }
 
     #[test]
@@ -2069,23 +1898,13 @@ pub(super) mod tests {
             recent_blockhash,
         );
 
-        let vote_data = bincode::serialize(&VersionedTransaction::from(vote_tx)).unwrap();
+        let batch = batch_with_transaction(&vote_tx.into());
 
-        let batch = batch_with_packet_data(vote_data.into());
+        let bank = bank_forks.read().unwrap().root_bank();
+        let (result, stats) = parse_single_batch(batch, (&bank, &bank), &HashSet::new(), true);
 
-        let bank_forks = bank_forks.read().unwrap();
-        let (result, stats) = parse_single_batch(
-            batch,
-            (&bank_forks.root_bank(), &bank_forks.working_bank()),
-            &HashSet::new(),
-        );
-
-        assert!(result.is_err());
+        assert!(matches!(result, Err(Reason::DeserializationError(_))));
         assert_eq!(stats.num_dropped_on_parsing_and_sanitization, 1);
-        assert!(matches!(
-            result.err().unwrap(),
-            Reason::DeserializationError(_)
-        ));
     }
 
     #[test]
@@ -2101,24 +1920,9 @@ pub(super) mod tests {
             &[&mint_keypair],
             bank.last_blockhash(),
         );
-        let mut stats = BamReceiveAndBufferMetrics::default();
         let batch = batch_with_transaction(&transaction.into());
-        let (results, _) = run_batch_verify(vec![batch], Slot::MAX, &mut stats);
-        let Ok((mut verified_packets, revert_on_error, seq_id, max_schedule_slot)) =
-            results.into_iter().next().unwrap()
-        else {
-            panic!("signature verification failed");
-        };
-        let (result, receiving_stats) = BamReceiveAndBuffer::parse_batch(
-            &mut verified_packets,
-            seq_id,
-            revert_on_error,
-            max_schedule_slot,
-            (&bank, &bank),
-            &HashSet::new(),
-            true,
-            &mut stats,
-        );
+        let (result, receiving_stats) =
+            parse_single_batch(batch, (&bank, &bank), &HashSet::new(), true);
         assert!(matches!(
             result,
             Err(Reason::DeserializationError(
@@ -2130,57 +1934,14 @@ pub(super) mod tests {
 
     #[test]
     fn nonce_rotation_intake_prechecks() {
-        use super::super::bam_utils::tests::{NoncePrecheckCase::*, NonceRotationFixture};
-        for (case, expected) in [
-            (
-                StaleNonce,
-                Some((1, TransactionErrorReason::BlockhashNotFound)),
-            ),
-            (
-                UnadvanceableNonce,
-                Some((1, TransactionErrorReason::BlockhashNotFound)),
-            ),
-            (
-                MissingNonce,
-                Some((1, TransactionErrorReason::BlockhashNotFound)),
-            ),
-            (
-                InvalidNonceSize,
-                Some((1, TransactionErrorReason::BlockhashNotFound)),
-            ),
-            (
-                MalformedNonce,
-                Some((1, TransactionErrorReason::BlockhashNotFound)),
-            ),
-            (
-                WrongNonceOwner,
-                Some((1, TransactionErrorReason::BlockhashNotFound)),
-            ),
-            (Rotation, None),
-            (
-                NoPrior,
-                Some((0, TransactionErrorReason::BlockhashNotFound)),
-            ),
-            (
-                Readonly,
-                Some((1, TransactionErrorReason::BlockhashNotFound)),
-            ),
-            (
-                Unrelated,
-                Some((1, TransactionErrorReason::BlockhashNotFound)),
-            ),
-            (
-                AgedRecentHashReplay,
-                Some((1, TransactionErrorReason::BlockhashNotFound)),
-            ),
-            (
-                MalformedBudget,
-                Some((
-                    1,
-                    TransactionErrorReason::InvalidLoadedAccountsDataSizeLimit,
-                )),
-            ),
-        ] {
+        use {
+            super::super::bam_utils::tests::{
+                NoncePrecheckCase::{self, *},
+                NonceRotationFixture,
+            },
+            strum::IntoEnumIterator,
+        };
+        for case in NoncePrecheckCase::iter() {
             let (forks, _) = test_bank_forks();
             let root = forks.read().unwrap().root_bank();
             let bank = child_bank(&root, 1);
@@ -2203,13 +1964,9 @@ pub(super) mod tests {
                     .collect(),
                 max_schedule_slot: Slot::MAX,
             };
-            let (result, stats) = parse_single_batch(batch, (&root, &bank), &HashSet::new());
-            if let Some((index, reason)) = expected {
-                assert_eq!(
-                    result.err(),
-                    Some(transaction_error(index, reason)),
-                    "{case:?}"
-                );
+            let (result, stats) = parse_single_batch(batch, (&root, &bank), &HashSet::new(), true);
+            if let Some(expected) = case.expected() {
+                assert_eq!(result.err(), Some(expected), "{case:?}");
                 assert_eq!(
                     stats.num_dropped_on_compute_budget,
                     usize::from(matches!(case, MalformedBudget))

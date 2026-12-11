@@ -109,22 +109,19 @@ pub(super) fn simulate_bundle(
     // Ensure an excessive amount of accounts are not requested per transaction
     let lock_limits = bank.get_transaction_account_lock_limits();
     let max_accounts = lock_limits.legacy.max(lock_limits.v0).max(lock_limits.v1);
-    if pre_execution_accounts_configs
+    let mut total_accounts = 0usize;
+    for config in pre_execution_accounts_configs
         .iter()
         .chain(&post_execution_accounts_configs)
         .flatten()
-        .any(|config| config.addresses.len() > max_accounts)
     {
-        return Err(Error::invalid_params(format!(
-            "Too many accounts provided; max {max_accounts}"
-        )));
+        if config.addresses.len() > max_accounts {
+            return Err(Error::invalid_params(format!(
+                "Too many accounts provided; max {max_accounts}"
+            )));
+        }
+        total_accounts = total_accounts.saturating_add(config.addresses.len());
     }
-    let total_accounts: usize = pre_execution_accounts_configs
-        .iter()
-        .chain(&post_execution_accounts_configs)
-        .flatten()
-        .map(|config| config.addresses.len())
-        .sum();
     if total_accounts > MAX_SIMULATE_BUNDLE_ACCOUNTS {
         return Err(Error::invalid_params(format!(
             "Too many accounts provided across all pre/post execution accounts configs; max \
@@ -203,21 +200,20 @@ pub(super) fn simulate_bundle(
     };
     let result = RpcSimulateBundleResult {
         // if any of them errored out, return the first one that did
-        summary: if let Some((tx, (_pre_accounts, result, _post_accounts))) = transactions
+        summary: transactions
             .iter()
-            .zip(results.iter())
-            .find(|(_tx, (_pre_accounts, result, _post_accounts))| result.result.is_err())
-        {
-            RpcBundleSimulationSummary::Failed {
-                error: RpcBundleExecutionError::TransactionFailure(
-                    *tx.signature(),
-                    result.result.as_ref().err().unwrap().to_string(),
-                ),
-                tx_signature: Some(tx.signature().to_string()),
-            }
-        } else {
-            RpcBundleSimulationSummary::Succeeded
-        },
+            .zip(&results)
+            .find_map(|(tx, (_pre_accounts, result, _post_accounts))| {
+                let err = result.result.as_ref().err()?;
+                Some(RpcBundleSimulationSummary::Failed {
+                    error: RpcBundleExecutionError::TransactionFailure(
+                        *tx.signature(),
+                        err.to_string(),
+                    ),
+                    tx_signature: Some(tx.signature().to_string()),
+                })
+            })
+            .unwrap_or(RpcBundleSimulationSummary::Succeeded),
         transaction_results: transactions
             .into_iter()
             .zip(results)
@@ -322,7 +318,7 @@ mod tests {
     fn simulate(
         rpc: &RpcHandler,
         encoded_transactions: Vec<String>,
-        config: RpcSimulateBundleConfig,
+        config: impl serde::Serialize,
     ) -> Output {
         let request = json!({
             "jsonrpc": "2.0",
@@ -582,6 +578,7 @@ mod tests {
                             "returnData": null,
                             "unitsConsumed": 150,
                             "loadedAccountsDataSize": expected_mev_loaded_accounts_data_size,
+                            "replacementBlockhash": null,
                             "fee": TEST_SIGNATURE_FEE,
                             "loadedAddresses": {"readonly": [], "writable": []},
                             "preBalances": [searcher_balance, 0, 1],
@@ -606,6 +603,7 @@ mod tests {
                             "returnData": null,
                             "unitsConsumed": 150,
                             "loadedAccountsDataSize": expected_tip_loaded_accounts_data_size,
+                            "replacementBlockhash": null,
                             "fee": TEST_SIGNATURE_FEE,
                             "loadedAddresses": {"readonly": [], "writable": []},
                             "preBalances": [searcher_balance - mev_amount - TEST_SIGNATURE_FEE, leader_account_data.lamports(), 1],
@@ -629,61 +627,30 @@ mod tests {
             },
             "id": 1,
         });
-        expected_response["result"]["value"]["transactionResults"][0]["replacementBlockhash"] =
-            serde_json::Value::Null;
-        expected_response["result"]["value"]["transactionResults"][1]["replacementBlockhash"] =
-            serde_json::Value::Null;
-        let expected_response_json = expected_response.clone();
-
-        let simulate = |replace_recent_blockhash| {
-            let request = json!({
-                "jsonrpc": "2.0",
-                "id": 1,
-                "method": "simulateBundle",
-                "params": [
-                    {
-                        "encodedTransactions": [&encoded_mev_tx, &encoded_tip_tx],
-                    },
-                    {
-                        "skipSigVerify": true,
-                        "replaceRecentBlockhash": replace_recent_blockhash,
-                        "simulationBank": {"slot": bank.slot()},
-                        "preExecutionAccountsConfigs": [
-                            {
-                                "encoding": "base64",
-                                "addresses": [leader_pubkey.to_string()],
-                            },
-                            {
-                                "encoding": "base64",
-                                "addresses": [],
-                            },
-                        ],
-                        "postExecutionAccountsConfigs": [
-                            {
-                                "encoding": "base64",
-                                "addresses": [],
-                            },
-                            {
-                                "encoding": "base64",
-                                "addresses": [leader_pubkey.to_string()],
-                            },
-                        ],
-                    },
+        // Spelled out as JSON to pin the request's wire names.
+        let config = |replace_recent_blockhash: bool| {
+            let leader = [leader_pubkey.to_string()];
+            json!({
+                "skipSigVerify": true,
+                "replaceRecentBlockhash": replace_recent_blockhash,
+                "simulationBank": {"slot": bank.slot()},
+                "preExecutionAccountsConfigs": [
+                    {"encoding": "base64", "addresses": leader},
+                    {"encoding": "base64", "addresses": []},
                 ],
-            });
-
-            let response = rpc
-                .io
-                .handle_request_sync(&request.to_string(), rpc.meta.clone())
-                .expect("response");
-            serde_json::from_str::<Response>(&response).expect("actual_response deserialization")
+                "postExecutionAccountsConfigs": [
+                    {"encoding": "base64", "addresses": []},
+                    {"encoding": "base64", "addresses": leader},
+                ],
+            })
         };
+        let encoded_transactions = vec![encoded_mev_tx, encoded_tip_tx];
 
-        let expected_response = serde_json::from_value::<Response>(expected_response_json.clone())
-            .expect("expected_response deserialization");
-        assert_eq!(expected_response, simulate(false));
+        assert_eq!(
+            serde_json::from_value::<Output>(expected_response.clone()).unwrap(),
+            simulate(&rpc, encoded_transactions.clone(), config(false)),
+        );
 
-        let mut expected_response = expected_response_json;
         let replacement_blockhash = json!({
             "blockhash": expected_replacement_blockhash.to_string(),
             "lastValidBlockHeight": expected_last_valid_block_height,
@@ -692,8 +659,9 @@ mod tests {
             replacement_blockhash.clone();
         expected_response["result"]["value"]["transactionResults"][1]["replacementBlockhash"] =
             replacement_blockhash;
-        let expected_response = serde_json::from_value::<Response>(expected_response)
-            .expect("expected_response deserialization");
-        assert_eq!(expected_response, simulate(true));
+        assert_eq!(
+            serde_json::from_value::<Output>(expected_response).unwrap(),
+            simulate(&rpc, encoded_transactions, config(true)),
+        );
     }
 }

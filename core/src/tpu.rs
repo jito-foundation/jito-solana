@@ -53,12 +53,10 @@ use {
         quic::{SpawnServerResult, SwQosQuicStreamerConfig, spawn_stake_weighted_qos_server},
         streamer::StakedNodes,
     },
-    solana_turbine::{
-        ShredReceiverAddresses, XdpSender as TurbineXdpSender, broadcast_stage::BroadcastStage,
-    },
+    solana_turbine::{XdpSender as TurbineXdpSender, broadcast_stage::BroadcastStage},
     std::{
         collections::{HashMap, HashSet},
-        net::{Ipv4Addr, SocketAddr, UdpSocket},
+        net::{Ipv4Addr, UdpSocket},
         num::NonZeroUsize,
         path::PathBuf,
         sync::{
@@ -149,10 +147,7 @@ impl Tpu {
         block_engine_config: Arc<ArcSwap<BlockEngineConfig>>,
         relayer_config: Arc<ArcSwap<RelayerConfig>>,
         tip_manager_config: TipManagerConfig,
-        shredstream_receiver_address: Arc<ArcSwap<Option<SocketAddr>>>,
-        shred_receiver_addresses: Arc<ArcSwap<ShredReceiverAddresses>>,
-        bam_shred_receiver_addresses: Arc<ArcSwap<ShredReceiverAddresses>>,
-        multicast_receiver_address: Arc<ArcSwap<Option<SocketAddr>>>,
+        shred_receivers: solana_turbine::ShredReceivers,
         bam_url: Arc<ArcSwap<Option<String>>>,
     ) -> Self {
         let TpuSockets {
@@ -257,13 +252,11 @@ impl Tpu {
             Some(scheduler_priority_floor.clone()),
         );
 
-        let sigverify_threadpool = Arc::new(
-            rayon::ThreadPoolBuilder::new()
-                .num_threads(tpu_sigverify_threads.get())
-                .thread_name(|i| format!("solBndlSigV{i:02}"))
-                .build()
-                .expect("new rayon threadpool"),
-        );
+        let sigverify_threadpool = rayon::ThreadPoolBuilder::new()
+            .num_threads(tpu_sigverify_threads.get())
+            .thread_name(|i| format!("solBndlSigV{i:02}"))
+            .build()
+            .expect("new rayon threadpool");
 
         // Shared config; the default pubkey disables cranking until Block Engine or BAM publishes.
         let block_builder_fee_info =
@@ -280,12 +273,12 @@ impl Tpu {
             transaction_sender.clone(),
             exit.clone(),
             &block_builder_fee_info,
-            shredstream_receiver_address.clone(),
+            shred_receivers.shredstream.clone(),
             bam_enabled.clone(),
         );
         let (verified_bundle_sender, verified_bundle_receiver) = bounded(1024);
         let bundle_sigverify_stage = BundleSigverifyStage::new(
-            sigverify_threadpool.clone(),
+            sigverify_threadpool,
             unverified_bundle_receiver,
             verified_bundle_sender,
             exit.clone(),
@@ -299,7 +292,6 @@ impl Tpu {
             tpu_packet_sender,
             exit.clone(),
             bam_enabled.clone(),
-            cluster_info.my_contact_info().clone(),
             bam_tpu_info.clone(),
         );
 
@@ -331,7 +323,7 @@ impl Tpu {
             block_builder_fee_info: block_builder_fee_info.clone(),
             bam_node_pubkey: Arc::new(ArcSwap::from_pointee(Pubkey::default())),
             bam_tpu_info,
-            bam_shred_receiver_addresses: bam_shred_receiver_addresses.clone(),
+            bam_shred_receiver_addresses: shred_receivers.bam.clone(),
         };
         // Scheduler bindings are immutable for the lifetime of the TPU. Exclude the BAM runtime
         // structurally so changing the shared URL cannot activate BAM in external-scheduler mode.
@@ -443,10 +435,7 @@ impl Tpu {
             shred_version,
             turbine_xdp_sender,
             votor_event_sender,
-            shredstream_receiver_address,
-            shred_receiver_addresses,
-            bam_shred_receiver_addresses,
-            multicast_receiver_address,
+            shred_receivers,
         );
 
         let mut key_notifiers = key_notifiers.write().unwrap();

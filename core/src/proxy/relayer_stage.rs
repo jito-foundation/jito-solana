@@ -10,11 +10,10 @@
 
 use {
     crate::{
-        proto_packet_to_packet,
         proxy::{
-            HeartbeatEvent, ProxyError,
-            auth::{AuthInterceptor, AuthRefreshState, auth_client_from_endpoint},
-            call_with_timeout,
+            CONNECTION_BACKOFF, CONNECTION_TIMEOUT, HeartbeatEvent, METRICS_TICK, ProxyError,
+            auth::auth_client_from_endpoint, call_with_timeout, proto_packets_to_batch,
+            report_proxy_error, spawn_runtime_thread,
         },
         tonic_endpoint,
     },
@@ -22,27 +21,19 @@ use {
     crossbeam_channel::Sender,
     jito_protos::proto::relayer::{self, relayer_client::RelayerClient},
     solana_gossip::cluster_info::ClusterInfo,
-    solana_perf::packet::{BytesPacket, PacketBatch},
+    solana_perf::packet::PacketBatch,
     std::{
         net::{IpAddr, Ipv4Addr, SocketAddr},
-        ops::AddAssign,
         sync::{
             Arc,
             atomic::{AtomicBool, Ordering},
         },
-        thread::{self, Builder, JoinHandle},
+        thread::{self, JoinHandle},
         time::{Duration, Instant},
     },
     tokio::time::{interval, sleep, timeout},
-    tonic::{
-        Streaming,
-        codegen::InterceptedService,
-        transport::{Channel, Endpoint},
-    },
+    tonic::transport::Endpoint,
 };
-
-const CONNECTION_TIMEOUT: Duration = Duration::from_secs(10);
-const CONNECTION_BACKOFF: Duration = Duration::from_secs(5);
 
 #[derive(Default)]
 struct RelayerStageStats {
@@ -88,29 +79,10 @@ impl RelayerStage {
         packet_tx: agave_wake_channel::Sender<PacketBatch>,
         exit: Arc<AtomicBool>,
     ) -> Self {
-        let thread = Builder::new()
-            .name("relayer-stage".to_string())
-            .spawn(move || {
-                // Stream handling runs in `block_on` on this thread. The workers only drive gRPC
-                // connections, so two are enough.
-                let rt = tokio::runtime::Builder::new_multi_thread()
-                    .worker_threads(2)
-                    .thread_name("solRelayerRt")
-                    .enable_all()
-                    .build()
-                    .unwrap();
-
-                rt.block_on(Self::start(
-                    relayer_config,
-                    cluster_info,
-                    heartbeat_tx,
-                    packet_tx,
-                    exit,
-                ));
-            })
-            .unwrap();
-
-        Self { t_hdl: thread }
+        let t_hdl = spawn_runtime_thread("relayer-stage", "solRelayerRt", move || {
+            Self::start(relayer_config, cluster_info, heartbeat_tx, packet_tx, exit)
+        });
+        Self { t_hdl }
     }
 
     pub fn join(self) -> thread::Result<()> {
@@ -140,22 +112,7 @@ impl RelayerStage {
             )
             .await
             {
-                match e {
-                    // Hot spares hit this on every retry, so it is logged, not reported.
-                    ProxyError::AuthenticationPermissionDenied => {
-                        warn!(
-                            "relayer permission denied. not on leader schedule. ignore if \
-                             hot-spare."
-                        )
-                    }
-                    e => {
-                        datapoint_warn!(
-                            "relayer_stage-proxy_error",
-                            ("count", 1, i64),
-                            ("error", e.to_string(), String),
-                        );
-                    }
-                }
+                report_proxy_error(e, "relayer", "relayer_stage-proxy_error");
                 sleep(CONNECTION_BACKOFF).await;
             }
         }
@@ -174,9 +131,8 @@ impl RelayerStage {
         let backend_endpoint = Self::get_endpoint(&local_relayer_config.relayer_url)?;
 
         debug!("connecting to auth: {}", local_relayer_config.relayer_url);
-        let auth_refresh_state =
-            auth_client_from_endpoint(&backend_endpoint, &CONNECTION_TIMEOUT, keypair.as_ref())
-                .await?;
+        let mut auth_refresh_state =
+            auth_client_from_endpoint(&backend_endpoint, keypair.as_ref()).await?;
 
         datapoint_info!(
             "relayer_stage-tokens_generated",
@@ -191,33 +147,9 @@ impl RelayerStage {
             .await
             .map_err(|_| ProxyError::RelayerConnectionTimeout)?
             .map_err(|err| ProxyError::RelayerConnectionError(crate::proxy::error_chain(&err)))?;
-        let relayer_client =
+        let mut client =
             RelayerClient::with_interceptor(relayer_channel, auth_refresh_state.interceptor());
 
-        Self::start_consuming_relayer_packets(
-            relayer_client,
-            heartbeat_tx,
-            packet_tx,
-            local_relayer_config,
-            global_relayer_config,
-            exit,
-            auth_refresh_state,
-            cluster_info,
-        )
-        .await
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    async fn start_consuming_relayer_packets(
-        mut client: RelayerClient<InterceptedService<Channel, AuthInterceptor>>,
-        heartbeat_tx: &Sender<HeartbeatEvent>,
-        packet_tx: &agave_wake_channel::Sender<PacketBatch>,
-        local_config: &RelayerConfig, // local copy of config with current connections
-        global_config: &Arc<ArcSwap<RelayerConfig>>, // guarded reference for detecting run-time updates
-        exit: &Arc<AtomicBool>,
-        auth_refresh_state: AuthRefreshState,
-        cluster_info: &Arc<ClusterInfo>,
-    ) -> crate::proxy::Result<()> {
         let heartbeat_event: HeartbeatEvent = {
             let tpu_config = call_with_timeout(
                 "relayer_get_tpu_configs",
@@ -241,46 +173,18 @@ impl RelayerStage {
             (tpu_socket, tpu_forward_socket)
         };
 
-        let packet_stream = call_with_timeout(
+        let mut packet_stream = call_with_timeout(
             "relayer_subscribe_packets",
             CONNECTION_TIMEOUT,
             client.subscribe_packets(relayer::SubscribePacketsRequest {}),
         )
         .await?;
 
-        Self::consume_packet_stream(
-            heartbeat_event,
-            heartbeat_tx,
-            packet_stream,
-            packet_tx,
-            local_config,
-            global_config,
-            exit,
-            auth_refresh_state,
-            cluster_info,
-        )
-        .await
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    async fn consume_packet_stream(
-        heartbeat_event: HeartbeatEvent,
-        heartbeat_tx: &Sender<HeartbeatEvent>,
-        mut packet_stream: Streaming<relayer::SubscribePacketsResponse>,
-        packet_tx: &agave_wake_channel::Sender<PacketBatch>,
-        local_config: &RelayerConfig, // local copy of config with current connections
-        global_config: &Arc<ArcSwap<RelayerConfig>>, // guarded reference for detecting run-time updates
-        exit: &Arc<AtomicBool>,
-        mut auth_refresh_state: AuthRefreshState,
-        cluster_info: &Arc<ClusterInfo>,
-    ) -> crate::proxy::Result<()> {
-        const METRICS_TICK: Duration = Duration::from_secs(1);
-        let refresh_within_s: u64 = METRICS_TICK.as_secs().saturating_mul(3).saturating_div(2);
-
         let mut relayer_stats = RelayerStageStats::default();
         let mut metrics_and_auth_tick = interval(METRICS_TICK);
 
-        let mut heartbeat_check_interval = interval(local_config.expected_heartbeat_interval);
+        let mut heartbeat_check_interval =
+            interval(local_relayer_config.expected_heartbeat_interval);
         let mut last_heartbeat_ts = Instant::now();
 
         info!("connected to packet stream");
@@ -294,7 +198,7 @@ impl RelayerStage {
                     Self::handle_relayer_packets(resp, heartbeat_event, heartbeat_tx, &mut last_heartbeat_ts, packet_tx, &mut relayer_stats)?;
                 }
                 _ = heartbeat_check_interval.tick() => {
-                    if last_heartbeat_ts.elapsed() > local_config.oldest_allowed_heartbeat {
+                    if last_heartbeat_ts.elapsed() > local_relayer_config.oldest_allowed_heartbeat {
                         return Err(ProxyError::HeartbeatExpired);
                     }
                 }
@@ -303,25 +207,24 @@ impl RelayerStage {
 
                     auth_refresh_state.validate_identity(cluster_info.id())?;
 
-                    if global_config.load().as_ref() != local_config {
+                    if global_relayer_config.load().as_ref() != local_relayer_config {
                         return Err(ProxyError::RelayerConfigChanged);
                     }
 
-                    let (access_token_refreshed, refresh_token_refreshed) = auth_refresh_state
-                        .maybe_refresh(cluster_info, &CONNECTION_TIMEOUT, refresh_within_s)
-                        .await?;
+                    let (access_token_refreshed, refresh_token_refreshed) =
+                        auth_refresh_state.maybe_refresh(cluster_info).await?;
 
                     if access_token_refreshed {
                         datapoint_info!(
                             "relayer_stage-refresh_access_token",
-                            ("url", &local_config.relayer_url, String),
+                            ("url", &local_relayer_config.relayer_url, String),
                             ("count", 1, i64),
                         );
                     }
                     if refresh_token_refreshed {
                         datapoint_info!(
                             "relayer_stage-tokens_generated",
-                            ("url", &local_config.relayer_url, String),
+                            ("url", &local_relayer_config.relayer_url, String),
                             ("count", 1, i64),
                         );
                     }
@@ -340,33 +243,22 @@ impl RelayerStage {
         relayer_stats: &mut RelayerStageStats,
     ) -> crate::proxy::Result<()> {
         match subscribe_packets_resp.msg {
-            None => {
-                relayer_stats.num_empty_messages.add_assign(1);
-            }
+            None => relayer_stats.num_empty_messages += 1,
             Some(relayer::subscribe_packets_response::Msg::Batch(proto_batch)) => {
                 if proto_batch.packets.is_empty() {
-                    relayer_stats.num_empty_messages.add_assign(1);
+                    relayer_stats.num_empty_messages += 1;
                     return Ok(());
                 }
 
-                let packet_batch = PacketBatch::from(
-                    proto_batch
-                        .packets
-                        .into_iter()
-                        .map(proto_packet_to_packet)
-                        .collect::<Vec<BytesPacket>>(),
-                );
-
-                relayer_stats
-                    .num_packets
-                    .add_assign(packet_batch.len() as u64);
+                let packet_batch = proto_packets_to_batch(proto_batch.packets);
+                relayer_stats.num_packets += packet_batch.len() as u64;
 
                 packet_tx
                     .send(packet_batch)
                     .map_err(|_| ProxyError::PacketForwardError)?;
             }
             Some(relayer::subscribe_packets_response::Msg::Heartbeat(_)) => {
-                relayer_stats.num_heartbeats.add_assign(1);
+                relayer_stats.num_heartbeats += 1;
 
                 *last_heartbeat_ts = Instant::now();
                 heartbeat_tx

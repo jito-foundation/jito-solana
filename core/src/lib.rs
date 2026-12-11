@@ -84,21 +84,11 @@ pub fn proto_packet_to_packet(p: jito_protos::proto::packet::Packet) -> BytesPac
         packet.meta_mut().addr = meta.addr.parse().unwrap_or(UNKNOWN_IP);
         packet.meta_mut().port = meta.port as u16;
         if let Some(flags) = meta.flags {
-            if flags.simple_vote_tx {
-                packet.meta_mut().flags.insert(PacketFlags::SIMPLE_VOTE_TX);
-            }
-            if flags.forwarded {
-                packet.meta_mut().flags.insert(PacketFlags::FORWARDED);
-            }
-            if flags.repair {
-                packet.meta_mut().flags.insert(PacketFlags::REPAIR);
-            }
-            if flags.from_staked_node {
-                packet
-                    .meta_mut()
-                    .flags
-                    .insert(PacketFlags::FROM_STAKED_NODE);
-            }
+            let packet_flags = &mut packet.meta_mut().flags;
+            packet_flags.set(PacketFlags::SIMPLE_VOTE_TX, flags.simple_vote_tx);
+            packet_flags.set(PacketFlags::FORWARDED, flags.forwarded);
+            packet_flags.set(PacketFlags::REPAIR, flags.repair);
+            packet_flags.set(PacketFlags::FROM_STAKED_NODE, flags.from_staked_node);
         }
     }
     packet
@@ -109,41 +99,27 @@ mod proto_packet_to_packet_tests {
     use {
         super::*,
         jito_protos::proto::packet::{Meta as ProtoMeta, Packet as ProtoPacket},
+        test_case::test_case,
     };
 
-    fn proto_with_len(len: usize) -> ProtoPacket {
-        ProtoPacket {
+    // Row 1 is bigger than the old PACKET_DATA_SIZE (1232) but within the txv1 max (4096).
+    #[test_case(2000, 2000, false ; "txv1_sized_packet_is_not_truncated")]
+    #[test_case(10_000, 10_000, true ; "packet_over_txv1_max_is_discarded")]
+    #[test_case(1000, 1001, true ; "packet_with_meta_size_larger_than_data_is_discarded")]
+    fn test_proto_packet_to_packet(len: usize, size: u64, discard: bool) {
+        let packet = proto_packet_to_packet(ProtoPacket {
             data: vec![7u8; len].into(),
             meta: Some(ProtoMeta {
-                size: len as u64,
+                size,
                 addr: "0.0.0.0".to_string(),
                 port: 0,
                 flags: None,
                 sender_stake: 0,
             }),
+        });
+        assert_eq!(packet.meta().discard(), discard);
+        if !discard {
+            assert_eq!(packet.data(..).unwrap().len(), len);
         }
-    }
-
-    #[test]
-    fn txv1_sized_packet_is_not_truncated() {
-        // 2000 bytes: bigger than the old PACKET_DATA_SIZE (1232), within txv1 max (4096)
-        let packet = proto_packet_to_packet(proto_with_len(2000));
-        assert_eq!(packet.data(..).unwrap().len(), 2000);
-    }
-
-    #[test]
-    fn packet_over_txv1_max_is_discarded() {
-        let packet = proto_packet_to_packet(proto_with_len(10_000));
-        assert!(packet.meta().discard());
-    }
-
-    #[test]
-    fn packet_with_meta_size_larger_than_data_is_discarded() {
-        let mut proto = proto_with_len(1000);
-        proto.meta.as_mut().unwrap().size = 1001;
-
-        let packet = proto_packet_to_packet(proto);
-
-        assert!(packet.meta().discard());
     }
 }

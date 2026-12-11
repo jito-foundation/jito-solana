@@ -69,7 +69,7 @@ pub(crate) struct EpochBoundaryStakes {
 }
 
 #[derive(Default, Debug)]
-pub struct StakesCache(RwLock<Stakes<StakeAccount>>);
+pub(crate) struct StakesCache(RwLock<Stakes<StakeAccount>>);
 
 impl StakesCache {
     pub(crate) fn new(stakes: Stakes<StakeAccount>) -> Self {
@@ -204,7 +204,7 @@ pub struct Stakes<T: Clone> {
     vote_accounts: VoteAccounts,
 
     /// stake_delegations
-    pub stake_delegations: ImblHashMap<Pubkey, T>,
+    stake_delegations: ImblHashMap<Pubkey, T>,
 
     /// current effective stake delegated to each vote account pubkey
     delegated_stakes: DelegatedStakes,

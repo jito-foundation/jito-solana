@@ -14,6 +14,19 @@ impl Bank {
         Vec<KeyedAccountSharedData>, /* post-accounts; results are stored in the simulation result, but there's no requirement for the tx being present*/
     )> {
         let mut simulation_results = Vec::with_capacity(transactions.len());
+        let load_accounts = |overrides: &AccountOverrides, pubkeys: &Vec<Pubkey>| {
+            pubkeys
+                .iter()
+                .map(|pubkey| {
+                    let account = overrides
+                        .get(pubkey)
+                        .cloned()
+                        .or_else(|| self.get_account_shared_data(pubkey))
+                        .unwrap_or_default();
+                    (*pubkey, account)
+                })
+                .collect::<Vec<_>>()
+        };
 
         let mut account_overrides = AccountOverrides::default();
         let mut program_cache_for_tx_batch = ProgramCacheForTxBatch::new(self.slot);
@@ -35,19 +48,9 @@ impl Bank {
         for (transaction, pre_accounts, post_accounts) in
             izip!(transactions, pre_accounts, post_accounts)
         {
-            let mut accounts_pre_loaded = Vec::with_capacity(pre_accounts.len());
-
             // fill out the pre-accounts from the account overrides or bank
             // shouldn't need to hit the bank unless pre_account isn't in transaction keys
-            for pubkey in pre_accounts {
-                if let Some(account) = account_overrides.get(pubkey) {
-                    accounts_pre_loaded.push((*pubkey, account.clone()));
-                } else if let Some(account_shared_data) = self.get_account_shared_data(pubkey) {
-                    accounts_pre_loaded.push((*pubkey, account_shared_data));
-                } else {
-                    accounts_pre_loaded.push((*pubkey, AccountSharedData::default()));
-                }
-            }
+            let accounts_pre_loaded = load_accounts(&account_overrides, pre_accounts);
 
             let number_of_accounts = transaction.account_keys().len();
 
@@ -57,29 +60,32 @@ impl Bank {
                 processing_results,
                 balance_collector,
                 ..
-            } = self.load_and_execute_transactions_with_program_cache(
-                &batch,
-                MAX_PROCESSING_AGE - MAX_TRANSACTION_FORWARDING_DELAY,
-                &mut ExecuteTimings::default(),
-                &mut TransactionErrorMetrics::default(),
-                TransactionProcessingConfig {
-                    account_overrides: Some(&account_overrides),
-                    log_messages_bytes_limit,
-                    limit_to_load_programs: true,
-                    recording_config: ExecutionRecordingConfig {
-                        enable_cpi_recording: false,
-                        enable_log_recording: true,
-                        enable_return_data_recording: true,
-                        enable_transaction_balance_recording: true,
+            } = match self.try_enter_transaction_execution() {
+                Some(_execution_guard) => self.do_load_and_execute_transactions(
+                    &batch,
+                    MAX_PROCESSING_AGE - MAX_TRANSACTION_FORWARDING_DELAY,
+                    &mut ExecuteTimings::default(),
+                    &mut TransactionErrorMetrics::default(),
+                    TransactionProcessingConfig {
+                        account_overrides: Some(&account_overrides),
+                        log_messages_bytes_limit,
+                        limit_to_load_programs: true,
+                        recording_config: ExecutionRecordingConfig {
+                            enable_cpi_recording: false,
+                            enable_log_recording: true,
+                            enable_return_data_recording: true,
+                            enable_transaction_balance_recording: true,
+                        },
+                        drop_on_failure: true,
+                        all_or_nothing: true,
+                        strict_nonce_size_check: true,
+                        drop_noop_transactions: true,
+                        drop_bail_out_transactions: true,
                     },
-                    drop_on_failure: true,
-                    all_or_nothing: true,
-                    strict_nonce_size_check: true,
-                    drop_noop_transactions: true,
-                    drop_bail_out_transactions: true,
-                },
-                &mut program_cache_for_tx_batch,
-            );
+                    Some(&mut program_cache_for_tx_batch),
+                ),
+                None => Self::cancelled_load_and_execute_tx_batch(&batch),
+            };
 
             // Later transactions read these overrides, so write them before the result is consumed.
             match processing_results.last() {
@@ -98,16 +104,7 @@ impl Bank {
             let simulation_result =
                 Self::simulation_result(processing_results, balance_collector, number_of_accounts);
 
-            let mut accounts_post_loaded = Vec::with_capacity(post_accounts.len());
-            for pubkey in post_accounts {
-                if let Some(account) = account_overrides.get(pubkey) {
-                    accounts_post_loaded.push((*pubkey, account.clone()));
-                } else if let Some(account_shared_data) = self.get_account_shared_data(pubkey) {
-                    accounts_post_loaded.push((*pubkey, account_shared_data));
-                } else {
-                    accounts_post_loaded.push((*pubkey, AccountSharedData::default()));
-                }
-            }
+            let accounts_post_loaded = load_accounts(&account_overrides, post_accounts);
 
             let is_execution_result_err = simulation_result.result.is_err();
             simulation_results.push((accounts_pre_loaded, simulation_result, accounts_post_loaded));
