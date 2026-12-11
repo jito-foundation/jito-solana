@@ -550,10 +550,6 @@ impl BundleStage {
         cluster_info: &Arc<ClusterInfo>,
         consume_worker_metrics: &ConsumeWorkerMetrics,
     ) {
-        const BUNDLE_WINDOW_SIZE: NonZeroUsize = NonZeroUsize::new(10).unwrap();
-
-        let mut bundles = VecDeque::with_capacity(BUNDLE_WINDOW_SIZE.get());
-
         if *tip_upkeep_failed_bank_id == Some(bank.bank_id()) {
             return;
         }
@@ -594,6 +590,9 @@ impl BundleStage {
                 }
             }
         }
+
+        const BUNDLE_WINDOW_SIZE: NonZeroUsize = NonZeroUsize::new(10).unwrap();
+        let mut bundles = VecDeque::with_capacity(BUNDLE_WINDOW_SIZE.get());
 
         // This loop shall:
         // - Pop a bundle from the bundle storage
