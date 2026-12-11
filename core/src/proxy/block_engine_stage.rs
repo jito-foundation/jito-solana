@@ -9,11 +9,10 @@ use {
         bam_dependencies::BamConnectionState,
         banking_channels::BankingPacketSender,
         packet_bundle::PacketBundle,
-        proto_packet_to_packet,
         proxy::{
-            ProxyError,
-            auth::{AuthInterceptor, AuthRefreshState, auth_client_from_endpoint},
-            call_with_timeout,
+            CONNECTION_BACKOFF, CONNECTION_TIMEOUT, METRICS_TICK, ProxyError,
+            auth::{AuthInterceptor, auth_client_from_endpoint},
+            call_with_timeout, proto_packets_to_batch, report_proxy_error, spawn_runtime_thread,
         },
         tonic_endpoint,
     },
@@ -26,34 +25,25 @@ use {
         block_engine_validator_client::BlockEngineValidatorClient,
     },
     solana_gossip::cluster_info::ClusterInfo,
-    solana_perf::packet::{BytesPacket, PacketBatch},
+    solana_perf::packet::PacketBatch,
     solana_pubkey::Pubkey,
     std::{
-        collections::hash_map::Entry,
         net::{SocketAddr, ToSocketAddrs},
-        ops::AddAssign,
         str::FromStr,
         sync::{
             Arc,
             atomic::{AtomicBool, AtomicU8, Ordering},
         },
-        thread::{self, Builder, JoinHandle},
+        thread::{self, JoinHandle},
         time::{Duration, Instant},
     },
     thiserror::Error,
-    tokio::{
-        task,
-        time::{interval, sleep, timeout},
-    },
+    tokio::time::{interval, sleep, timeout},
     tonic::{
-        Streaming,
         codegen::InterceptedService,
         transport::{Channel, Endpoint},
     },
 };
-
-const CONNECTION_TIMEOUT: Duration = Duration::from_secs(10);
-const CONNECTION_BACKOFF: Duration = Duration::from_secs(5);
 
 #[derive(Default)]
 struct BlockEngineStageStats {
@@ -100,6 +90,20 @@ pub struct BlockEngineConfig {
 pub struct BlockEngineStage {
     t_hdl: JoinHandle<()>,
 }
+
+/// The stage task's handles, set once in `new`.
+struct StageContext {
+    block_engine_config: Arc<ArcSwap<BlockEngineConfig>>,
+    cluster_info: Arc<ClusterInfo>,
+    bundle_tx: Sender<Vec<PacketBundle>>,
+    packet_tx: agave_wake_channel::Sender<PacketBatch>,
+    banking_packet_sender: BankingPacketSender,
+    exit: Arc<AtomicBool>,
+    block_builder_fee_info: Arc<ArcSwap<BlockBuilderFeeInfo>>,
+    shredstream_receiver_address: Arc<ArcSwap<Option<SocketAddr>>>,
+    bam_enabled: Arc<AtomicU8>,
+}
+
 #[derive(Error, Debug)]
 enum ProbeError {
     #[error(transparent)]
@@ -131,110 +135,53 @@ impl BlockEngineStage {
         shredstream_receiver_address: Arc<ArcSwap<Option<SocketAddr>>>,
         bam_enabled: Arc<AtomicU8>,
     ) -> Self {
-        let block_builder_fee_info = block_builder_fee_info.clone();
-
-        let thread = Builder::new()
-            .name("block-engine-stage".to_string())
-            .spawn(move || {
-                // Stream handling runs in `block_on` on this thread. The workers only drive gRPC
-                // connections and the endpoint RTT probes, so two are enough.
-                let rt = tokio::runtime::Builder::new_multi_thread()
-                    .worker_threads(2)
-                    .thread_name("solBlockEngRt")
-                    .enable_all()
-                    .build()
-                    .unwrap();
-                rt.block_on(Self::start(
-                    block_engine_config,
-                    cluster_info,
-                    bundle_tx,
-                    packet_tx,
-                    banking_packet_sender,
-                    exit,
-                    block_builder_fee_info,
-                    shredstream_receiver_address,
-                    bam_enabled,
-                ));
-            })
-            .unwrap();
-
-        Self { t_hdl: thread }
+        let ctx = StageContext {
+            block_engine_config,
+            cluster_info,
+            bundle_tx,
+            packet_tx,
+            banking_packet_sender,
+            exit,
+            block_builder_fee_info: block_builder_fee_info.clone(),
+            shredstream_receiver_address,
+            bam_enabled,
+        };
+        let t_hdl = spawn_runtime_thread("block-engine-stage", "solBlockEngRt", move || {
+            Self::start(ctx)
+        });
+        Self { t_hdl }
     }
 
     pub fn join(self) -> thread::Result<()> {
         self.t_hdl.join()
     }
 
-    #[allow(clippy::too_many_arguments)]
-    async fn start(
-        block_engine_config: Arc<ArcSwap<BlockEngineConfig>>,
-        cluster_info: Arc<ClusterInfo>,
-        bundle_tx: Sender<Vec<PacketBundle>>,
-        packet_tx: agave_wake_channel::Sender<PacketBatch>,
-        banking_packet_sender: BankingPacketSender,
-        exit: Arc<AtomicBool>,
-        block_builder_fee_info: Arc<ArcSwap<BlockBuilderFeeInfo>>,
-        shredstream_receiver_address: Arc<ArcSwap<Option<SocketAddr>>>,
-        bam_enabled: Arc<AtomicU8>,
-    ) {
-        while !exit.load(Ordering::Relaxed) {
+    async fn start(ctx: StageContext) {
+        while !ctx.exit.load(Ordering::Relaxed) {
             // Wait until a valid config is supplied (either initially or by admin rpc)
             // Use if!/else here to avoid extra CONNECTION_BACKOFF wait on successful termination
-            let local_block_engine_config = block_engine_config.load();
+            let local_block_engine_config = ctx.block_engine_config.load();
             if !Self::is_valid_block_engine_config(&local_block_engine_config) {
-                shredstream_receiver_address.store(Arc::new(None));
+                ctx.shredstream_receiver_address.store(Arc::new(None));
                 sleep(CONNECTION_BACKOFF).await;
                 continue;
             }
 
-            if let Err(e) = Self::connect_auth_and_stream_maybe_autoconfig(
-                &block_engine_config,
-                &cluster_info,
-                &bundle_tx,
-                &packet_tx,
-                &banking_packet_sender,
-                &exit,
-                &block_builder_fee_info,
-                &shredstream_receiver_address,
-                &local_block_engine_config,
-                &bam_enabled,
-            )
-            .await
+            if let Err(e) =
+                Self::connect_auth_and_stream_maybe_autoconfig(&ctx, &local_block_engine_config)
+                    .await
             {
-                match e {
-                    // Hot spares hit this on every retry, so it is logged, not reported.
-                    ProxyError::AuthenticationPermissionDenied => warn!(
-                        "block engine permission denied. not on leader schedule. ignore if \
-                         hot-spare."
-                    ),
-                    ProxyError::BamEnabled => {}
-                    e => {
-                        datapoint_warn!(
-                            "block_engine_stage-proxy_error",
-                            ("count", 1, i64),
-                            ("error", e.to_string(), String),
-                        );
-                    }
-                }
+                report_proxy_error(e, "block engine", "block_engine_stage-proxy_error");
                 sleep(CONNECTION_BACKOFF).await;
             }
         }
     }
 
-    #[allow(clippy::too_many_arguments)]
     async fn connect_auth_and_stream_maybe_autoconfig(
-        block_engine_config: &Arc<ArcSwap<BlockEngineConfig>>,
-        cluster_info: &Arc<ClusterInfo>,
-        bundle_tx: &Sender<Vec<PacketBundle>>,
-        packet_tx: &agave_wake_channel::Sender<PacketBatch>,
-        banking_packet_sender: &BankingPacketSender,
-        exit: &Arc<AtomicBool>,
-        block_builder_fee_info: &Arc<ArcSwap<BlockBuilderFeeInfo>>,
-        shredstream_receiver_address: &Arc<ArcSwap<Option<SocketAddr>>>,
+        ctx: &StageContext,
         local_block_engine_config: &BlockEngineConfig,
-        bam_enabled: &Arc<AtomicU8>,
     ) -> crate::proxy::Result<()> {
-        if bam_enabled.load(Ordering::Acquire) > BamConnectionState::Connecting as u8 {
+        if ctx.bam_enabled.load(Ordering::Acquire) > BamConnectionState::Connecting as u8 {
             tokio::time::sleep(Duration::from_millis(1000)).await;
             return Ok(());
         }
@@ -247,29 +194,21 @@ impl BlockEngineStage {
                 ("count", 1, i64),
             );
             return Self::connect_auth_and_stream_autoconfig(
+                ctx,
                 endpoint,
                 local_block_engine_config,
-                block_engine_config,
-                cluster_info,
-                bundle_tx,
-                packet_tx,
-                banking_packet_sender,
-                exit,
-                block_builder_fee_info,
-                shredstream_receiver_address,
-                bam_enabled,
             )
             .await
-            .map_err(|err| Self::map_bam_enabled(bam_enabled, err));
+            .map_err(|err| Self::map_bam_enabled(&ctx.bam_enabled, err));
         }
 
         let Some(global) = Self::get_block_engine_endpoints(&endpoint)
             .await
-            .map_err(|err| Self::map_bam_enabled(bam_enabled, err))?
+            .map_err(|err| Self::map_bam_enabled(&ctx.bam_enabled, err))?
             .global_endpoint
         else {
             return Err(Self::map_bam_enabled(
-                bam_enabled,
+                &ctx.bam_enabled,
                 ProxyError::BlockEngineEndpointError(
                     "Block engine configuration failed: no global endpoint found".to_owned(),
                 ),
@@ -284,47 +223,22 @@ impl BlockEngineStage {
             ("count", 1, i64),
         );
         Self::connect_auth_and_stream(
+            ctx,
             &backend_endpoint,
             local_block_engine_config,
-            block_engine_config,
-            cluster_info,
-            bundle_tx,
-            packet_tx,
-            banking_packet_sender,
-            exit,
-            block_builder_fee_info,
-            shredstream_receiver_address,
             Self::resolve_shredstream_receiver_address(&global.shredstream_receiver_address),
-            bam_enabled,
         )
         .await
-        .map_err(|err| Self::map_bam_enabled(bam_enabled, err))
-        .inspect(|_| {
-            datapoint_info!(
-                "block_engine_stage-connect",
-                "type" => "closed_connection",
-                ("url", backend_endpoint.uri().to_string(), String),
-                ("count", 1, i64),
-            )
-        })
+        .map_err(|err| Self::map_bam_enabled(&ctx.bam_enabled, err))
     }
 
-    #[allow(clippy::too_many_arguments)]
     async fn connect_auth_and_stream_autoconfig(
+        ctx: &StageContext,
         endpoint: Endpoint,
         local_block_engine_config: &BlockEngineConfig,
-        global_block_engine_config: &Arc<ArcSwap<BlockEngineConfig>>,
-        cluster_info: &Arc<ClusterInfo>,
-        bundle_tx: &Sender<Vec<PacketBundle>>,
-        packet_tx: &agave_wake_channel::Sender<PacketBatch>,
-        banking_packet_sender: &BankingPacketSender,
-        exit: &Arc<AtomicBool>,
-        block_builder_fee_info: &Arc<ArcSwap<BlockBuilderFeeInfo>>,
-        shredstream_receiver_address: &Arc<ArcSwap<Option<SocketAddr>>>,
-        bam_enabled: &Arc<AtomicU8>,
     ) -> crate::proxy::Result<()> {
         let endpoints = Self::get_block_engine_endpoints(&endpoint).await?;
-        let candidates = Self::probe_and_rank_endpoints(&endpoints.regioned_endpoints).await;
+        let candidates = Self::probe_and_rank_endpoints(endpoints.regioned_endpoints).await;
         let candidates = if candidates.is_empty() {
             let Some(global) = endpoints.global_endpoint else {
                 return Err(ProxyError::BlockEngineEndpointError(
@@ -358,44 +272,26 @@ impl BlockEngineStage {
             );
             let connect_start = Instant::now();
             match Self::connect_auth_and_stream(
+                ctx,
                 &backend_endpoint,
                 local_block_engine_config,
-                global_block_engine_config,
-                cluster_info,
-                bundle_tx,
-                packet_tx,
-                banking_packet_sender,
-                exit,
-                block_builder_fee_info,
-                shredstream_receiver_address,
                 maybe_shredstream_socket,
-                bam_enabled,
             )
             .await
-            .map_err(|err| Self::map_bam_enabled(bam_enabled, err))
+            .map_err(|err| Self::map_bam_enabled(&ctx.bam_enabled, err))
             {
-                Ok(()) => {
-                    datapoint_info!(
-                        "block_engine_stage-connect",
-                        "type" => "closed_connection",
-                        ("url", backend_endpoint.uri().to_string(), String),
-                        ("count", 1, i64),
-                    );
-                    return Ok(());
-                }
+                Ok(()) => return Ok(()),
                 Err(e) => {
                     // `start` reports an error this returns, so only report the ones skipped here.
                     let new_round = connect_start.elapsed() > CONNECTION_TIMEOUT * 3;
                     // While BAM connects, back off like any failed round; once BAM has taken
                     // over, return at once so the fallback reconnects quickly if BAM drops.
-                    let bam_connecting =
-                        bam_enabled.load(Ordering::Acquire) == BamConnectionState::Connecting as u8;
+                    let bam_connecting = ctx.bam_enabled.load(Ordering::Acquire)
+                        == BamConnectionState::Connecting as u8;
                     match &e {
-                        // Hot spares hit this on every retry, so it is logged, not reported.
-                        ProxyError::AuthenticationPermissionDenied => warn!(
-                            "block engine permission denied. not on leader schedule. ignore if \
-                             hot-spare."
-                        ),
+                        ProxyError::AuthenticationPermissionDenied => {
+                            super::warn_permission_denied("block engine")
+                        }
                         ProxyError::BamEnabled if bam_connecting => return Err(e),
                         ProxyError::BamEnabled => return Ok(()),
                         other => {
@@ -437,33 +333,25 @@ impl BlockEngineStage {
         }
     }
 
-    #[allow(clippy::too_many_arguments)]
     async fn connect_auth_and_stream(
+        ctx: &StageContext,
         backend_endpoint: &Endpoint,
-        local_block_engine_config: &BlockEngineConfig,
-        global_block_engine_config: &Arc<ArcSwap<BlockEngineConfig>>,
-        cluster_info: &Arc<ClusterInfo>,
-        bundle_tx: &Sender<Vec<PacketBundle>>,
-        packet_tx: &agave_wake_channel::Sender<PacketBatch>,
-        banking_packet_sender: &BankingPacketSender,
-        exit: &Arc<AtomicBool>,
-        block_builder_fee_info: &Arc<ArcSwap<BlockBuilderFeeInfo>>,
-        shredstream_receiver_address: &ArcSwap<Option<SocketAddr>>,
+        local_config: &BlockEngineConfig,
         maybe_shredstream_socket: Option<SocketAddr>,
-        bam_enabled: &Arc<AtomicU8>,
     ) -> crate::proxy::Result<()> {
+        const MAINTENANCE_TICK: Duration = Duration::from_secs(10 * 60);
+
         // Get a copy of configs here in case they have changed at runtime
-        let keypair = cluster_info.keypair();
+        let keypair = ctx.cluster_info.keypair();
 
         debug!("connecting to auth: {}", backend_endpoint.uri());
-        let auth_refresh_state =
-            auth_client_from_endpoint(backend_endpoint, &CONNECTION_TIMEOUT, keypair.as_ref())
-                .await?;
+        let mut auth_refresh_state =
+            auth_client_from_endpoint(backend_endpoint, keypair.as_ref()).await?;
 
-        let backend_url = backend_endpoint.uri().to_string();
+        let block_engine_url = backend_endpoint.uri().to_string();
         datapoint_info!(
             "block_engine_stage-tokens_generated",
-            ("url", backend_url, String),
+            ("url", block_engine_url, String),
             ("count", 1, i64),
         );
 
@@ -472,28 +360,114 @@ impl BlockEngineStage {
             .await
             .map_err(|_| ProxyError::BlockEngineConnectionTimeout)?
             .map_err(|err| ProxyError::BlockEngineConnectionError(Box::new(err)))?;
-        let block_engine_client = BlockEngineValidatorClient::with_interceptor(
+        let mut client = BlockEngineValidatorClient::with_interceptor(
             block_engine_channel,
             auth_refresh_state.interceptor(),
         );
 
-        Self::start_consuming_block_engine_bundles_and_packets(
-            bundle_tx,
-            block_engine_client,
-            packet_tx,
-            local_block_engine_config,
-            global_block_engine_config,
-            banking_packet_sender,
-            exit,
-            block_builder_fee_info,
-            shredstream_receiver_address,
-            maybe_shredstream_socket,
-            auth_refresh_state,
-            cluster_info,
-            &backend_url,
-            bam_enabled,
+        let mut packet_stream = call_with_timeout(
+            "block_engine_subscribe_packets",
+            CONNECTION_TIMEOUT,
+            client.subscribe_packets(block_engine::SubscribePacketsRequest {}),
         )
-        .await
+        .await?;
+
+        let mut bundle_stream = call_with_timeout(
+            "subscribe_bundles",
+            CONNECTION_TIMEOUT,
+            client.subscribe_bundles(block_engine::SubscribeBundlesRequest {}),
+        )
+        .await?;
+
+        Self::refresh_block_builder_fee_info(
+            &mut client,
+            &ctx.block_builder_fee_info,
+            &block_engine_url,
+            &ctx.bam_enabled,
+        )
+        .await?;
+
+        // Keep the Block Engine connection and its Shredstream destination in sync. Failed
+        // connection setup must not publish a candidate's destination.
+        ctx.shredstream_receiver_address
+            .store(Arc::new(maybe_shredstream_socket));
+        datapoint_info!(
+            "block_engine_stage-connected",
+            ("url", block_engine_url, String),
+            ("count", 1, i64),
+        );
+
+        let mut block_engine_stats = BlockEngineStageStats::default();
+        let mut metrics_and_auth_tick = interval(METRICS_TICK);
+        let mut maintenance_tick = interval(MAINTENANCE_TICK);
+
+        info!("connected to packet and bundle stream");
+
+        while !ctx.exit.load(Ordering::Relaxed) {
+            if ctx.bam_enabled.load(Ordering::Acquire) > BamConnectionState::Connecting as u8 {
+                info!("bam enabled, exiting block engine stage");
+                break;
+            }
+
+            tokio::select! {
+                maybe_packet = packet_stream.message() => {
+                    let resp = maybe_packet
+                        .map_err(ProxyError::from)?
+                        .ok_or(ProxyError::GrpcStreamDisconnected)?;
+                    Self::handle_block_engine_packets(resp, &ctx.packet_tx, &ctx.banking_packet_sender, local_config.trust_packets, &mut block_engine_stats)?;
+                }
+                maybe_bundles = bundle_stream.message() => {
+                    let resp = maybe_bundles
+                        .map_err(ProxyError::from)?
+                        .ok_or(ProxyError::GrpcStreamDisconnected)?;
+                    Self::handle_block_engine_bundles(resp, &ctx.bundle_tx, &mut block_engine_stats)?;
+                }
+                _ = metrics_and_auth_tick.tick() => {
+                    block_engine_stats = BlockEngineStageStats::default();
+
+                    auth_refresh_state.validate_identity(ctx.cluster_info.id())?;
+
+                    if ctx.block_engine_config.load().as_ref() != local_config {
+                        return Err(ProxyError::BlockEngineConfigChanged);
+                    }
+
+                    let (access_token_refreshed, refresh_token_refreshed) =
+                        auth_refresh_state.maybe_refresh(&ctx.cluster_info).await?;
+
+                    if access_token_refreshed {
+                        datapoint_info!(
+                            "block_engine_stage-refresh_access_token",
+                            ("url", &block_engine_url, String),
+                            ("count", 1, i64),
+                        );
+                    }
+                    if refresh_token_refreshed {
+                        datapoint_info!(
+                            "block_engine_stage-tokens_generated",
+                            ("url", &block_engine_url, String),
+                            ("count", 1, i64),
+                        );
+                    }
+                }
+                _ = maintenance_tick.tick() => {
+                    Self::refresh_block_builder_fee_info(
+                        &mut client,
+                        &ctx.block_builder_fee_info,
+                        &block_engine_url,
+                        &ctx.bam_enabled,
+                    ).await?;
+                }
+            }
+        }
+
+        drop(block_engine_stats);
+        datapoint_info!(
+            "block_engine_stage-connect",
+            "type" => "closed_connection",
+            ("url", block_engine_url, String),
+            ("count", 1, i64),
+        );
+        Ok(())
     }
 
     /// Build an Endpoint from the URL provided
@@ -587,7 +561,7 @@ impl BlockEngineStage {
 
     /// Probe all candidate endpoints concurrently, aggregate best RTT per endpoint.
     async fn probe_and_rank_endpoints(
-        endpoints: &[BlockEngineEndpoint],
+        endpoints: Vec<BlockEngineEndpoint>,
     ) -> ahash::HashMap<
         String, /* block engine url */
         (
@@ -595,41 +569,24 @@ impl BlockEngineStage {
             u64,                /* latency us */
         ),
     > {
-        let mut agg_endpoints: ahash::HashMap<
-            String, /* block engine url */
-            (
-                Option<SocketAddr>, /* shredstream receiver, fallable when DNS can't resolve */
-                u64,                /* latency us */
-            ),
-        > = ahash::HashMap::with_capacity(endpoints.len());
+        let regioned_count = endpoints.len();
+        let mut agg_endpoints = ahash::HashMap::with_capacity(regioned_count);
         let mut best_endpoint_url = String::new();
         let mut best_endpoint_rtt_us = u64::MAX;
 
-        let tasks = endpoints
-            .iter()
-            .map(|endpoint| {
-                let endpoint = endpoint.clone();
-                task::spawn(async move {
-                    let rtt_res = Self::probe_grpc_rtt_us(&endpoint.block_engine_url).await;
-                    (endpoint, rtt_res)
-                })
+        // Probes run on the runtime's workers. A probe that panics fails to join and is
+        // skipped; a validator's panic hook exits the process first.
+        let probes = endpoints.into_iter().map(|endpoint| {
+            tokio::spawn(async move {
+                let rtt_res = Self::probe_grpc_rtt_us(&endpoint.block_engine_url).await;
+                (endpoint, rtt_res)
             })
-            .collect_vec();
-
-        for join_res in futures::future::join_all(tasks).await {
-            let (endpoint, rtt_res) = match join_res {
-                Ok(v) => v,
-                Err(e) => {
-                    datapoint_warn!(
-                        "block_engine_stage-autoconfig_error",
-                        "type" => "probe_join",
-                        ("count", 1, i64),
-                        ("err", e.to_string(), String),
-                    );
-                    continue;
-                }
-            };
-
+        });
+        for (endpoint, rtt_res) in futures::future::join_all(probes)
+            .await
+            .into_iter()
+            .flatten()
+        {
             let rtt_us = match rtt_res {
                 Ok(v) => v,
                 // Each failed sample already reported its own row.
@@ -651,26 +608,23 @@ impl BlockEngineStage {
                 best_endpoint_url = endpoint.block_engine_url.clone();
             }
 
-            match agg_endpoints.entry(endpoint.block_engine_url.clone()) {
-                Entry::Occupied(mut ent) => {
-                    let (_shredstream_socket, best_rtt_us) = ent.get_mut();
-                    if rtt_us <= *best_rtt_us {
-                        *best_rtt_us = rtt_us;
-                    }
-                }
-                Entry::Vacant(entry) => {
+            agg_endpoints
+                .entry(endpoint.block_engine_url)
+                .and_modify(|(_shredstream_socket, best_rtt_us)| {
+                    *best_rtt_us = rtt_us.min(*best_rtt_us)
+                })
+                .or_insert_with(|| {
                     let maybe_shredstream_socket = Self::resolve_shredstream_receiver_address(
                         &endpoint.shredstream_receiver_address,
                     );
-                    entry.insert((maybe_shredstream_socket, rtt_us));
-                }
-            };
+                    (maybe_shredstream_socket, rtt_us)
+                });
         }
 
         let latency_us = (best_endpoint_rtt_us != u64::MAX).then_some(best_endpoint_rtt_us as i64);
         datapoint_info!(
             "block_engine_stage-autoconfig",
-            ("regioned_count", endpoints.len(), i64),
+            ("regioned_count", regioned_count, i64),
             ("endpoints_count", agg_endpoints.len(), i64),
             ("best_endpoint_url", best_endpoint_url.as_str(), String),
             ("best_endpoint_latency_us", latency_us, Option<i64>),
@@ -678,162 +632,6 @@ impl BlockEngineStage {
         );
 
         agg_endpoints
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    async fn start_consuming_block_engine_bundles_and_packets(
-        bundle_tx: &Sender<Vec<PacketBundle>>,
-        mut client: BlockEngineValidatorClient<InterceptedService<Channel, AuthInterceptor>>,
-        packet_tx: &agave_wake_channel::Sender<PacketBatch>,
-        local_config: &BlockEngineConfig, // local copy of config with current connections
-        global_config: &Arc<ArcSwap<BlockEngineConfig>>, // guarded reference for detecting run-time updates
-        banking_packet_sender: &BankingPacketSender,
-        exit: &Arc<AtomicBool>,
-        block_builder_fee_info: &Arc<ArcSwap<BlockBuilderFeeInfo>>,
-        shredstream_receiver_address: &ArcSwap<Option<SocketAddr>>,
-        maybe_shredstream_socket: Option<SocketAddr>,
-        auth_refresh_state: AuthRefreshState,
-        cluster_info: &Arc<ClusterInfo>,
-        block_engine_url: &str,
-        bam_enabled: &Arc<AtomicU8>,
-    ) -> crate::proxy::Result<()> {
-        let subscribe_packets_stream = call_with_timeout(
-            "block_engine_subscribe_packets",
-            CONNECTION_TIMEOUT,
-            client.subscribe_packets(block_engine::SubscribePacketsRequest {}),
-        )
-        .await?;
-
-        let subscribe_bundles_stream = call_with_timeout(
-            "subscribe_bundles",
-            CONNECTION_TIMEOUT,
-            client.subscribe_bundles(block_engine::SubscribeBundlesRequest {}),
-        )
-        .await?;
-
-        Self::refresh_block_builder_fee_info(
-            &mut client,
-            block_builder_fee_info,
-            block_engine_url,
-            bam_enabled,
-        )
-        .await?;
-
-        // Keep the Block Engine connection and its Shredstream destination in sync. Failed
-        // connection setup must not publish a candidate's destination.
-        shredstream_receiver_address.store(Arc::new(maybe_shredstream_socket));
-        datapoint_info!(
-            "block_engine_stage-connected",
-            ("url", block_engine_url, String),
-            ("count", 1, i64),
-        );
-
-        Self::consume_bundle_and_packet_stream(
-            client,
-            (subscribe_bundles_stream, subscribe_packets_stream),
-            bundle_tx,
-            packet_tx,
-            local_config,
-            global_config,
-            banking_packet_sender,
-            exit,
-            block_builder_fee_info,
-            auth_refresh_state,
-            cluster_info,
-            block_engine_url,
-            bam_enabled,
-        )
-        .await
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    async fn consume_bundle_and_packet_stream(
-        mut client: BlockEngineValidatorClient<InterceptedService<Channel, AuthInterceptor>>,
-        (mut bundle_stream, mut packet_stream): (
-            Streaming<block_engine::SubscribeBundlesResponse>,
-            Streaming<block_engine::SubscribePacketsResponse>,
-        ),
-        bundle_tx: &Sender<Vec<PacketBundle>>,
-        packet_tx: &agave_wake_channel::Sender<PacketBatch>,
-        local_config: &BlockEngineConfig, // local copy of config with current connections
-        global_config: &Arc<ArcSwap<BlockEngineConfig>>, // guarded reference for detecting run-time updates
-        banking_packet_sender: &BankingPacketSender,
-        exit: &Arc<AtomicBool>,
-        block_builder_fee_info: &Arc<ArcSwap<BlockBuilderFeeInfo>>,
-        mut auth_refresh_state: AuthRefreshState,
-        cluster_info: &Arc<ClusterInfo>,
-        block_engine_url: &str,
-        bam_enabled: &Arc<AtomicU8>,
-    ) -> crate::proxy::Result<()> {
-        const METRICS_TICK: Duration = Duration::from_secs(1);
-        const MAINTENANCE_TICK: Duration = Duration::from_secs(10 * 60);
-        let refresh_within_s: u64 = METRICS_TICK.as_secs().saturating_mul(3).saturating_div(2);
-
-        let mut block_engine_stats = BlockEngineStageStats::default();
-        let mut metrics_and_auth_tick = interval(METRICS_TICK);
-        let mut maintenance_tick = interval(MAINTENANCE_TICK);
-
-        info!("connected to packet and bundle stream");
-
-        while !exit.load(Ordering::Relaxed) {
-            if bam_enabled.load(Ordering::Acquire) > BamConnectionState::Connecting as u8 {
-                info!("bam enabled, exiting block engine stage");
-                return Ok(());
-            }
-
-            tokio::select! {
-                maybe_packet = packet_stream.message() => {
-                    let resp = maybe_packet
-                        .map_err(ProxyError::from)?
-                        .ok_or(ProxyError::GrpcStreamDisconnected)?;
-                    Self::handle_block_engine_packets(resp, packet_tx, banking_packet_sender, local_config.trust_packets, &mut block_engine_stats)?;
-                }
-                maybe_bundles = bundle_stream.message() => {
-                    let resp = maybe_bundles
-                        .map_err(ProxyError::from)?
-                        .ok_or(ProxyError::GrpcStreamDisconnected)?;
-                    Self::handle_block_engine_bundles(resp, bundle_tx, &mut block_engine_stats)?;
-                }
-                _ = metrics_and_auth_tick.tick() => {
-                    block_engine_stats = BlockEngineStageStats::default();
-
-                    auth_refresh_state.validate_identity(cluster_info.id())?;
-
-                    if global_config.load().as_ref() != local_config {
-                        return Err(ProxyError::BlockEngineConfigChanged);
-                    }
-
-                    let (access_token_refreshed, refresh_token_refreshed) = auth_refresh_state
-                        .maybe_refresh(cluster_info, &CONNECTION_TIMEOUT, refresh_within_s)
-                        .await?;
-
-                    if access_token_refreshed {
-                        datapoint_info!(
-                            "block_engine_stage-refresh_access_token",
-                            ("url", &block_engine_url, String),
-                            ("count", 1, i64),
-                        );
-                    }
-                    if refresh_token_refreshed {
-                        datapoint_info!(
-                            "block_engine_stage-tokens_generated",
-                            ("url", &block_engine_url, String),
-                            ("count", 1, i64),
-                        );
-                    }
-                }
-                _ = maintenance_tick.tick() => {
-                    Self::refresh_block_builder_fee_info(
-                        &mut client,
-                        block_builder_fee_info,
-                        block_engine_url,
-                        bam_enabled,
-                    ).await?;
-                }
-            }
-        }
-
-        Ok(())
     }
 
     fn handle_block_engine_bundles(
@@ -850,23 +648,13 @@ impl BlockEngineStage {
                     block_engine_stats.num_empty_bundles += 1;
                     return None;
                 };
-                let packet_batch = PacketBatch::from(
-                    inner
-                        .packets
-                        .into_iter()
-                        .map(proto_packet_to_packet)
-                        .collect::<Vec<BytesPacket>>(),
-                );
+                let packet_batch = proto_packets_to_batch(inner.packets);
                 bundle_packets += packet_batch.len() as u64;
-                Some(PacketBundle::new(packet_batch, bundle.uuid))
+                Some(PacketBundle::new(packet_batch))
             })
             .collect();
-        block_engine_stats
-            .num_bundles
-            .add_assign(bundles.len() as u64);
-        block_engine_stats
-            .num_bundle_packets
-            .add_assign(bundle_packets);
+        block_engine_stats.num_bundles += bundles.len() as u64;
+        block_engine_stats.num_bundle_packets += bundle_packets;
 
         // NOTE: bundles are sanitized in bundle_sanitizer module
         bundle_sender
@@ -881,37 +669,22 @@ impl BlockEngineStage {
         trust_packets: bool,
         block_engine_stats: &mut BlockEngineStageStats,
     ) -> crate::proxy::Result<()> {
-        if let Some(batch) = resp.batch {
-            if batch.packets.is_empty() {
-                block_engine_stats.num_empty_packets.add_assign(1);
-                return Ok(());
-            }
+        let Some(batch) = resp.batch.filter(|batch| !batch.packets.is_empty()) else {
+            block_engine_stats.num_empty_packets += 1;
+            return Ok(());
+        };
+        let packet_batch = proto_packets_to_batch(batch.packets);
+        block_engine_stats.num_packets += packet_batch.len() as u64;
 
-            let packet_batch = PacketBatch::from(
-                batch
-                    .packets
-                    .into_iter()
-                    .map(proto_packet_to_packet)
-                    .collect::<Vec<BytesPacket>>(),
-            );
-
-            block_engine_stats
-                .num_packets
-                .add_assign(packet_batch.len() as u64);
-
-            if trust_packets {
-                banking_packet_sender
-                    .send(Arc::new(packet_batch))
-                    .map_err(|_| ProxyError::PacketForwardError)?;
-            } else {
-                packet_tx
-                    .send(packet_batch)
-                    .map_err(|_| ProxyError::PacketForwardError)?;
-            }
+        if trust_packets {
+            banking_packet_sender
+                .send(Arc::new(packet_batch))
+                .map_err(|_| ProxyError::PacketForwardError)?;
         } else {
-            block_engine_stats.num_empty_packets.add_assign(1);
+            packet_tx
+                .send(packet_batch)
+                .map_err(|_| ProxyError::PacketForwardError)?;
         }
-
         Ok(())
     }
 

@@ -110,12 +110,9 @@ impl ResolvedFeatures {
         let file: FeatureFile = toml::from_str(&fs::read_to_string(path)?)?;
         let config = file.features;
         let baseline = match config.baseline.as_str() {
-            "mainnet-beta" => {
-                FeatureSnapshot::from_rpc(&RpcClient::new("https://api.mainnet-beta.solana.com"))?
-            }
-            "testnet" => {
-                FeatureSnapshot::from_rpc(&RpcClient::new("https://api.testnet.solana.com"))?
-            }
+            cluster @ ("mainnet-beta" | "testnet") => FeatureSnapshot::from_rpc(&RpcClient::new(
+                format!("https://api.{cluster}.solana.com"),
+            ))?,
             _ => {
                 let baseline_path = path
                     .parent()
@@ -243,30 +240,20 @@ impl ResolvedFeatures {
         for (id, state) in &self.states {
             let name = FEATURE_NAMES.get(id).unwrap_or(&"unknown to this build");
             log::info!("Local feature {id}: {state:?} ({name})");
-            match state {
-                FeatureState::Active => activate_feature(genesis, *id),
-                FeatureState::Pending => {
+            // `resolve` marks every scheduled feature `Inactive`, so a `Pending` one has no epoch.
+            match (state, self.scheduled.get(id)) {
+                (FeatureState::Active, _) => activate_feature(genesis, *id),
+                (FeatureState::Inactive, None) => {}
+                (FeatureState::Pending | FeatureState::Inactive, epoch) => {
+                    let activated_at =
+                        epoch.map(|epoch| genesis.epoch_schedule.get_first_slot_in_epoch(*epoch));
                     genesis.accounts.insert(
                         *id,
                         Account::from(feature::create_account(
-                            &Feature::default(),
+                            &Feature { activated_at },
                             genesis.rent.minimum_balance(Feature::size_of()).max(1),
                         )),
                     );
-                }
-                FeatureState::Inactive => {
-                    if let Some(epoch) = self.scheduled.get(id) {
-                        let slot = genesis.epoch_schedule.get_first_slot_in_epoch(*epoch);
-                        genesis.accounts.insert(
-                            *id,
-                            Account::from(feature::create_account(
-                                &Feature {
-                                    activated_at: Some(slot),
-                                },
-                                genesis.rent.minimum_balance(Feature::size_of()).max(1),
-                            )),
-                        );
-                    }
                 }
             }
         }
@@ -276,7 +263,10 @@ impl ResolvedFeatures {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use {
+        super::*,
+        solana_runtime::{bank::Bank, genesis_utils::create_genesis_config_with_leader},
+    };
 
     fn baseline() -> FeatureSnapshot {
         FeatureSnapshot {
@@ -299,6 +289,12 @@ mod tests {
             activate_at_epoch: BTreeMap::new(),
             slots_per_epoch: None,
         }
+    }
+
+    fn apply(baseline: &FeatureSnapshot, config: &FeatureConfig, genesis: &mut GenesisConfig) {
+        ResolvedFeatures::resolve(baseline, config)
+            .unwrap()
+            .apply(genesis);
     }
 
     fn resolve_error(baseline: &FeatureSnapshot, config: &FeatureConfig) -> String {
@@ -381,15 +377,12 @@ mod tests {
             .features
             .insert(id.to_string(), FeatureState::Pending);
         let mut config = config();
-        let resolved = ResolvedFeatures::resolve(&baseline, &config).unwrap();
         let mut genesis = GenesisConfig::default();
         activate_feature(&mut genesis, id);
-        resolved.apply(&mut genesis);
+        apply(&baseline, &config, &mut genesis);
         assert!(!genesis.accounts.contains_key(&id));
         config.enable.push(id.to_string());
-        ResolvedFeatures::resolve(&baseline, &config)
-            .unwrap()
-            .apply(&mut genesis);
+        apply(&baseline, &config, &mut genesis);
         assert_eq!(
             feature::from_account(&genesis.accounts[&id])
                 .unwrap()
@@ -398,9 +391,7 @@ mod tests {
         );
         config.enable.clear();
         config.disable.push(id.to_string());
-        ResolvedFeatures::resolve(&self::baseline(), &config)
-            .unwrap()
-            .apply(&mut genesis);
+        apply(&self::baseline(), &config, &mut genesis);
         assert!(!genesis.accounts.contains_key(&id));
     }
 
@@ -429,9 +420,8 @@ mod tests {
         baseline
             .features
             .insert(removed_pending.to_string(), FeatureState::Pending);
-        let resolved = ResolvedFeatures::resolve(&baseline, &config()).unwrap();
         let mut genesis = GenesisConfig::default();
-        resolved.apply(&mut genesis);
+        apply(&baseline, &config(), &mut genesis);
         assert_eq!(
             feature::from_account(&genesis.accounts[&removed_active])
                 .unwrap()
@@ -500,9 +490,7 @@ mod tests {
     #[test]
     fn alpenglow_genesis_uses_initializer() {
         let mut genesis = GenesisConfig::default();
-        ResolvedFeatures::resolve(&baseline(), &config())
-            .unwrap()
-            .apply(&mut genesis);
+        apply(&baseline(), &config(), &mut genesis);
         // The initializer adds the genesis certificate, so rerunning it must change nothing.
         let mut expected = genesis.clone();
         activate_alpenglow_at_genesis(&mut expected);
@@ -511,16 +499,13 @@ mod tests {
 
     #[test]
     fn pending_feature_activates_at_epoch_boundary() {
-        use solana_runtime::{bank::Bank, genesis_utils::create_genesis_config_with_leader};
         let id = agave_feature_set::alpenglow_fast_leader_handover::id();
         let mut config = config();
         config.activate_next_epoch.push(id.to_string());
         let mut genesis =
             create_genesis_config_with_leader(1_000_000_000, &Pubkey::new_unique(), 0)
                 .genesis_config;
-        ResolvedFeatures::resolve(&baseline(), &config)
-            .unwrap()
-            .apply(&mut genesis);
+        apply(&baseline(), &config, &mut genesis);
         let next_epoch = genesis.epoch_schedule.get_first_slot_in_epoch(1);
         let (bank, _bank_forks) = Bank::new_with_bank_forks_for_tests(&genesis);
         assert!(!bank.feature_set.is_active(&id));
@@ -531,7 +516,6 @@ mod tests {
 
     #[test]
     fn scheduled_feature_activates_only_at_chosen_epoch() {
-        use solana_runtime::{bank::Bank, genesis_utils::create_genesis_config_with_leader};
         let id = agave_feature_set::alpenglow_fast_leader_handover::id();
         let config = toml::from_str::<FeatureFile>(&format!(
             "[features]\nbaseline = \"fixture.toml\"\n[features.activate_at_epoch]\n\"{id}\" = 3\n"
@@ -541,9 +525,7 @@ mod tests {
         let mut genesis =
             create_genesis_config_with_leader(1_000_000_000, &Pubkey::new_unique(), 0)
                 .genesis_config;
-        ResolvedFeatures::resolve(&baseline(), &config)
-            .unwrap()
-            .apply(&mut genesis);
+        apply(&baseline(), &config, &mut genesis);
         let epoch_2 = genesis.epoch_schedule.get_first_slot_in_epoch(2);
         let epoch_3 = genesis.epoch_schedule.get_first_slot_in_epoch(3);
         assert_eq!(
@@ -570,9 +552,7 @@ mod tests {
             let mut config = config();
             config.disable = disable.iter().map(Pubkey::to_string).collect();
             let mut genesis = GenesisConfig::default();
-            ResolvedFeatures::resolve(&baseline(), &config)
-                .unwrap()
-                .apply(&mut genesis);
+            apply(&baseline(), &config, &mut genesis);
             genesis.rent.lamports_per_byte
         };
         // 6333 and 5080 active; later steps and the rollback inactive.
@@ -592,9 +572,7 @@ mod tests {
         let mut config = config();
         config.slots_per_epoch = Some(1000);
         let mut genesis = GenesisConfig::default();
-        ResolvedFeatures::resolve(&baseline(), &config)
-            .unwrap()
-            .apply(&mut genesis);
+        apply(&baseline(), &config, &mut genesis);
         assert_eq!(genesis.epoch_schedule.get_first_slot_in_epoch(1), 1000);
         for slots in [MINIMUM_SLOTS_PER_EPOCH - 4, 1001] {
             config.slots_per_epoch = Some(slots);

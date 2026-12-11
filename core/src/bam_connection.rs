@@ -2,15 +2,12 @@
 // Keeps track of last received heartbeat 'behind the scenes' and will mark itself as unhealthy if no heartbeat is received
 
 use {
-    crate::{
-        bam_dependencies::{BamOutboundMessage, v0_to_versioned_proto},
-        tonic_endpoint,
-    },
+    crate::{bam_dependencies::BamOutboundMessage, tonic_endpoint},
     jito_protos::proto::{
         bam_api::{
             AuthChallengeRequest, ConfigRequest, ConfigResponse, SchedulerMessage,
             SchedulerMessageV0, SchedulerResponse, SchedulerResponseV0,
-            bam_node_api_client::BamNodeApiClient, scheduler_message_v0::Msg,
+            bam_node_api_client::BamNodeApiClient, scheduler_message, scheduler_message_v0::Msg,
             scheduler_response::VersionedMsg, scheduler_response_v0::Resp,
         },
         bam_types::{
@@ -22,22 +19,22 @@ use {
     solana_signer::Signer,
     std::{
         sync::{
-            Arc, Mutex,
+            Arc,
             atomic::{AtomicBool, AtomicU64, Ordering::Relaxed},
         },
         time::{Duration, Instant, SystemTime},
     },
     thiserror::Error,
     tokio::{
-        sync::{mpsc, oneshot},
+        sync::{mpsc, watch},
         time::{interval, timeout},
     },
     tokio_stream::wrappers::ReceiverStream,
+    tokio_util::task::AbortOnDropHandle,
 };
 
 pub struct BamConnection {
-    config: Arc<Mutex<Option<ConfigResponse>>>,
-    config_version: Arc<AtomicU64>,
+    config: watch::Receiver<Option<ConfigResponse>>,
     connection_task: tokio::task::JoinHandle<(mpsc::Receiver<BamOutboundMessage>, Option<String>)>,
     is_healthy: Arc<AtomicBool>,
     url: String,
@@ -56,7 +53,6 @@ const HEALTH_CHECK_INTERVAL: Duration = Duration::from_millis(25);
 const METRICS_REPORT_INTERVAL: Duration = Duration::from_secs(1);
 const REFRESH_CONFIG_INTERVAL: Duration = Duration::from_secs(1);
 const WAIT_SLEEP_DURATION: Duration = Duration::from_millis(10);
-const CHILD_TASK_SHUTDOWN_GRACE: Duration = Duration::from_millis(100);
 const CONNECTION_TASK_DROP_GRACE: Duration = Duration::from_millis(250);
 pub const MAX_DURATION_BETWEEN_NODE_HEARTBEATS: Duration = Duration::from_secs(6); // 3x the nodes heartbeat interval
 pub const WAIT_TO_RECONNECT_DURATION: Duration = Duration::from_secs(1);
@@ -82,11 +78,7 @@ impl BamConnection {
             NETWORK_REQUEST_TIMEOUT,
             validator_client.init_scheduler_stream(outbound_stream),
         )
-        .await?
-        .map_err(|e| {
-            error!("Failed to start scheduler stream: {e:?}");
-            TryInitError::StreamStartError(e)
-        })?
+        .await??
         .into_inner();
 
         let outbound_receiver = outbound_receiver
@@ -95,8 +87,7 @@ impl BamConnection {
 
         // Create data structures for the connection task
         let is_healthy = Arc::new(AtomicBool::new(false));
-        let config = Arc::new(Mutex::new(None));
-        let config_version = Arc::new(AtomicU64::new(0));
+        let (config_sender, config) = watch::channel(None);
         let connection_exit = Arc::new(AtomicBool::new(false));
 
         // Start the connection task
@@ -105,8 +96,7 @@ impl BamConnection {
             inbound_stream,
             outbound_sender,
             validator_client,
-            config.clone(),
-            config_version.clone(),
+            config_sender,
             batch_sender,
             cluster_info,
             is_healthy.clone(),
@@ -115,7 +105,6 @@ impl BamConnection {
 
         Ok(Self {
             config,
-            config_version,
             connection_task,
             is_healthy,
             url,
@@ -129,8 +118,7 @@ impl BamConnection {
         mut inbound_stream: tonic::Streaming<SchedulerResponse>,
         outbound_sender: mpsc::Sender<SchedulerMessage>,
         mut validator_client: BamNodeApiClient<tonic::transport::channel::Channel>,
-        config: Arc<Mutex<Option<ConfigResponse>>>,
-        config_version: Arc<AtomicU64>,
+        config: watch::Sender<Option<ConfigResponse>>,
         batch_sender: crossbeam_channel::Sender<MultipleAtomicTxnBatch>,
         cluster_info: Arc<ClusterInfo>,
         is_healthy: Arc<AtomicBool>,
@@ -156,11 +144,8 @@ impl BamConnection {
         };
 
         // Send it as first message
-        let start_message = SchedulerMessageV0 {
-            msg: Some(Msg::AuthProof(auth_proof)),
-        };
         if outbound_sender
-            .send(v0_to_versioned_proto(start_message))
+            .send(scheduler_message(Msg::AuthProof(auth_proof)))
             .await
             .is_err()
         {
@@ -170,7 +155,6 @@ impl BamConnection {
 
         let mut post_auth_client =
             Some(validator_client.max_decoding_message_size(MAX_BUILDER_CONFIG_RESPONSE_BYTES));
-        let mut refresh_config_exit_sender: Option<oneshot::Sender<()>> = None;
         let mut refresh_config_task = None;
         let mut exit_reason = None;
 
@@ -217,42 +201,33 @@ impl BamConnection {
                     // The first successful inbound scheduler message proves the auth'd stream was accepted.
                     if let Some(mut validator_client) = post_auth_client.take() {
                         let config = config.clone();
-                        let config_version = config_version.clone();
                         let builder_config_received = metrics.builder_config_received.clone();
-                        let (exit_sender, mut exit_receiver) = oneshot::channel();
-                        refresh_config_exit_sender = Some(exit_sender);
-                        refresh_config_task = Some(tokio::spawn(async move {
+                        // Aborted on drop, so aborting the connection task aborts it too.
+                        refresh_config_task = Some(AbortOnDropHandle::new(tokio::spawn(async move {
                             let mut interval = interval(REFRESH_CONFIG_INTERVAL);
                             interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
 
-                            loop {
+                            // Ends once the connection, which holds the receiver, is gone.
+                            while !config.is_closed() {
+                                interval.tick().await;
                                 let request = tonic::Request::new(ConfigRequest {});
-                                let result = tokio::select! {
-                                    biased;
-                                    result = async {
-                                        interval.tick().await;
-                                        timeout(
-                                            NETWORK_REQUEST_TIMEOUT,
-                                            validator_client.get_builder_config(request),
-                                        )
-                                        .await
-                                    } => result,
-                                    _ = &mut exit_receiver => break,
-                                };
-                                match result {
+                                match timeout(
+                                    NETWORK_REQUEST_TIMEOUT,
+                                    validator_client.get_builder_config(request),
+                                )
+                                .await
+                                {
                                     Ok(Ok(response)) => {
-                                        let mut config = config.lock().unwrap();
-                                        if config.as_ref() != Some(response.get_ref()) {
-                                            *config = Some(response.into_inner());
-                                            config_version.fetch_add(1, Relaxed);
-                                        }
+                                        config.send_if_modified(|config| {
+                                            config.replace(response.into_inner()) != *config
+                                        });
                                         builder_config_received.fetch_add(1, Relaxed);
                                     }
                                     Ok(Err(e)) => error!("Failed to get config: {:?}", e.code()),
                                     Err(_) => error!("Timed out getting config"),
                                 }
                             }
-                        }));
+                        })));
                     }
 
                     match inbound {
@@ -318,28 +293,15 @@ impl BamConnection {
                 }
             }
         }
-        connection_exit.store(true, Relaxed);
         is_healthy.store(false, Relaxed);
         metrics.report(false, outbound_receiver.len());
 
-        drop(refresh_config_exit_sender.take());
-
-        if let Some(refresh_config_task) = refresh_config_task.as_mut() {
-            match timeout(CHILD_TASK_SHUTDOWN_GRACE, &mut *refresh_config_task).await {
-                Ok(Ok(())) => {}
-                Ok(Err(e)) => {
-                    if !e.is_cancelled() {
-                        warn!("BAM task refresh_config error: {e:?}");
-                    }
-                }
-                Err(_) => {
-                    warn!(
-                        "BAM task refresh_config did not exit within \
-                         {CHILD_TASK_SHUTDOWN_GRACE:?}; aborting"
-                    );
-                    refresh_config_task.abort();
-                    let _ = refresh_config_task.await;
-                }
+        if let Some(refresh_config_task) = refresh_config_task {
+            refresh_config_task.abort();
+            if let Err(e) = refresh_config_task.await
+                && !e.is_cancelled()
+            {
+                warn!("BAM task refresh_config error: {e:?}");
             }
         }
 
@@ -352,10 +314,7 @@ impl BamConnection {
         metrics: &mut BamConnectionMetrics,
         msg: Msg,
     ) -> bool {
-        let outbound = SchedulerMessageV0 { msg: Some(msg) };
-        let sent = outbound_sender
-            .try_send(v0_to_versioned_proto(outbound))
-            .is_ok();
+        let sent = outbound_sender.try_send(scheduler_message(msg)).is_ok();
         if sent {
             metrics.outbound_sent += 1;
         } else {
@@ -378,7 +337,7 @@ impl BamConnection {
             if self.connection_task.is_finished() {
                 return false;
             }
-            if self.is_healthy() && self.config_version.load(Relaxed) > 0 {
+            if self.is_healthy() && self.config.borrow().is_some() {
                 return true;
             }
             std::thread::sleep(WAIT_SLEEP_DURATION);
@@ -402,22 +361,12 @@ impl BamConnection {
         result
     }
 
-    pub fn get_latest_config_if_changed(
-        &self,
-        last_seen_version: &mut u64,
-    ) -> Option<ConfigResponse> {
+    pub fn get_latest_config_if_changed(&mut self) -> Option<ConfigResponse> {
         if !self.is_healthy() {
             return None;
         }
-        let current_version = self.config_version.load(Relaxed);
-        if current_version == 0 || current_version == *last_seen_version {
-            return None;
-        }
-        let config = self.config.lock().unwrap().clone();
-        if config.is_some() {
-            *last_seen_version = current_version;
-        }
-        config
+        let config = self.config.borrow_and_update();
+        config.has_changed().then(|| config.clone()).flatten()
     }
 
     pub fn url(&self) -> &str {
@@ -461,15 +410,15 @@ impl BamConnection {
 
 impl Drop for BamConnection {
     fn drop(&mut self) {
-        self.is_healthy.store(false, Relaxed);
-        self.connection_exit.store(true, Relaxed);
-        if self.connection_task.is_finished() {
-            return;
-        }
-        std::thread::sleep(CONNECTION_TASK_DROP_GRACE);
-        if !self.connection_task.is_finished() {
-            self.connection_task.abort();
-        }
+        self.connection_task.abort();
+    }
+}
+
+fn scheduler_message(msg: Msg) -> SchedulerMessage {
+    SchedulerMessage {
+        versioned_msg: Some(scheduler_message::VersionedMsg::V0(SchedulerMessageV0 {
+            msg: Some(msg),
+        })),
     }
 }
 
@@ -511,14 +460,10 @@ impl BamConnectionMetrics {
             ("outbound_fail", self.outbound_fail, i64),
             ("outbound_queue_len", outbound_queue_len, i64),
         );
-        self.bundle_received = 0;
-        self.bundle_forward_to_scheduler_fail = 0;
-        self.heartbeat_received = 0;
-        self.leaderstate_sent = 0;
-        self.bundleresult_sent = 0;
-        self.heartbeat_sent = 0;
-        self.outbound_sent = 0;
-        self.outbound_fail = 0;
+        *self = Self {
+            builder_config_received: std::mem::take(&mut self.builder_config_received),
+            ..Self::default()
+        };
     }
 }
 

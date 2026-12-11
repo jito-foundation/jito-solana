@@ -24,14 +24,8 @@ pub(crate) struct ArtifactStore {
 }
 
 impl ArtifactStore {
-    pub(crate) fn new(output_dir: PathBuf) -> Result<Self, ArtifactStoreError> {
-        let candidates_dir = candidate_directory(&output_dir);
-        fs::create_dir_all(&candidates_dir).map_err(|source| {
-            ArtifactStoreError::DirectoryUnavailable {
-                path: candidates_dir.clone(),
-                source,
-            }
-        })?;
+    pub(crate) fn new(output_dir: PathBuf) -> io::Result<Self> {
+        fs::create_dir_all(candidates_directory(&output_dir))?;
         Ok(Self {
             artifact_path: output_dir,
         })
@@ -87,16 +81,12 @@ impl ArtifactStore {
     }
 
     fn candidate_path(&self, candidate: CandidateIdentity) -> PathBuf {
-        self.candidates_directory().join(format!(
+        candidates_directory(&self.artifact_path).join(format!(
             "{}_{}_{}{ARTIFACT_SUFFIX}",
             candidate.slot,
             u64::from(candidate.bank_id),
             candidate.epoch,
         ))
-    }
-
-    fn candidates_directory(&self) -> PathBuf {
-        candidate_directory(&self.artifact_path)
     }
 
     fn canonical_path(&self, epoch: Epoch) -> PathBuf {
@@ -107,21 +97,20 @@ impl ArtifactStore {
         &self,
         epoch: Epoch,
     ) -> Result<(), ArtifactStoreError> {
-        let candidates_directory = self.candidates_directory();
-        let candidates_to_remove = fs::read_dir(&candidates_directory)
-            .map_err(|source| ArtifactStoreError::CleanupFailed { epoch, source })?
-            .map(|entry| {
-                entry.map_err(|source| ArtifactStoreError::CleanupFailed { epoch, source })
-            })
-            .collect::<Result<Vec<_>, _>>()?
-            .into_iter()
-            .filter(|entry| candidate_epoch_from_name(&entry.file_name()) == Some(epoch))
-            .map(|entry| entry.path())
-            .collect::<Vec<_>>();
+        let cleanup_failed = |source| ArtifactStoreError::CleanupFailed { epoch, source };
+        // List every candidate before deleting any, so a listing error removes nothing.
+        let mut candidates_to_remove = Vec::new();
+        for entry in
+            fs::read_dir(candidates_directory(&self.artifact_path)).map_err(cleanup_failed)?
+        {
+            let entry = entry.map_err(cleanup_failed)?;
+            if candidate_epoch_from_name(&entry.file_name()) == Some(epoch) {
+                candidates_to_remove.push(entry.path());
+            }
+        }
 
         for candidate_path in candidates_to_remove {
-            fs::remove_file(candidate_path)
-                .map_err(|source| ArtifactStoreError::CleanupFailed { epoch, source })?;
+            fs::remove_file(candidate_path).map_err(cleanup_failed)?;
         }
 
         Ok(())
@@ -130,9 +119,6 @@ impl ArtifactStore {
 
 #[derive(Debug, thiserror::Error)]
 pub(crate) enum ArtifactStoreError {
-    #[error("unavailable directory: {}", path.display())]
-    DirectoryUnavailable { path: PathBuf, source: io::Error },
-
     #[error("artifact store io error: {0}")]
     Io(#[from] io::Error),
 
@@ -168,7 +154,7 @@ pub(crate) enum PublishError {
     AlreadyPublished { path: PathBuf },
 }
 
-fn candidate_directory(output_dir: &Path) -> PathBuf {
+pub(crate) fn candidates_directory(output_dir: &Path) -> PathBuf {
     output_dir.join(CANDIDATES_DIRECTORY_NAME)
 }
 

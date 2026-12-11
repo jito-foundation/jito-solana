@@ -39,15 +39,15 @@ pub fn relayer_url<'a>() -> Arg<'a, 'a> {
         .takes_value(true)
 }
 
-pub fn relayer_expected_heartbeat_interval_ms<'a>(default_value: &'a str) -> Arg<'a, 'a> {
+pub fn relayer_expected_heartbeat_interval_ms<'a>() -> Arg<'a, 'a> {
     Arg::with_name("relayer_expected_heartbeat_interval_ms")
         .long("relayer-expected-heartbeat-interval-ms")
         .takes_value(true)
         .help("Interval at which the Relayer is expected to send heartbeat messages.")
-        .default_value(default_value)
+        .default_value("500")
 }
 
-pub fn relayer_max_failed_heartbeats<'a>(default_value: &'a str) -> Arg<'a, 'a> {
+pub fn relayer_max_failed_heartbeats<'a>() -> Arg<'a, 'a> {
     Arg::with_name("relayer_max_failed_heartbeats")
         .long("relayer-max-failed-heartbeats")
         .takes_value(true)
@@ -55,7 +55,7 @@ pub fn relayer_max_failed_heartbeats<'a>(default_value: &'a str) -> Arg<'a, 'a> 
             "Maximum number of heartbeats the Relayer can miss before falling back to the normal \
              TPU pipeline.",
         )
-        .default_value(default_value)
+        .default_value("3")
 }
 
 pub fn shred_receiver_address<'a>() -> Arg<'a, 'a> {
