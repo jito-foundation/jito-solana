@@ -1,9 +1,8 @@
 use {
     super::TipRouterSnapshotConfig,
     clap::{Arg, ArgMatches},
-    solana_clap_utils::input_validators::is_pubkey,
-    solana_pubkey::Pubkey,
-    std::{path::PathBuf, str::FromStr},
+    solana_clap_utils::{input_parsers::pubkey_of, input_validators::is_pubkey},
+    std::path::PathBuf,
 };
 
 const ENABLE_ARG: &str = "enable_tip_router_snapshot_service";
@@ -18,8 +17,13 @@ pub fn args<'a, 'b>() -> Vec<Arg<'a, 'b>> {
         Arg::with_name(ENABLE_ARG)
             .long("enable-tip-router-snapshot-service")
             .takes_value(false)
-            .requires("no_voting")
-            .requires(OUTPUT_DIR_ARG)
+            .requires_all(&[
+                "no_voting",
+                OUTPUT_DIR_ARG,
+                TIP_DISTRIBUTION_PROGRAM_ID_ARG,
+                PRIORITY_FEE_DISTRIBUTION_PROGRAM_ID_ARG,
+                TIP_PAYMENT_PROGRAM_ID_ARG,
+            ])
             .help("Enable the Jito tip-router snapshot service; requires --no-voting"),
         Arg::with_name(OUTPUT_DIR_ARG)
             .long("tip-router-snapshot-output-dir")
@@ -51,51 +55,70 @@ pub fn args<'a, 'b>() -> Vec<Arg<'a, 'b>> {
     ]
 }
 
-pub fn config_from_matches(
-    matches: &ArgMatches,
-) -> Result<Option<TipRouterSnapshotConfig>, clap::Error> {
-    if !matches.is_present(ENABLE_ARG) {
-        return Ok(None);
-    }
-
-    let output_dir = matches.value_of(OUTPUT_DIR_ARG).ok_or_else(|| {
-        clap::Error::with_description(
-            "The --tip-router-snapshot-output-dir <PATH> argument is required when \
-             --enable-tip-router-snapshot-service is supplied",
-            clap::ErrorKind::ArgumentNotFound,
-        )
-    })?;
-
-    Ok(Some(TipRouterSnapshotConfig {
-        output_dir: PathBuf::from(output_dir),
-        tip_distribution_program_id: parse_required_pubkey(
-            matches,
-            TIP_DISTRIBUTION_PROGRAM_ID_ARG,
-        )?,
-        priority_fee_distribution_program_id: parse_required_pubkey(
-            matches,
-            PRIORITY_FEE_DISTRIBUTION_PROGRAM_ID_ARG,
-        )?,
-        tip_payment_program_id: parse_required_pubkey(matches, TIP_PAYMENT_PROGRAM_ID_ARG)?,
-    }))
+/// Every value is present and valid: clap enforces the enable flag's requirements and validators.
+pub fn config_from_matches(matches: &ArgMatches) -> Option<TipRouterSnapshotConfig> {
+    let pubkey = |name| pubkey_of(matches, name).unwrap();
+    matches
+        .is_present(ENABLE_ARG)
+        .then(|| TipRouterSnapshotConfig {
+            output_dir: PathBuf::from(matches.value_of(OUTPUT_DIR_ARG).unwrap()),
+            tip_distribution_program_id: pubkey(TIP_DISTRIBUTION_PROGRAM_ID_ARG),
+            priority_fee_distribution_program_id: pubkey(PRIORITY_FEE_DISTRIBUTION_PROGRAM_ID_ARG),
+            tip_payment_program_id: pubkey(TIP_PAYMENT_PROGRAM_ID_ARG),
+        })
 }
 
-fn parse_required_pubkey(matches: &ArgMatches, arg_name: &str) -> Result<Pubkey, clap::Error> {
-    let value = matches.value_of(arg_name).ok_or_else(|| {
-        clap::Error::with_description(
-            &format!(
-                "The --{} <PUBKEY> argument is required when --enable-tip-router-snapshot-service \
-                 is supplied",
-                arg_name.replace('_', "-"),
-            ),
-            clap::ErrorKind::ArgumentNotFound,
-        )
-    })?;
+#[cfg(test)]
+mod tests {
+    use {super::*, clap::App, solana_pubkey::Pubkey};
 
-    Pubkey::from_str(value).map_err(|err| {
-        clap::Error::with_description(
-            &format!("failed to parse {arg_name} as pubkey: {err}"),
-            clap::ErrorKind::InvalidValue,
-        )
-    })
+    fn parse(args: &[String]) -> clap::Result<Option<TipRouterSnapshotConfig>> {
+        App::new("validator")
+            .arg(Arg::with_name("no_voting").long("no-voting"))
+            .args(&super::args())
+            .get_matches_from_safe(
+                std::iter::once("validator").chain(args.iter().map(String::as_str)),
+            )
+            .map(|matches| config_from_matches(&matches))
+    }
+
+    #[test]
+    fn enable_requires_no_voting_output_dir_and_program_ids() {
+        let ids = [1, 2, 3].map(|n| Pubkey::from([n; 32]));
+        let args = [
+            "--enable-tip-router-snapshot-service".to_string(),
+            "--no-voting".to_string(),
+            "--tip-router-snapshot-output-dir=out".to_string(),
+            format!(
+                "--tip-router-snapshot-tip-distribution-program-id={}",
+                ids[0]
+            ),
+            format!(
+                "--tip-router-snapshot-priority-fee-distribution-program-id={}",
+                ids[1]
+            ),
+            format!("--tip-router-snapshot-tip-payment-program-id={}", ids[2]),
+        ];
+
+        assert_eq!(parse(&[]).unwrap(), None);
+        assert_eq!(
+            parse(&args).unwrap(),
+            Some(TipRouterSnapshotConfig {
+                output_dir: PathBuf::from("out"),
+                tip_distribution_program_id: ids[0],
+                priority_fee_distribution_program_id: ids[1],
+                tip_payment_program_id: ids[2],
+            })
+        );
+        for missing in 1..args.len() {
+            let mut partial = args.to_vec();
+            partial.remove(missing);
+            assert_eq!(
+                parse(&partial).unwrap_err().kind,
+                clap::ErrorKind::MissingRequiredArgument,
+                "without {}",
+                args[missing]
+            );
+        }
+    }
 }

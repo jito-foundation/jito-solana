@@ -216,7 +216,6 @@ impl<Tx> SchedulingCommon<Tx> {
             transactions,
             max_ages,
             revert_on_error: false,
-            respond_with_extra_info: false,
             admission: None,
         };
         self.consume_work_senders[thread_index]

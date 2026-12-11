@@ -2,10 +2,7 @@ use {
     crate::{bam_dependencies::BamConnectionState, proxy::HeartbeatEvent},
     arc_swap::ArcSwap,
     crossbeam_channel::{Receiver, RecvError, TrySendError, select, tick},
-    solana_gossip::{
-        cluster_info::ClusterInfo,
-        contact_info::{self, Protocol},
-    },
+    solana_gossip::{cluster_info::ClusterInfo, contact_info::Protocol},
     solana_perf::packet::PacketBatch,
     solana_streamer::streamer::ChannelSend,
     std::{
@@ -91,43 +88,20 @@ impl FetchStageManager {
         tpu_packet_sender: TpuPacketSender,
         exit: Arc<AtomicBool>,
         bam_enabled: Arc<AtomicU8>,
-        my_fallback_contact_info: contact_info::ContactInfo,
         bam_tpu_info: Arc<ArcSwap<Option<(SocketAddr, SocketAddr)>>>,
     ) -> Self {
-        let t_hdl = Self::start(
-            cluster_info,
-            relayer_heartbeat_rx,
-            tpu_packet_sender,
-            exit,
-            bam_enabled,
-            my_fallback_contact_info,
-            bam_tpu_info,
-        );
-
-        Self { t_hdl }
-    }
-
-    fn start(
-        cluster_info: Arc<ClusterInfo>,
-        relayer_heartbeat_rx: Receiver<HeartbeatEvent>,
-        tpu_packet_sender: TpuPacketSender,
-        exit: Arc<AtomicBool>,
-        bam_enabled: Arc<AtomicU8>,
-        my_fallback_contact_info: contact_info::ContactInfo,
-        bam_tpu_info: Arc<ArcSwap<Option<(SocketAddr, SocketAddr)>>>,
-    ) -> JoinHandle<()> {
-        Builder::new()
+        let my_fallback_contact_info = cluster_info.my_contact_info();
+        let t_hdl = Builder::new()
             .name("fetch-stage-manager".into())
             .spawn(move || {
                 // Initialize the 'brain of the operation'
                 let mut tpu_state_machine = FetchStageTpuStateMachine::new(
                     tpu_packet_sender,
                     bam_enabled.clone(),
-                    TpuAddresses {
-                        tpu_addr: my_fallback_contact_info.tpu(Protocol::QUIC).unwrap(),
-                        tpu_forward_addr: my_fallback_contact_info
-                            .tpu_forwards(Protocol::QUIC)
-                            .unwrap(),
+                    TpuState {
+                        tpu_type: TpuConnectionType::Original,
+                        addr: my_fallback_contact_info.tpu(Protocol::QUIC).unwrap(),
+                        fwd_addr: my_fallback_contact_info.tpu_forwards(Protocol::QUIC).unwrap(),
                     },
                     bam_tpu_info,
                     cluster_info,
@@ -158,7 +132,8 @@ impl FetchStageManager {
                     }
                 }
             })
-            .unwrap()
+            .unwrap();
+        Self { t_hdl }
     }
 
     pub fn join(self) -> thread::Result<()> {
@@ -166,20 +141,10 @@ impl FetchStageManager {
     }
 }
 
-/// TPU addresses container
-#[derive(Clone, Copy)]
-struct TpuAddresses {
-    /// Standard TPU address for public traffic
-    tpu_addr: SocketAddr,
-
-    /// TPU forward address for other validators
-    tpu_forward_addr: SocketAddr,
-}
-
 /// Information about a relayer that is heartbeating
 struct HeartbeatingRelayerInfo {
     /// TPU addresses received from relayer heartbeats
-    tpu_addresses: TpuAddresses,
+    tpu_addresses: HeartbeatEvent,
 
     /// When the first heartbeat after the last missed-heartbeat gap was received
     first_heartbeat: Instant,
@@ -213,7 +178,7 @@ struct FetchStageTpuStateMachine {
     bam_enabled: Arc<AtomicU8>,
 
     /// Fallback TPU addresses
-    original_tpu_info: TpuAddresses,
+    original_tpu_info: TpuState,
 
     /// Relayer heartbeat tracking
     relayer_info: Option<HeartbeatingRelayerInfo>,
@@ -241,7 +206,7 @@ impl FetchStageTpuStateMachine {
     fn new(
         tpu_packet_sender: TpuPacketSender,
         bam_enabled: Arc<AtomicU8>,
-        original_tpu_info: TpuAddresses,
+        original_tpu_info: TpuState,
         bam_tpu_info: Arc<ArcSwap<Option<(SocketAddr, SocketAddr)>>>,
         cluster_info: Arc<ClusterInfo>,
         max_time_between_relayer_heartbeats: Duration,
@@ -250,11 +215,7 @@ impl FetchStageTpuStateMachine {
         Self {
             tpu_packet_sender,
             bam_enabled,
-            current_tpu_state: TpuState {
-                tpu_type: TpuConnectionType::Original,
-                addr: original_tpu_info.tpu_addr,
-                fwd_addr: original_tpu_info.tpu_forward_addr,
-            },
+            current_tpu_state: original_tpu_info,
             heartbeats_received: 0,
             original_tpu_info,
             relayer_info: None,
@@ -274,47 +235,31 @@ impl FetchStageTpuStateMachine {
     // NOTE: For BAM and Relayer sockets we add +6.
     // Those systems still conform to legacy pre v4.X agave offsetting scheme, so the TPU port is actually 6 higher than the one returned from them.
     fn get_next_tpu_state(&self) -> TpuState {
+        let plus6 = |tpu_type, (addr, fwd_addr): (SocketAddr, SocketAddr)| TpuState {
+            tpu_type,
+            addr: SocketAddr::new(addr.ip(), addr.port().saturating_add(6)),
+            fwd_addr: SocketAddr::new(fwd_addr.ip(), fwd_addr.port().saturating_add(6)),
+        };
+
         // BAM has the highest priority.
         // We'll always advertise BAM TPU even if relayer-url is set.
         if self.is_bam_connected()
-            && let Some((addr, fwd_addr)) = self.bam_tpu_info.load().as_ref()
+            && let Some(bam_tpu_info) = **self.bam_tpu_info.load()
         {
-            return TpuState {
-                tpu_type: TpuConnectionType::Bam,
-                addr: SocketAddr::new(addr.ip(), addr.port().saturating_add(6)),
-                fwd_addr: SocketAddr::new(fwd_addr.ip(), fwd_addr.port().saturating_add(6)),
-            };
+            return plus6(TpuConnectionType::Bam, bam_tpu_info);
         }
 
         // Relayer has second priority
-        if self.relayer_info.as_ref().is_some_and(|info| {
+        if let Some(relayer_info) = self.relayer_info.as_ref().filter(|info| {
             let now = Instant::now();
             now.duration_since(info.last_heartbeat) < self.max_time_between_relayer_heartbeats
                 && now.duration_since(info.first_heartbeat) > self.relayer_tpu_enable_delay
         }) {
-            let relayer_addr = self.relayer_info.as_ref().unwrap().tpu_addresses.tpu_addr;
-            let relayer_fwd_addr = self
-                .relayer_info
-                .as_ref()
-                .unwrap()
-                .tpu_addresses
-                .tpu_forward_addr;
-            return TpuState {
-                tpu_type: TpuConnectionType::Relayer,
-                addr: SocketAddr::new(relayer_addr.ip(), relayer_addr.port().saturating_add(6)),
-                fwd_addr: SocketAddr::new(
-                    relayer_fwd_addr.ip(),
-                    relayer_fwd_addr.port().saturating_add(6),
-                ),
-            };
+            return plus6(TpuConnectionType::Relayer, relayer_info.tpu_addresses);
         }
 
         // Default to original TPU
-        TpuState {
-            tpu_type: TpuConnectionType::Original,
-            addr: self.original_tpu_info.tpu_addr,
-            fwd_addr: self.original_tpu_info.tpu_forward_addr,
-        }
+        self.original_tpu_info
     }
 
     /// Evaluate the current state and make transitions as needed
@@ -325,13 +270,13 @@ impl FetchStageTpuStateMachine {
         if let Some(addr) = contact_info.tpu(Protocol::QUIC)
             && addr != self.current_tpu_state.addr
         {
-            self.original_tpu_info.tpu_addr = addr;
+            self.original_tpu_info.addr = addr;
             self.current_tpu_state.addr = addr;
         }
         if let Some(addr) = contact_info.tpu_forwards(Protocol::QUIC)
             && addr != self.current_tpu_state.fwd_addr
         {
-            self.original_tpu_info.tpu_forward_addr = addr;
+            self.original_tpu_info.fwd_addr = addr;
             self.current_tpu_state.fwd_addr = addr;
         }
 
@@ -404,37 +349,27 @@ impl FetchStageTpuStateMachine {
     }
 
     /// Process a relayer heartbeat message; returns false if we should shut down
-    fn handle_relayer_message(
-        &mut self,
-        tpu_info: Result<(SocketAddr, SocketAddr), RecvError>,
-    ) -> bool {
-        let Ok((tpu_addr, tpu_forward_addr)) = tpu_info else {
+    fn handle_relayer_message(&mut self, tpu_info: Result<HeartbeatEvent, RecvError>) -> bool {
+        let Ok(tpu_addresses) = tpu_info else {
             warn!("relayer heartbeat receiver disconnected, shutting down");
             return false;
         };
 
         let now = Instant::now();
         self.heartbeats_received += 1;
-        if let Some(relayer_info) = self.relayer_info.as_mut() {
-            // Heartbeats stopped long enough to time out: restart the enable delay.
-            if now.duration_since(relayer_info.last_heartbeat)
-                >= self.max_time_between_relayer_heartbeats
-            {
-                relayer_info.first_heartbeat = now;
-            }
-            relayer_info.last_heartbeat = now;
-            relayer_info.tpu_addresses.tpu_addr = tpu_addr;
-            relayer_info.tpu_addresses.tpu_forward_addr = tpu_forward_addr;
-        } else {
-            self.relayer_info = Some(HeartbeatingRelayerInfo {
-                tpu_addresses: TpuAddresses {
-                    tpu_addr,
-                    tpu_forward_addr,
-                },
-                first_heartbeat: now,
-                last_heartbeat: now,
-            });
+        let relayer_info = self.relayer_info.get_or_insert(HeartbeatingRelayerInfo {
+            tpu_addresses,
+            first_heartbeat: now,
+            last_heartbeat: now,
+        });
+        // Heartbeats stopped long enough to time out: restart the enable delay.
+        if now.duration_since(relayer_info.last_heartbeat)
+            >= self.max_time_between_relayer_heartbeats
+        {
+            relayer_info.first_heartbeat = now;
         }
+        relayer_info.last_heartbeat = now;
+        relayer_info.tpu_addresses = tpu_addresses;
         true
     }
 
@@ -485,9 +420,7 @@ mod tests {
         packet_rx: &agave_wake_channel::Receiver<PacketBatch>,
         expected: TpuState,
     ) {
-        assert_eq!(brain.current_tpu_state.tpu_type, expected.tpu_type);
-        assert_eq!(brain.current_tpu_state.addr, expected.addr);
-        assert_eq!(brain.current_tpu_state.fwd_addr, expected.fwd_addr);
+        assert_eq!(brain.current_tpu_state, expected);
 
         assert_eq!(
             cluster_info.my_contact_info().tpu(Protocol::QUIC).unwrap(),
@@ -539,14 +472,14 @@ mod tests {
         }
     }
 
+    const HEARTBEAT_CHECK_INTERVAL: Duration = Duration::from_secs(1);
+    const TEST_RELAYER_TPU_ENABLE_DELAY: Duration = Duration::from_secs(1);
+
     struct TestContext {
         cluster_info: Arc<ClusterInfo>,
         bam_enabled: Arc<AtomicU8>,
-        original_tpu_info: TpuAddresses,
+        original_tpu_info: TpuState,
         bam_tpu_info: Arc<ArcSwap<Option<(SocketAddr, SocketAddr)>>>,
-        heartbeat_check_interval: Duration,
-        relayer_tpu_enable_delay: Duration,
-        _packet_tx: agave_wake_channel::Sender<PacketBatch>,
         packet_rx: agave_wake_channel::Receiver<PacketBatch>,
         brain: FetchStageTpuStateMachine,
     }
@@ -554,26 +487,25 @@ mod tests {
     fn setup_test() -> TestContext {
         let cluster_info = new_test_cluster_info();
         let bam_enabled = Arc::new(AtomicU8::new(BamConnectionState::Disconnected as u8));
-        let original_tpu_info = TpuAddresses {
-            tpu_addr: cluster_info.my_contact_info().tpu(Protocol::QUIC).unwrap(),
-            tpu_forward_addr: cluster_info
+        let original_tpu_info = TpuState {
+            tpu_type: TpuConnectionType::Original,
+            addr: cluster_info.my_contact_info().tpu(Protocol::QUIC).unwrap(),
+            fwd_addr: cluster_info
                 .my_contact_info()
                 .tpu_forwards(Protocol::QUIC)
                 .unwrap(),
         };
         let bam_tpu_info = Arc::new(ArcSwap::new(Arc::new(None)));
-        let heartbeat_check_interval = Duration::from_secs(1);
-        let relayer_tpu_enable_delay = Duration::from_secs(1);
         let (packet_tx, packet_rx) = agave_wake_channel::unbounded();
 
         let brain = FetchStageTpuStateMachine::new(
-            TpuPacketSender::new(packet_tx.clone()),
+            TpuPacketSender::new(packet_tx),
             bam_enabled.clone(),
             original_tpu_info,
             bam_tpu_info.clone(),
             cluster_info.clone(),
-            heartbeat_check_interval,
-            relayer_tpu_enable_delay,
+            HEARTBEAT_CHECK_INTERVAL,
+            TEST_RELAYER_TPU_ENABLE_DELAY,
         );
 
         TestContext {
@@ -581,9 +513,6 @@ mod tests {
             bam_enabled,
             original_tpu_info,
             bam_tpu_info,
-            heartbeat_check_interval,
-            relayer_tpu_enable_delay,
-            _packet_tx: packet_tx,
             packet_rx,
             brain,
         }
@@ -593,19 +522,11 @@ mod tests {
     fn test_original_to_relayer_and_back_switch() {
         let TestContext {
             cluster_info,
-            original_tpu_info,
-            heartbeat_check_interval,
-            relayer_tpu_enable_delay,
-            _packet_tx,
+            original_tpu_info: original,
             packet_rx,
             mut brain,
             ..
         } = setup_test();
-        let original = TpuState {
-            tpu_type: TpuConnectionType::Original,
-            addr: original_tpu_info.tpu_addr,
-            fwd_addr: original_tpu_info.tpu_forward_addr,
-        };
 
         // Initially should be original and packets should be forwarded
         check_state(&mut brain, &cluster_info, &packet_rx, original);
@@ -632,14 +553,14 @@ mod tests {
         check_state(&mut brain, &cluster_info, &packet_rx, original);
 
         // A gap longer than the heartbeat timeout restarts relayer_tpu_enable_delay
-        thread::sleep(heartbeat_check_interval.saturating_mul(2));
+        thread::sleep(HEARTBEAT_CHECK_INTERVAL.saturating_mul(2));
         assert!(brain.handle_relayer_message(relayer_heartbeat));
         assert!(brain.state_machine_tick());
         check_state(&mut brain, &cluster_info, &packet_rx, original);
 
         // Heartbeat within the timeout until relayer_tpu_enable_delay has passed
         for _ in 0..10 {
-            thread::sleep(relayer_tpu_enable_delay / 5);
+            thread::sleep(TEST_RELAYER_TPU_ENABLE_DELAY / 5);
             assert!(brain.handle_relayer_message(relayer_heartbeat));
         }
         assert!(brain.state_machine_tick());
@@ -658,8 +579,8 @@ mod tests {
         assert!(brain.state_machine_tick());
         check_state(&mut brain, &cluster_info, &packet_rx, expected_relayer);
 
-        // Simulate relayer heartbeat timeout by waiting longer than heartbeat_check_interval
-        thread::sleep(heartbeat_check_interval.saturating_mul(2));
+        // Simulate relayer heartbeat timeout by waiting longer than HEARTBEAT_CHECK_INTERVAL
+        thread::sleep(HEARTBEAT_CHECK_INTERVAL.saturating_mul(2));
         assert!(brain.state_machine_tick());
         // Should have switched back to original and packets should be forwarded
         let original = TpuState {
@@ -674,18 +595,12 @@ mod tests {
         let TestContext {
             cluster_info,
             bam_enabled,
-            original_tpu_info,
+            original_tpu_info: original,
             bam_tpu_info,
-            _packet_tx,
             packet_rx,
             mut brain,
             ..
         } = setup_test();
-        let original = TpuState {
-            tpu_type: TpuConnectionType::Original,
-            addr: original_tpu_info.tpu_addr,
-            fwd_addr: original_tpu_info.tpu_forward_addr,
-        };
 
         // Initially should be original and packets should be forwarded
         check_state(&mut brain, &cluster_info, &packet_rx, original);
@@ -719,8 +634,6 @@ mod tests {
             cluster_info,
             bam_enabled,
             bam_tpu_info,
-            relayer_tpu_enable_delay,
-            _packet_tx,
             packet_rx,
             mut brain,
             ..
@@ -749,7 +662,7 @@ mod tests {
 
         // Heartbeat past relayer_tpu_enable_delay; should still not switch since BAM is connected
         for _ in 0..10 {
-            thread::sleep(relayer_tpu_enable_delay / 5);
+            thread::sleep(TEST_RELAYER_TPU_ENABLE_DELAY / 5);
             assert!(brain.handle_relayer_message(relayer_heartbeat));
         }
         assert!(brain.state_machine_tick());

@@ -33,6 +33,8 @@ ARGS=(
   --verbose
   --exclude solana-local-cluster
   --no-tests=warn
+  # Also runs the validator's feature-gated tip-router tests.
+  --features agave-validator/tip-router
 )
 
 _ cargo nextest run "${ARGS[@]}"

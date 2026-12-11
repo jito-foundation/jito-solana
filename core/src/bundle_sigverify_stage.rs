@@ -19,7 +19,7 @@ pub struct BundleSigverifyStage {
 
 impl BundleSigverifyStage {
     pub fn new(
-        thread_pool: Arc<ThreadPool>,
+        thread_pool: ThreadPool,
         receiver: Receiver<Vec<PacketBundle>>,
         sender: Sender<VerifiedPacketBundle>,
         exit: Arc<AtomicBool>,
@@ -33,7 +33,7 @@ impl BundleSigverifyStage {
     }
 
     fn sigverify_service(
-        thread_pool: Arc<ThreadPool>,
+        thread_pool: ThreadPool,
         receiver: Receiver<Vec<PacketBundle>>,
         sender: Sender<VerifiedPacketBundle>,
         exit: Arc<AtomicBool>,
@@ -121,67 +121,23 @@ impl BundleSigverifyStage {
 mod tests {
     use {
         super::*,
+        crate::banking_stage::transaction_scheduler::bam_receive_and_buffer::tests::large_v1_transfer_transaction,
         crossbeam_channel::bounded,
         solana_hash::Hash,
-        solana_instruction::Instruction,
         solana_keypair::{Keypair, Signature},
-        solana_message::{VersionedMessage, v1},
-        solana_packet::PACKET_DATA_SIZE,
         solana_perf::{
             packet::{BytesPacket, PacketBatch},
             test_tx::test_tx,
         },
-        solana_signature::SIGNATURE_BYTES,
-        solana_signer::Signer,
-        solana_system_interface::program as system_program,
-        solana_transaction::{Transaction, versioned::VersionedTransaction},
+        solana_transaction::Transaction,
     };
-
-    fn v1_transaction_with_wire_size(target_size: usize) -> VersionedTransaction {
-        let payer = Keypair::new();
-        let blockhash = Hash::new_unique();
-        let base_instruction = Instruction::new_with_bytes(system_program::id(), &[], vec![]);
-        let base_message = v1::Message::try_compile_with_config(
-            &payer.pubkey(),
-            &[base_instruction],
-            blockhash,
-            v1::TransactionConfig::empty(),
-        )
-        .expect("compile base v1 message");
-        let signature_count = usize::from(base_message.header.num_required_signatures);
-        let base_wire_size = core::mem::size_of_val(&v1::V1_PREFIX)
-            + base_message.size()
-            + signature_count * SIGNATURE_BYTES;
-        let padding_len = target_size
-            .checked_sub(base_wire_size)
-            .expect("target size can fit v1 transaction padding");
-        let padding = vec![0; padding_len];
-        let instruction = Instruction::new_with_bytes(system_program::id(), &padding, vec![]);
-        let message = v1::Message::try_compile_with_config(
-            &payer.pubkey(),
-            &[instruction],
-            blockhash,
-            v1::TransactionConfig::empty(),
-        )
-        .expect("compile padded v1 message");
-        let transaction = VersionedTransaction::try_new(VersionedMessage::V1(message), &[&payer])
-            .expect("sign v1 transaction");
-
-        assert_eq!(
-            wincode::serialize(&transaction)
-                .expect("serialize v1 transaction")
-                .len(),
-            target_size
-        );
-        transaction
-    }
 
     fn start_stage(
         unverified_receiver: Receiver<Vec<PacketBundle>>,
         verified_sender: Sender<VerifiedPacketBundle>,
         exit: &Arc<AtomicBool>,
     ) -> BundleSigverifyStage {
-        let thread_pool = Arc::new(rayon::ThreadPoolBuilder::new().build().unwrap());
+        let thread_pool = rayon::ThreadPoolBuilder::new().build().unwrap();
         BundleSigverifyStage::new(
             thread_pool,
             unverified_receiver,
@@ -191,15 +147,12 @@ mod tests {
     }
 
     fn packet_bundle(transactions: &[Transaction]) -> PacketBundle {
-        PacketBundle::new(
-            PacketBatch::from(
-                transactions
-                    .iter()
-                    .map(|tx| BytesPacket::from_data(tx).unwrap())
-                    .collect::<Vec<_>>(),
-            ),
-            "".to_string(),
-        )
+        PacketBundle::new(PacketBatch::from(
+            transactions
+                .iter()
+                .map(|tx| BytesPacket::from_data(tx).unwrap())
+                .collect::<Vec<_>>(),
+        ))
     }
 
     #[test]
@@ -220,35 +173,22 @@ mod tests {
 
         let stage = start_stage(unverified_receiver, verified_sender, &exit);
 
-        let verified_bundle_1 = verified_receiver.recv().unwrap();
-        assert_eq!(verified_bundle_1.batch().len(), 3);
-        assert!(
-            verified_bundle_1
+        for txs in [txs_1, txs_2] {
+            let verified_bundle = verified_receiver.recv().unwrap();
+            assert_eq!(verified_bundle.batch().len(), txs.len());
+            assert!(
+                verified_bundle
+                    .batch()
+                    .iter()
+                    .all(|packet| !packet.meta().discard())
+            );
+            let txs_after: Vec<Transaction> = verified_bundle
                 .batch()
                 .iter()
-                .all(|packet| !packet.meta().discard())
-        );
-        let txs_1_after: Vec<Transaction> = verified_bundle_1
-            .batch()
-            .iter()
-            .map(|packet| bincode::deserialize(packet.data(..).unwrap()).unwrap())
-            .collect();
-        assert_eq!(txs_1, txs_1_after);
-
-        let verified_bundle_2 = verified_receiver.recv().unwrap();
-        assert_eq!(verified_bundle_2.batch().len(), 4);
-        assert!(
-            verified_bundle_2
-                .batch()
-                .iter()
-                .all(|packet| !packet.meta().discard())
-        );
-        let txs_2_after: Vec<Transaction> = verified_bundle_2
-            .batch()
-            .iter()
-            .map(|packet| bincode::deserialize(packet.data(..).unwrap()).unwrap())
-            .collect();
-        assert_eq!(txs_2, txs_2_after);
+                .map(|packet| bincode::deserialize(packet.data(..).unwrap()).unwrap())
+                .collect();
+            assert_eq!(txs, txs_after);
+        }
 
         exit.store(true, Ordering::Relaxed);
         stage.join().unwrap();
@@ -285,14 +225,11 @@ mod tests {
         let (unverified_sender, unverified_receiver) = bounded(1024);
         let (verified_sender, verified_receiver) = bounded(1024);
         let exit = Arc::new(AtomicBool::new(false));
-        let transaction = v1_transaction_with_wire_size(PACKET_DATA_SIZE + 1);
-        let packet_bundle = PacketBundle::new(
-            PacketBatch::from(vec![BytesPacket::from_bytes(
-                None,
-                wincode::serialize(&transaction).unwrap(),
-            )]),
-            "".to_string(),
-        );
+        let transaction = large_v1_transfer_transaction(&Keypair::new(), Hash::new_unique());
+        let packet_bundle = PacketBundle::new(PacketBatch::from(vec![BytesPacket::from_bytes(
+            None,
+            wincode::serialize(&transaction).unwrap(),
+        )]));
 
         unverified_sender.send(vec![packet_bundle]).unwrap();
 

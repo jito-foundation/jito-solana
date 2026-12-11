@@ -5,7 +5,7 @@ use {
         broadcast_utils::{self, BroadcastItem, ReceiveResults},
         *,
     },
-    crate::{ShredReceiverAddresses, cluster_nodes::ClusterNodesCache},
+    crate::cluster_nodes::ClusterNodesCache,
     agave_votor::event::VotorEventSender,
     agave_votor_messages::{
         consensus_message::{Block, BlockId},
@@ -24,7 +24,11 @@ use {
     solana_runtime::bank::{Bank, BankId},
     solana_sha256_hasher::hashv,
     solana_time_utils::AtomicInterval,
+<<<<<<< HEAD
     std::{borrow::Cow, collections::VecDeque, net::SocketAddr, sync::RwLock},
+=======
+    std::{collections::VecDeque, sync::RwLock},
+>>>>>>> 171db456b7 (refactor: trim the Jito patch without changing behaviour (#1853))
 };
 
 // Expect blacklist events to be extremely rare, so we can tightly bound the
@@ -348,10 +352,7 @@ impl StandardBroadcastRun {
             cluster_info,
             BroadcastSocket::Udp(sock),
             bank_forks,
-            &ArcSwap::default(),
-            &ArcSwap::default(),
-            &ArcSwap::default(),
-            &ArcSwap::default(),
+            &ShredReceivers::default(),
             &shred_receiver_socket,
         );
         let _ = self.record(&brecv, blockstore, &mut pinnable_slice, &mut write_batch);
@@ -374,14 +375,14 @@ impl StandardBroadcastRun {
             bank,
             last_tick_height,
         } = receive_results;
-        let slot = bank.slot();
-        if self.is_broadcast_blacklisted(slot) {
-            return Ok(());
-        }
         let component = match item {
             BroadcastItem::SlotStart => None,
             BroadcastItem::Component(component) => Some(component),
         };
+
+        if self.is_broadcast_blacklisted(bank.slot()) {
+            return Ok(());
+        }
 
         if self.is_broadcast_blacklisted(bank.parent_slot()) {
             self.blacklist_broadcast_slot(bank.slot());
@@ -711,16 +712,18 @@ impl BroadcastRun for StandardBroadcastRun {
             &mut process_stats,
         )
     }
+<<<<<<< HEAD
     fn transmit(
+=======
+
+    pub(super) fn transmit(
+>>>>>>> 171db456b7 (refactor: trim the Jito patch without changing behaviour (#1853))
         &mut self,
         receiver: &TransmitReceiver,
         cluster_info: &ClusterInfo,
         sock: BroadcastSocket,
         bank_forks: &RwLock<BankForks>,
-        shredstream_receiver_address: &ArcSwap<Option<SocketAddr>>,
-        shred_receiver_addresses: &ArcSwap<ShredReceiverAddresses>,
-        bam_shred_receiver_addresses: &ArcSwap<ShredReceiverAddresses>,
-        multicast_receiver_address: &ArcSwap<Option<SocketAddr>>,
+        shred_receivers: &ShredReceivers,
         shred_receiver_socket: &UdpSocket,
     ) -> Result<()> {
         let (shreds, batch_info) = receiver.recv()?;
@@ -731,10 +734,10 @@ impl BroadcastRun for StandardBroadcastRun {
             shreds,
             batch_info,
             bank_forks,
-            &shredstream_receiver_address.load(),
-            &shred_receiver_addresses.load(),
-            &bam_shred_receiver_addresses.load(),
-            &multicast_receiver_address.load(),
+            &shred_receivers.shredstream.load(),
+            &shred_receivers.configured.load(),
+            &shred_receivers.bam.load(),
+            &shred_receivers.multicast.load(),
         )
     }
     fn record<'db>(

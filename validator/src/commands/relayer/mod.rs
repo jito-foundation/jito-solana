@@ -1,7 +1,6 @@
 use {
     crate::{
         admin_rpc_service,
-        cli::DefaultArgs,
         commands::{Result, jito_args},
     },
     clap::{App, ArgMatches, SubCommand, value_t_or_exit},
@@ -9,16 +8,12 @@ use {
     std::path::Path,
 };
 
-pub fn command(default_args: &DefaultArgs) -> App<'_, '_> {
+pub fn command<'a>() -> App<'a, 'a> {
     SubCommand::with_name("set-relayer-config")
         .about("Set configuration for connection to a relayer")
         .arg(jito_args::relayer_url().required(true))
-        .arg(jito_args::relayer_expected_heartbeat_interval_ms(
-            &default_args.relayer_expected_heartbeat_interval_ms,
-        ))
-        .arg(jito_args::relayer_max_failed_heartbeats(
-            &default_args.relayer_max_failed_heartbeats,
-        ))
+        .arg(jito_args::relayer_expected_heartbeat_interval_ms())
+        .arg(jito_args::relayer_max_failed_heartbeats())
 }
 
 pub fn execute(subcommand_matches: &ArgMatches, ledger_path: &Path) -> Result<()> {

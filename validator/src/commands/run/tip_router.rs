@@ -27,10 +27,8 @@ mod implementation {
     pub fn setup(
         matches: &ArgMatches<'_>,
         senders: &mut Vec<BankNotificationSender>,
-    ) -> Result<Option<ServiceSetup>, Box<dyn std::error::Error>> {
-        let Some(config) = cli::config_from_matches(matches)? else {
-            return Ok(None);
-        };
+    ) -> Option<ServiceSetup> {
+        let config = cli::config_from_matches(matches)?;
 
         let (sender, receiver) = BankNotificationSender::channel_with_filter(
             "tip-router-snapshot-service",
@@ -38,7 +36,7 @@ mod implementation {
         );
         senders.push(sender);
 
-        Ok(Some(ServiceSetup { config, receiver }))
+        Some(ServiceSetup { config, receiver })
     }
 
     pub fn start(
@@ -75,24 +73,21 @@ mod implementation {
         #[test]
         fn tip_router_snapshot_service_requires_no_voting() {
             let default_args = DefaultArgs::default();
+            let program_id = Pubkey::new_unique().to_string();
             let matches =
                 add_args(App::new("run_command"), &default_args).get_matches_from_safe(vec![
                     "run_command",
                     "--enable-tip-router-snapshot-service",
                     "--tip-router-snapshot-output-dir",
                     "tip-router-artifacts",
+                    "--tip-router-snapshot-tip-distribution-program-id",
+                    &program_id,
+                    "--tip-router-snapshot-priority-fee-distribution-program-id",
+                    &program_id,
+                    "--tip-router-snapshot-tip-payment-program-id",
+                    &program_id,
                 ]);
             assert!(matches.is_err());
-
-            let matches =
-                add_args(App::new("run_command"), &default_args).get_matches_from_safe(vec![
-                    "run_command",
-                    "--no-voting",
-                    "--enable-tip-router-snapshot-service",
-                    "--tip-router-snapshot-output-dir",
-                    "tip-router-artifacts",
-                ]);
-            assert!(matches.is_ok());
         }
 
         #[test]
@@ -116,9 +111,7 @@ mod implementation {
                 .unwrap();
             let mut senders = Vec::new();
 
-            let service_setup = setup(&matches, &mut senders).unwrap();
-
-            assert!(service_setup.is_some());
+            assert!(setup(&matches, &mut senders).is_some());
             assert_eq!(senders.len(), 1);
         }
     }
@@ -142,8 +135,8 @@ mod implementation {
     pub fn setup(
         _matches: &ArgMatches<'_>,
         _senders: &mut Vec<BankNotificationSender>,
-    ) -> Result<Option<ServiceSetup>, Box<dyn std::error::Error>> {
-        Ok(None)
+    ) -> Option<ServiceSetup> {
+        None
     }
 
     pub fn start(

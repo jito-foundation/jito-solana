@@ -13,18 +13,7 @@ validator.
 ## Validator CLI arguments
 
 Pass all of the following arguments in addition to the validator's normal
-configuration:
-
-```text
---no-voting
---enable-tip-router-snapshot-service
---tip-router-snapshot-output-dir <PATH>
---tip-router-snapshot-tip-distribution-program-id <PUBKEY>
---tip-router-snapshot-priority-fee-distribution-program-id <PUBKEY>
---tip-router-snapshot-tip-payment-program-id <PUBKEY>
-```
-
-For example:
+configuration, for example:
 
 ```bash
 agave-validator \
@@ -68,7 +57,8 @@ memory for winner selection.
 The top-level file is the canonical, rooted artifact. Publication creates the
 canonical name with a hard link, so it is atomic and cannot overwrite an
 artifact already published for that epoch. After creating the canonical name,
-the service removes the candidate files it finds for that epoch. Workers
+the service removes the candidate files it finds for that epoch; a cleanup
+failure only logs a warning and reports `cleanup_failed`. Workers
 already in flight may write files after this cleanup. Candidates abandoned
 when the service advances to a newer epoch are deliberately left on disk for
 diagnosis.
@@ -111,8 +101,8 @@ The main boundaries are:
    banks at the same slot remain distinct. Additional boundary children sharing
    a tracked parent reuse its worker or written artifact; each distinct child
    is remembered by `(slot, bank_id)`.
-4. **Frozen-bank capture.** The worker first verifies that the bank is frozen and
-   captures all bank-dependent inputs. Delegations normally come from a
+4. **Frozen-bank capture.** The worker captures all bank-dependent inputs from
+   the frozen parent bank. Delegations normally come from a
    persistent snapshot of the runtime stakes cache; an AccountsDB scan is the
    fallback when that cache contains no delegations. Expensive aggregation and
    sorting proceed on owned data after the worker releases the bank.
@@ -180,23 +170,11 @@ their workers may still complete.
 
 Worker failures are handled as follows:
 
-- A failed or panicked worker for an unrooted candidate drops that candidate
-  and its boundary children from tracking; the service keeps running.
+- A failed worker for an unrooted candidate drops that candidate and its
+  boundary children from tracking; the service keeps running. A worker panic
+  exits the validator through its panic hook; without one, as in tests, it
+  counts as a failed worker.
 - The same failure for the selected winner stops the service with
   `RootedCandidateFailed`.
 - On shutdown, the service waits up to 30 s for in-flight workers. If any are
   still running, it sets `exit` and returns `ArtifactWorkersShutdownTimeout`.
-
-The lifecycle in its compact form is:
-
-```text
-AwaitingCandidate
-    -- eligible Frozen boundary child --> TrackingCandidates
-TrackingCandidates
-    -- additional parent or child ------> TrackingCandidates
-    -- associated boundary child roots -> WinnerPendingPublication
-WinnerPendingPublication
-    -- winner's worker finishes --------> publish artifact
-    -- publish success/already exists --> AwaitingCandidate
-    -- publish failure -----------------> AwaitingCandidate
-```

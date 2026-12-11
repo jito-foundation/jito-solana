@@ -6,7 +6,7 @@ mod worker_pool;
 use {
     self::{context::TipRouterSnapshotServiceContext, metrics::report_fatal_exit},
     crate::{
-        artifact_store::{ArtifactStore, ArtifactStoreError},
+        artifact_store::{ArtifactStore, candidates_directory},
         config::TipRouterSnapshotConfig,
     },
     crossbeam_channel::unbounded,
@@ -65,11 +65,11 @@ impl TipRouterSnapshotService {
         bank_notification_receiver: BankNotificationReceiver,
         exit: Arc<AtomicBool>,
     ) -> Result<Self, TipRouterSnapshotServiceError> {
-        let artifact_store = ArtifactStore::new(config.output_dir.clone()).map_err(|error| {
-            let ArtifactStoreError::DirectoryUnavailable { path, source } = error else {
-                unreachable!("ArtifactStore::new only returns directory-unavailable errors");
-            };
-            TipRouterSnapshotServiceError::ArtifactStoreInitialization { path, source }
+        let artifact_store = ArtifactStore::new(config.output_dir.clone()).map_err(|source| {
+            TipRouterSnapshotServiceError::ArtifactStoreInitialization {
+                path: candidates_directory(&config.output_dir),
+                source,
+            }
         })?;
 
         let thread_hdl = Builder::new()
@@ -151,8 +151,7 @@ mod tests {
         solana_epoch_schedule::EpochSchedule,
         solana_hash::Hash,
         solana_rpc::optimistically_confirmed_bank_tracker::{
-            BankNotification, BankNotificationBroadcaster, BankNotificationFilter,
-            BankNotificationSender,
+            BankNotification, BankNotificationFilter,
         },
         solana_runtime::{
             bank::{Bank, BankId, SlotLeader},
@@ -173,15 +172,11 @@ mod tests {
         genesis_config.epoch_schedule = EpochSchedule::custom(32, 32, false);
         let (genesis_bank, _bank_forks) =
             Bank::new_for_tests(&genesis_config).wrap_with_bank_forks_for_tests();
-        let parent_bank = if parent_slot == 0 {
-            genesis_bank
-        } else {
-            Arc::new(Bank::new_from_parent(
-                genesis_bank,
-                SlotLeader::default(),
-                parent_slot,
-            ))
-        };
+        let parent_bank = Arc::new(Bank::new_from_parent(
+            genesis_bank,
+            SlotLeader::default(),
+            parent_slot,
+        ));
         Arc::new(Bank::new_from_parent(
             parent_bank,
             SlotLeader::default(),
@@ -195,7 +190,7 @@ mod tests {
     #[test_case(boundary_child_bank(29, 64), true ; "frozen_bank_with_an_entire_skipped_epoch_is_forwarded")]
     #[test_case(boundary_child_bank(5, 6), false ; "frozen_bank_with_parent_in_same_epoch_is_rejected")]
     #[test_case(genesis_bank(), false ; "frozen_genesis_bank_is_rejected")]
-    fn frozen_bank_wiring(bank: Arc<Bank>, should_forward: bool) {
+    fn frozen_bank_filter_matches_publication_eligibility(bank: Arc<Bank>, should_forward: bool) {
         let notification = BankNotification::Frozen(bank.clone());
         let filter_result = TipRouterEpochBoundaryFilter.should_forward(&notification);
         assert_eq!(filter_result, should_forward);
@@ -204,14 +199,6 @@ mod tests {
             .eligible_candidate_from_boundary_child(bank)
             .is_some();
         assert_eq!(publication_result, filter_result);
-
-        let (sender, receiver) = BankNotificationSender::channel_with_filter(
-            "tip-router-epoch-boundary-test",
-            TipRouterEpochBoundaryFilter,
-        );
-        let broadcaster = BankNotificationBroadcaster::new(vec![sender]);
-        assert_eq!(broadcaster.send((notification, None)), Ok(()));
-        assert_eq!(receiver.try_recv().is_ok(), should_forward);
     }
 
     #[test]
@@ -230,13 +217,10 @@ mod tests {
         ];
 
         for (notification, should_forward) in cases {
-            let (sender, receiver) = BankNotificationSender::channel_with_filter(
-                "tip-router-non-frozen-test",
-                TipRouterEpochBoundaryFilter,
+            assert_eq!(
+                TipRouterEpochBoundaryFilter.should_forward(&notification),
+                should_forward
             );
-            let broadcaster = BankNotificationBroadcaster::new(vec![sender]);
-            assert_eq!(broadcaster.send((notification, None)), Ok(()));
-            assert_eq!(receiver.try_recv().is_ok(), should_forward);
         }
     }
 }

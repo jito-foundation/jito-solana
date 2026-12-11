@@ -44,9 +44,7 @@ pub struct CustomValidatorConfig {
 
 impl LocalClusterConfig {
     pub fn from_file(path: &str) -> Result<Self, Box<dyn std::error::Error>> {
-        let config_str = std::fs::read_to_string(path)?;
-        let config: LocalClusterConfig = toml::from_str(&config_str)?;
-        Ok(config)
+        Ok(toml::from_str(&std::fs::read_to_string(path)?)?)
     }
 }
 

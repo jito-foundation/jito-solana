@@ -75,7 +75,7 @@ pub(crate) struct EpochBoundaryStakes {
 }
 
 #[derive(Default, Debug)]
-pub struct StakesCache(RwLock<Stakes<StakeAccount>>);
+pub(crate) struct StakesCache(RwLock<Stakes<StakeAccount>>);
 
 impl StakesCache {
     pub(crate) fn new(stakes: Stakes<StakeAccount>) -> Self {
@@ -212,12 +212,16 @@ pub struct Stakes<T: Clone> {
     vote_accounts: VoteAccounts,
 
     /// stake_delegations
+<<<<<<< HEAD
     #[cfg_attr(
         feature = "stable-abi",
         stable_abi_sample(with = "sample_collection_sized(rng, SequenceLenMax(1))")
     )]
     #[wincode(with = "FromIntoIterator<ImblHashMap<Pubkey, T>, BincodeLen>")]
     pub stake_delegations: ImblHashMap<Pubkey, T>,
+=======
+    stake_delegations: ImblHashMap<Pubkey, T>,
+>>>>>>> 171db456b7 (refactor: trim the Jito patch without changing behaviour (#1853))
 
     /// current effective stake delegated to each vote account pubkey
     #[cfg_attr(feature = "stable-abi", stable_abi_sample(with = "Default::default()"))]
