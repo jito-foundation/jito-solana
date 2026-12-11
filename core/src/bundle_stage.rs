@@ -585,6 +585,8 @@ impl BundleStage {
                     return;
                 }
                 Err(err) => {
+                    // Instruction failures and missing accounts fail again on this bank, so do
+                    // not retry them every poll.
                     bundle_stage_metrics.tip_programs_error += 1;
                     error!("tip programs error, not processing bundles: {err:?}");
                     *tip_upkeep_failed_bank_id = Some(bank.bank_id());
