@@ -137,18 +137,6 @@ mod tests {
     }
 
     #[test]
-    fn test_simulate_bundle_calls_at_limit_are_processed() {
-        let (io, simulations) = io();
-        let mut batch: Vec<_> = (0..MAX).map(|id| call(id, SIMULATE_BUNDLE)).collect();
-        batch.push(call(MAX, "ping"));
-        let mut expected: Vec<_> = (0..MAX).map(|id| success(id, "simulated")).collect();
-        expected.push(success(MAX, "pong"));
-
-        assert_eq!(handle(&io, Value::from(batch)), Value::from(expected));
-        assert_eq!(simulations.load(Ordering::Relaxed), MAX);
-    }
-
-    #[test]
     fn test_excess_simulate_bundle_calls_are_rejected_in_place() {
         let (io, simulations) = io();
         let mut batch = vec![call(0, "ping")];
@@ -181,7 +169,9 @@ mod tests {
             .map(|_| json!({"jsonrpc": "2.0", "method": SIMULATE_BUNDLE}))
             .collect();
         batch.extend((0..MAX).map(|id| call(id, SIMULATE_BUNDLE)));
-        let expected: Vec<_> = (0..MAX).map(|id| success(id, "simulated")).collect();
+        batch.push(call(MAX, "ping"));
+        let mut expected: Vec<_> = (0..MAX).map(|id| success(id, "simulated")).collect();
+        expected.push(success(MAX, "pong"));
 
         assert_eq!(handle(&io, Value::from(batch)), Value::from(expected));
         assert_eq!(simulations.load(Ordering::Relaxed), MAX);

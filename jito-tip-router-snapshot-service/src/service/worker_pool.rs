@@ -3,27 +3,16 @@ use {
         CandidateIdentity,
         artifact_store::ArtifactStore,
         config::TipRouterSnapshotConfig,
-        snapshot_worker::{SnapshotWorkerHandle, WorkerCompletion},
+        snapshot_worker::{self, WorkerCompletion},
     },
-    crossbeam_channel::{Receiver, Sender},
+    crossbeam_channel::Sender,
     log::warn,
     solana_runtime::bank::Bank,
-    std::{
-        collections::HashMap,
-        io,
-        sync::Arc,
-        time::{Duration, Instant},
-    },
+    std::{collections::HashMap, io, sync::Arc, thread::JoinHandle},
 };
 
-pub(super) struct WorkerShutdownTimeout {
-    pub(super) worker_count: usize,
-    pub(super) timeout: Duration,
-    pub(super) completions: Vec<WorkerCompletion>,
-}
-
 pub(super) struct SnapshotWorkerPool {
-    workers: HashMap<CandidateIdentity, SnapshotWorkerHandle>,
+    workers: HashMap<CandidateIdentity, JoinHandle<()>>,
     completion_sender: Sender<WorkerCompletion>,
 }
 
@@ -35,6 +24,14 @@ impl SnapshotWorkerPool {
         }
     }
 
+    pub(super) fn len(&self) -> usize {
+        self.workers.len()
+    }
+
+    pub(super) fn is_empty(&self) -> bool {
+        self.workers.is_empty()
+    }
+
     pub(super) fn spawn(
         &mut self,
         config: TipRouterSnapshotConfig,
@@ -42,7 +39,7 @@ impl SnapshotWorkerPool {
         candidate: CandidateIdentity,
         parent_bank: Arc<Bank>,
     ) -> io::Result<()> {
-        let worker = SnapshotWorkerHandle::spawn(
+        let worker = snapshot_worker::spawn(
             config,
             artifact_store,
             candidate,
@@ -62,38 +59,9 @@ impl SnapshotWorkerPool {
             warn!("received duplicate or unknown worker completion for {candidate}");
             return None;
         };
-        Some(worker.join_after_completion(completion))
-    }
-
-    pub(super) fn shutdown_with_timeout(
-        &mut self,
-        completion_receiver: &Receiver<WorkerCompletion>,
-        timeout: Duration,
-    ) -> Result<Vec<WorkerCompletion>, WorkerShutdownTimeout> {
-        let deadline = Instant::now() + timeout;
-        let mut completions = Vec::with_capacity(self.workers.len());
-
-        while !self.workers.is_empty() {
-            let now = Instant::now();
-            if now >= deadline {
-                return Err(WorkerShutdownTimeout {
-                    worker_count: self.workers.len(),
-                    timeout,
-                    completions,
-                });
-            }
-
-            match completion_receiver.recv_timeout(deadline.saturating_duration_since(now)) {
-                Ok(worker_completion) => {
-                    if let Some(completion) = self.complete_worker(worker_completion) {
-                        completions.push(completion);
-                    }
-                }
-                // The pool holds a completion sender, so only `Timeout` is possible.
-                Err(_) => continue,
-            }
-        }
-
-        Ok(completions)
+        // The worker already sent its completion and catches its own panics, so the join
+        // can't fail.
+        let _ = worker.join();
+        Some(completion)
     }
 }

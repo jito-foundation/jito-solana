@@ -2,7 +2,7 @@
 
 use {
     crate::{
-        MAX_SHRED_RECEIVER_ADDRESSES, ShredReceiverAddresses, XdpSender,
+        MAX_SHRED_RECEIVER_ADDRESSES, ShredReceiverAddresses, ShredReceivers, XdpSender,
         cluster_nodes::{
             ClusterNodes, ClusterNodesCache, DATA_PLANE_FANOUT, Error, MAX_NUM_TURBINE_HOPS,
         },
@@ -10,7 +10,6 @@ use {
     agave_votor::event::VotorEvent,
     agave_votor_messages::migration::MigrationStatus,
     agave_worker_pool::{WorkerPool, WorkerPoolConfig},
-    arc_swap::ArcSwap,
     crossbeam_channel::{Receiver, Sender, TrySendError},
     lru::LruCache,
     rand::Rng,
@@ -140,10 +139,7 @@ struct WorkerContext {
     cluster_nodes_cache: Arc<ClusterNodesCache<RetransmitStage>>,
     shred_deduper: Arc<ShredDeduper>,
     max_slots: Arc<MaxSlots>,
-    shred_receiver_addresses: Arc<ArcSwap<ShredReceiverAddresses>>,
-    bam_shred_receiver_addresses: Arc<ArcSwap<ShredReceiverAddresses>>,
-    shredstream_receiver_address: Arc<ArcSwap<Option<SocketAddr>>>,
-    multicast_root_receiver_address: Arc<ArcSwap<Option<SocketAddr>>>,
+    shred_receivers: ShredReceivers,
     stats_sender: Sender<BatchStats>,
 }
 
@@ -365,10 +361,10 @@ fn retransmit_batch(mut shreds: ShredBatch, worker_index: usize, context: &Worke
         .iter()
         .filter_map(|shred| shred::layout::get_slot(shred))
         .collect();
-    let shred_receiver_addresses = context.shred_receiver_addresses.load_full();
-    let bam_shred_receiver_addresses = context.bam_shred_receiver_addresses.load_full();
-    let shredstream_receiver_address = **context.shredstream_receiver_address.load();
-    let multicast_root_receiver_address = **context.multicast_root_receiver_address.load();
+    let shred_receiver_addresses = context.shred_receivers.configured.load_full();
+    let bam_shred_receiver_addresses = context.shred_receivers.bam.load_full();
+    let shredstream_receiver_address = **context.shred_receivers.shredstream.load();
+    let multicast_root_receiver_address = **context.shred_receivers.multicast.load();
     let leader_schedule_cache = context.leader_schedule_cache.as_ref();
     let my_pubkey = context.cluster_info.id();
     let mut leader_schedule_epoch = None;
@@ -643,10 +639,7 @@ impl RetransmitStage {
         slot_status_notifier: Option<SlotStatusNotifier>,
         xdp_sender: Option<XdpSender>,
         votor_event_sender: Sender<VotorEvent>,
-        shredstream_receiver_address: Arc<ArcSwap<Option<SocketAddr>>>,
-        shred_receiver_addresses: Arc<ArcSwap<ShredReceiverAddresses>>,
-        bam_shred_receiver_addresses: Arc<ArcSwap<ShredReceiverAddresses>>,
-        multicast_root_receiver_address: Arc<ArcSwap<Option<SocketAddr>>>,
+        shred_receivers: ShredReceivers,
     ) -> (RetransmitSender, Self) {
         let (sharable_banks, migration_status) = {
             let bank_forks = bank_forks.read().unwrap();
@@ -682,10 +675,7 @@ impl RetransmitStage {
             cluster_nodes_cache: cluster_nodes_cache.clone(),
             shred_deduper: shred_deduper.clone(),
             max_slots,
-            shred_receiver_addresses,
-            bam_shred_receiver_addresses,
-            shredstream_receiver_address,
-            multicast_root_receiver_address,
+            shred_receivers,
             stats_sender,
         });
 

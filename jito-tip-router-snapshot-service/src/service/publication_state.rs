@@ -6,27 +6,11 @@ use {
     std::{collections::HashMap, sync::Arc},
 };
 
-/// Whether a candidate's snapshot worker has finished writing its artifact file.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum ArtifactState {
-    InFlight,
-    Written,
-}
-
 #[derive(Debug)]
 struct TrackedCandidate {
-    artifact_state: ArtifactState,
+    /// Whether the candidate's snapshot worker has finished writing its artifact file.
+    written: bool,
     boundary_children: Vec<(Slot, BankId)>,
-}
-
-impl TrackedCandidate {
-    // Checks to see if the candidate's child bank (the bank kicking off the new
-    // epoch) has been rooted. If so, the candidate is eligible for publication.
-    fn has_rooted_boundary_child(&self, rooted_chain: &[(Slot, BankId)]) -> bool {
-        self.boundary_children
-            .iter()
-            .any(|child| rooted_chain.contains(child))
-    }
 }
 
 // At any given time the service is either:
@@ -146,23 +130,19 @@ impl SnapshotPublicationTracker {
         boundary_child: (Slot, BankId),
     ) {
         let tracked = TrackedCandidate {
-            artifact_state: ArtifactState::InFlight,
+            written: false,
             boundary_children: vec![boundary_child],
         };
         let phase = &mut self.phase;
+        // `can_spawn_candidate` rejected `WinnerPendingPublication` before the spawn.
         match phase {
-            SnapshotPublicationPhase::WinnerPendingPublication { pending_winner } => error!(
-                "could not record spawned tip-router snapshot candidate {candidate}: publication \
-                 of {pending_winner} began after it was admitted"
-            ),
             SnapshotPublicationPhase::TrackingCandidates {
                 candidate_epoch,
                 tracked_candidates,
             } if candidate.epoch == *candidate_epoch => {
                 tracked_candidates.insert(candidate, tracked);
             }
-            SnapshotPublicationPhase::AwaitingCandidate
-            | SnapshotPublicationPhase::TrackingCandidates { .. } => {
+            _ => {
                 *phase = SnapshotPublicationPhase::TrackingCandidates {
                     candidate_epoch: candidate.epoch,
                     tracked_candidates: HashMap::from([(candidate, tracked)]),
@@ -195,11 +175,13 @@ impl SnapshotPublicationTracker {
         // additional identity prevents a competing fork at the same slot from winning.
         // `find` is safe: a rooted chain crosses out of an epoch once, so at most one
         // tracked candidate can have a boundary child in it.
-        let (winner, tracked) = self
-            .tracked_candidates()?
-            .iter()
-            .find(|(_, candidate)| candidate.has_rooted_boundary_child(rooted_chain))?;
-        let (winner, written) = (*winner, tracked.artifact_state == ArtifactState::Written);
+        let (winner, tracked) = self.tracked_candidates()?.iter().find(|(_, candidate)| {
+            candidate
+                .boundary_children
+                .iter()
+                .any(|child| rooted_chain.contains(child))
+        })?;
+        let (winner, written) = (*winner, tracked.written);
 
         debug!(
             "picked tip-router snapshot parent {winner} through a rooted boundary child; rooted \
@@ -237,7 +219,7 @@ impl SnapshotPublicationTracker {
                 // A completion for an untracked candidate belongs to an abandoned epoch;
                 // its durable file is deliberately left untouched.
                 if let Some(tracked) = tracked_candidates.get_mut(&candidate) {
-                    tracked.artifact_state = ArtifactState::Written;
+                    tracked.written = true;
                 }
                 None
             }
@@ -250,18 +232,8 @@ impl SnapshotPublicationTracker {
         }
     }
 
-    pub(super) fn record_winner_publication_failure(&mut self, winner: CandidateIdentity) {
-        if !matches!(
-            self.phase,
-            SnapshotPublicationPhase::WinnerPendingPublication { pending_winner }
-                if pending_winner == winner
-        ) {
-            error!(
-                "could not record failed publication for {winner}: it is not the pending winner"
-            );
-            return;
-        }
-
+    /// Only the pending winner is ever published, so a failure always concerns it.
+    pub(super) fn record_winner_publication_failure(&mut self) {
         self.phase = SnapshotPublicationPhase::AwaitingCandidate;
     }
 
@@ -282,10 +254,7 @@ impl SnapshotPublicationTracker {
     }
 
     pub(super) fn record_winner_published(&mut self, winner: CandidateIdentity) {
-        self.latest_published_epoch = Some(
-            self.latest_published_epoch
-                .map_or(winner.epoch, |epoch| epoch.max(winner.epoch)),
-        );
+        self.latest_published_epoch = self.latest_published_epoch.max(Some(winner.epoch));
         self.phase = SnapshotPublicationPhase::AwaitingCandidate;
     }
 }
