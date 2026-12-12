@@ -140,10 +140,10 @@ pub fn main() {
             commands::bam::execute(subcommand_matches, &ledger_path)
         }
         ("set-shred-receiver-address", Some(subcommand_matches)) => {
-            commands::shred::set_shred_receiver_execute(subcommand_matches, &ledger_path)
+            commands::shred::execute(subcommand_matches, &ledger_path, false)
         }
         ("set-shred-retransmit-receiver-address", Some(subcommand_matches)) => {
-            commands::shred::set_shred_retransmit_receiver_execute(subcommand_matches, &ledger_path)
+            commands::shred::execute(subcommand_matches, &ledger_path, true)
         }
         _ => unreachable!(),
     }

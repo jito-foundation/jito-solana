@@ -7,11 +7,10 @@ use {
         standard_broadcast_run::StandardBroadcastRun,
     },
     crate::{
-        MAX_SHRED_RECEIVER_ADDRESSES, ShredReceiverAddresses, XdpSender,
+        ShredReceiverAddresses, ShredReceivers, XdpSender,
         cluster_nodes::{ClusterNodes, ClusterNodesCache},
     },
     agave_votor::event::VotorEventSender,
-    arc_swap::ArcSwap,
     crossbeam_channel::{
         Receiver, RecvError, RecvTimeoutError, SendError, Sender, TrySendError, bounded,
     },
@@ -171,10 +170,7 @@ impl BroadcastStageType {
         shred_version: u16,
         xdp_sender: Option<XdpSender>,
         votor_event_sender: VotorEventSender,
-        shredstream_receiver_address: Arc<ArcSwap<Option<SocketAddr>>>,
-        shred_receiver_addresses: Arc<ArcSwap<ShredReceiverAddresses>>,
-        bam_shred_receiver_addresses: Arc<ArcSwap<ShredReceiverAddresses>>,
-        multicast_receiver_address: Arc<ArcSwap<Option<SocketAddr>>>,
+        shred_receivers: ShredReceivers,
     ) -> BroadcastStage {
         let migration_status = bank_forks.read().unwrap().migration_status();
         match self {
@@ -193,10 +189,7 @@ impl BroadcastStageType {
                     leader_schedule_cache,
                 ),
                 xdp_sender,
-                shredstream_receiver_address,
-                shred_receiver_addresses,
-                bam_shred_receiver_addresses,
-                multicast_receiver_address,
+                shred_receivers,
             ),
 
             BroadcastStageType::BroadcastDuplicates(config) => BroadcastStage::new(
@@ -214,10 +207,10 @@ impl BroadcastStageType {
                     votor_event_sender,
                 ),
                 xdp_sender,
-                shredstream_receiver_address,
-                Arc::new(ArcSwap::from_pointee(ShredReceiverAddresses::new())),
-                Arc::default(),
-                Arc::new(ArcSwap::from_pointee(None)),
+                ShredReceivers {
+                    shredstream: shred_receivers.shredstream,
+                    ..ShredReceivers::default()
+                },
             ),
         }
     }
@@ -234,17 +227,13 @@ trait BroadcastRun {
         socket_sender: &Sender<(Arc<Vec<Shred>>, Option<BroadcastShredBatchInfo>)>,
         blockstore_sender: &Sender<(Arc<Vec<Shred>>, Option<BroadcastShredBatchInfo>)>,
     ) -> Result<()>;
-    #[allow(clippy::too_many_arguments)]
     fn transmit(
         &mut self,
         receiver: &TransmitReceiver,
         cluster_info: &ClusterInfo,
         sock: BroadcastSocket,
         bank_forks: &RwLock<BankForks>,
-        shredstream_receiver_address: &ArcSwap<Option<SocketAddr>>,
-        shred_receiver_addresses: &ArcSwap<ShredReceiverAddresses>,
-        bam_shred_receiver_addresses: &ArcSwap<ShredReceiverAddresses>,
-        multicast_receiver_address: &ArcSwap<Option<SocketAddr>>,
+        shred_receivers: &ShredReceivers,
         // Dedicated socket bound to 0.0.0.0:0 used only for BAM, multicast, shredstream and
         // ShredReceiverAddresses packets on the UDP path. Kept separate from the main broadcast
         // socket so the OS routing table (not --bind-address) selects the outbound interface
@@ -358,10 +347,7 @@ impl BroadcastStage {
         bank_forks: Arc<RwLock<BankForks>>,
         mut broadcast_stage_run: impl BroadcastRun + Send + 'static + Clone,
         xdp_sender: Option<XdpSender>,
-        shredstream_receiver_address: Arc<ArcSwap<Option<SocketAddr>>>,
-        shred_receiver_addresses: Arc<ArcSwap<ShredReceiverAddresses>>,
-        bam_shred_receiver_addresses: Arc<ArcSwap<ShredReceiverAddresses>>,
-        multicast_receiver_address: Arc<ArcSwap<Option<SocketAddr>>>,
+        shred_receivers: ShredReceivers,
     ) -> Self {
         let (socket_sender, socket_receiver) = bounded(BROADCAST_CHANNEL_CAPACITY);
         let (blockstore_sender, blockstore_receiver) = bounded(BROADCAST_CHANNEL_CAPACITY);
@@ -431,12 +417,8 @@ impl BroadcastStage {
             let cluster_info = cluster_info.clone();
             let bank_forks = bank_forks.clone();
             let xdp_sender = xdp_sender.clone();
-            let shredstream_receiver_address = shredstream_receiver_address.clone();
-            let shred_receiver_addresses = shred_receiver_addresses.clone();
-            let bam_shred_receiver_addresses = bam_shred_receiver_addresses.clone();
-            let multicast_receiver_address = multicast_receiver_address.clone();
+            let shred_receivers = shred_receivers.clone();
             let shred_receiver_socket = shred_receiver_socket.clone();
-
             let run_transmit = move || loop {
                 let sock_variant = match xdp_sender.as_ref() {
                     Some(xdp) => BroadcastSocket::Xdp(xdp),
@@ -451,10 +433,7 @@ impl BroadcastStage {
                     &cluster_info,
                     sock_variant,
                     &bank_forks,
-                    &shredstream_receiver_address,
-                    &shred_receiver_addresses,
-                    &bam_shred_receiver_addresses,
-                    &multicast_receiver_address,
+                    &shred_receivers,
                     &shred_receiver_socket,
                 );
 
@@ -669,11 +648,7 @@ pub fn broadcast_shreds(
         .iter()
         .chain(multicast_receiver_address)
         .chain(shredstream_receiver_address)
-        .chain(
-            shred_receiver_addresses
-                .iter()
-                .take(MAX_SHRED_RECEIVER_ADDRESSES),
-        )
+        .chain(shred_receiver_addresses)
     {
         if !external_addrs.contains(&addr) {
             external_addrs.push(addr);
@@ -732,6 +707,7 @@ impl<T> From<crossbeam_channel::SendError<T>> for Error {
 pub mod test {
     use {
         super::*,
+        crate::MAX_SHRED_RECEIVER_ADDRESSES,
         agave_votor_messages::migration::MigrationStatus,
         crossbeam_channel::bounded,
         rand::Rng,
@@ -886,7 +862,7 @@ pub mod test {
     }
 
     #[test]
-    fn test_external_shred_receivers_are_deduped_and_configured_cap_only() {
+    fn test_external_shred_receivers_are_deduped() {
         let bind_receiver = || {
             let socket = bind_to_localhost_unique().unwrap();
             socket
@@ -906,7 +882,7 @@ pub mod test {
         let main_sender = bind_to_localhost_unique().unwrap();
         let external_sender = bind_to_localhost_unique().unwrap();
         let shredstream_receiver = bind_receiver();
-        let configured_receivers: Vec<_> = (0..=MAX_SHRED_RECEIVER_ADDRESSES)
+        let configured_receivers: Vec<_> = (0..MAX_SHRED_RECEIVER_ADDRESSES)
             .map(|_| bind_receiver())
             .collect();
         let bam_receiver = bind_receiver();
@@ -955,16 +931,16 @@ pub mod test {
         .unwrap();
 
         let external_source = external_sender.local_addr().unwrap();
-        for receiver in configured_receivers[..MAX_SHRED_RECEIVER_ADDRESSES]
-            .iter()
-            .chain([&shredstream_receiver, &bam_receiver, &multicast_receiver])
-        {
+        for receiver in configured_receivers.iter().chain([
+            &shredstream_receiver,
+            &bam_receiver,
+            &multicast_receiver,
+        ]) {
             assert_eq!(recv_source(receiver), external_source);
         }
         for receiver in [
             &shredstream_receiver,
             &configured_receivers[1],
-            &configured_receivers[MAX_SHRED_RECEIVER_ADDRESSES],
             &bam_receiver,
             &multicast_receiver,
         ] {
@@ -1081,10 +1057,7 @@ pub mod test {
                 leader_schedule_cache,
             ),
             None,
-            Arc::default(),
-            Arc::default(),
-            Arc::default(),
-            Arc::default(),
+            ShredReceivers::default(),
         );
 
         MockBroadcastStage {
