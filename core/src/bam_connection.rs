@@ -257,7 +257,9 @@ impl BamConnection {
                     let leader_state_to_send = match outbound {
                         BamOutboundMessage::LeaderState(leader_state) => Some(leader_state),
                         BamOutboundMessage::AtomicTxnBatchResult(result) => {
-                            let mut results = Vec::with_capacity(MAX_OUTBOUND_RESULT_BATCH_SIZE);
+                            let mut results = Vec::with_capacity(
+                                MAX_OUTBOUND_RESULT_BATCH_SIZE.min(1 + outbound_receiver.len()),
+                            );
                             results.push(result);
                             let mut leader_state_to_send = None;
 
