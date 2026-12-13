@@ -83,25 +83,18 @@ impl MulticastShredCheckService {
         multicast_receiver_address: Arc<ArcSwap<Option<SocketAddr>>>,
         multicast_addr: SocketAddr,
     ) {
-        let mut time_until_check = CHECK_INTERVAL;
-
-        // Run first check immediately on startup.
-        Self::apply_multicast_receiver_state(
-            &multicast_receiver_address,
-            Self::has_multicast_route(multicast_addr),
-            multicast_addr,
-        );
-
-        while !exit.load(Ordering::Relaxed) {
-            thread::sleep(EXIT_POLL_INTERVAL);
-            time_until_check = time_until_check.saturating_sub(EXIT_POLL_INTERVAL);
-            if time_until_check == Duration::ZERO {
-                Self::apply_multicast_receiver_state(
-                    &multicast_receiver_address,
-                    Self::has_multicast_route(multicast_addr),
-                    multicast_addr,
-                );
-                time_until_check = CHECK_INTERVAL;
+        // Check on startup, then every CHECK_INTERVAL, polling exit in between.
+        loop {
+            Self::apply_multicast_receiver_state(
+                &multicast_receiver_address,
+                Self::has_multicast_route(multicast_addr),
+                multicast_addr,
+            );
+            for _ in 0..CHECK_INTERVAL.as_millis() / EXIT_POLL_INTERVAL.as_millis() {
+                if exit.load(Ordering::Relaxed) {
+                    return;
+                }
+                thread::sleep(EXIT_POLL_INTERVAL);
             }
         }
     }
@@ -129,14 +122,9 @@ impl MulticastShredCheckService {
     /// Check if a host route (/32) for `multicast_addr` exists in the kernel routing table.
     #[cfg(target_os = "linux")]
     fn has_multicast_route(multicast_addr: SocketAddr) -> bool {
-        let route_data = match std::fs::read_to_string("/proc/net/route") {
-            Ok(data) => data,
-            Err(err) => {
-                warn!("Failed to read /proc/net/route: {err}");
-                return false;
-            }
-        };
-        Self::route_table_contains_addr(&route_data, multicast_addr)
+        std::fs::read_to_string("/proc/net/route")
+            .inspect_err(|err| warn!("Failed to read /proc/net/route: {err}"))
+            .is_ok_and(|data| Self::route_table_contains_addr(&data, multicast_addr))
     }
 
     #[cfg(not(target_os = "linux"))]
@@ -210,6 +198,12 @@ mod tests {
         )
     }
 
+    const BOTH_ROUTES: &str = concat!(
+        "Iface\tDestination\tGateway\tFlags\tRefCnt\tUse\tMetric\tMask\tMTU\tWindow\tIRTT\n",
+        "eth0\t01B254E9\t00000000\t0001\t0\t0\t0\tFFFFFFFF\t0\t0\t0\n",
+        "eth1\t0AB254E9\t00000000\t0001\t0\t0\t0\tFFFFFFFF\t0\t0\t0\n",
+    );
+
     // Route-table parsing
 
     #[test_case(&make_route_table("01B254E9", "FFFFFFFF"), MULTICAST_SHRED_ADDR_MAINNET, true ; "test_route_table_matching_entry_returns_true")]
@@ -219,28 +213,13 @@ mod tests {
     #[test_case("Iface\tDestination\tGateway\neth0\t01B254E9\n", MULTICAST_SHRED_ADDR_MAINNET, false ; "test_route_table_short_line_skipped")]
     #[test_case("Iface\tDestination\tGateway\tFlags\tRefCnt\tUse\tMetric\tMask\tMTU\tWindow\tIRTT\n", MULTICAST_SHRED_ADDR_MAINNET, false ; "test_route_table_header_only_returns_false")]
     #[test_case(&make_route_table("0AB254E9", "FFFFFFFF"), MULTICAST_SHRED_ADDR_TESTNET, true ; "test_route_table_contains_testnet_addr")]
+    #[test_case(BOTH_ROUTES, MULTICAST_SHRED_ADDR_MAINNET, true ; "test_route_table_contains_both_routes_mainnet")]
+    #[test_case(BOTH_ROUTES, MULTICAST_SHRED_ADDR_TESTNET, true ; "test_route_table_contains_both_routes_testnet")]
     fn test_route_table(data: &str, addr: SocketAddr, expected: bool) {
         assert_eq!(
             MulticastShredCheckService::route_table_contains_addr(data, addr),
             expected
         );
-    }
-
-    #[test]
-    fn test_route_table_contains_both_routes() {
-        let data = concat!(
-            "Iface\tDestination\tGateway\tFlags\tRefCnt\tUse\tMetric\tMask\tMTU\tWindow\tIRTT\n",
-            "eth0\t01B254E9\t00000000\t0001\t0\t0\t0\tFFFFFFFF\t0\t0\t0\n",
-            "eth1\t0AB254E9\t00000000\t0001\t0\t0\t0\tFFFFFFFF\t0\t0\t0\n",
-        );
-        assert!(MulticastShredCheckService::route_table_contains_addr(
-            data,
-            MULTICAST_SHRED_ADDR_MAINNET,
-        ));
-        assert!(MulticastShredCheckService::route_table_contains_addr(
-            data,
-            MULTICAST_SHRED_ADDR_TESTNET,
-        ));
     }
 
     // Published receiver state

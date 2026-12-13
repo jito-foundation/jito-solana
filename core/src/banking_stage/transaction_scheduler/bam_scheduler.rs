@@ -20,7 +20,10 @@ use {
                 TransactionResult,
             },
             transaction_scheduler::{
-                bam_utils::{convert_txn_error_to_proto, recover_dependent_nonce_error},
+                bam_utils::{
+                    convert_txn_error_to_proto, recover_dependent_nonce_error, send_not_committed,
+                    transaction_error,
+                },
                 scheduler_common::SchedulingCommon,
             },
         },
@@ -432,7 +435,6 @@ impl<Tx: TransactionWithMeta> BamScheduler<Tx> {
                     transactions: Vec::with_capacity(MAX_PACKETS_PER_BUNDLE),
                     max_ages: Vec::with_capacity(MAX_PACKETS_PER_BUNDLE),
                     revert_on_error: false,
-                    respond_with_extra_info: true,
                     target_slot: 0,
                     admission: None,
                 });
@@ -534,14 +536,8 @@ impl<Tx: TransactionWithMeta> BamScheduler<Tx> {
 
     fn send_no_leader_slot_bundle_result(&mut self, seq_id: u32) {
         self.num_cleared += 1;
-        self.send_back_result(
-            seq_id,
-            atomic_txn_batch_result::Result::NotCommitted(NotCommitted {
-                reason: Some(Reason::SchedulingError(
-                    SchedulingError::OutsideLeaderSlot as i32,
-                )),
-            }),
-        );
+        let reason = Reason::SchedulingError(SchedulingError::OutsideLeaderSlot as i32);
+        send_not_committed(&self.response_sender, seq_id, reason);
     }
 
     fn send_back_result(&self, seq_id: u32, result: atomic_txn_batch_result::Result) {
@@ -595,10 +591,7 @@ impl<Tx: TransactionWithMeta> BamScheduler<Tx> {
                 Reason::SchedulingError(SchedulingError::PohTimeout as i32)
             }
             NotCommittedReason::Error(err) => {
-                Reason::TransactionError(jito_protos::proto::bam_types::TransactionError {
-                    index: index as u32,
-                    reason: convert_txn_error_to_proto(err) as i32,
-                })
+                transaction_error(index, convert_txn_error_to_proto(err))
             }
         };
         atomic_txn_batch_result::Result::NotCommitted(NotCommitted {
@@ -662,11 +655,9 @@ impl<Tx: TransactionWithMeta> BamScheduler<Tx> {
             }
         }
         while let Some((next_batch_id, _)) = self.prio_graph.pop_and_unblock() {
-            let Some((_, _, _, seq_id)) = container.get_batch(next_batch_id.id) else {
-                container.remove_by_id(next_batch_id.id);
-                continue;
-            };
-            self.send_no_leader_slot_bundle_result(seq_id);
+            if let Some((_, _, _, seq_id)) = container.get_batch(next_batch_id.id) {
+                self.send_no_leader_slot_bundle_result(seq_id);
+            }
             container.remove_by_id(next_batch_id.id);
         }
 
@@ -877,8 +868,11 @@ mod tests {
                     ConsumeWork, FinishedConsumeWork, MaxAge, NotCommittedReason, TransactionResult,
                 },
                 transaction_scheduler::{
-                    bam_receive_and_buffer::tests::{set_leader_bank, test_bank_forks},
+                    bam_receive_and_buffer::tests::{
+                        child_bank, next_not_committed, set_leader_bank, test_bank_forks,
+                    },
                     bam_scheduler::{BamScheduler, MAX_PACKETS_PER_BUNDLE, NUM_BAM_WORKERS},
+                    bam_utils::transaction_error,
                     scheduler::Scheduler,
                     transaction_state_container::{StateContainer, TransactionStateContainer},
                 },
@@ -887,18 +881,14 @@ mod tests {
         crossbeam_channel::unbounded,
         itertools::Itertools,
         jito_protos::proto::bam_types::{
-            SchedulingError, TransactionCommittedResult,
-            atomic_txn_batch_result::{
-                self,
-                Result::{Committed, NotCommitted},
-            },
+            SchedulingError, TransactionCommittedResult, TransactionErrorReason,
+            atomic_txn_batch_result::{self, Result::Committed},
             not_committed::Reason,
         },
         solana_compute_budget_interface::ComputeBudgetInstruction,
         solana_cost_model::cost_tracker::{CostTrackerError, CostTrackerLimits},
         solana_hash::Hash,
         solana_keypair::Keypair,
-        solana_leader_schedule::SlotLeader,
         solana_message::Message,
         solana_poh::poh_recorder::{LeaderState, SharedLeaderState},
         solana_pubkey::Pubkey,
@@ -971,17 +961,16 @@ mod tests {
     }
 
     fn create_container(
-        tx_infos: Vec<(&Keypair, Vec<Pubkey>, u64, u32, u64)>,
+        tx_infos: Vec<(&Keypair, Vec<Pubkey>, u32, u64)>,
     ) -> TransactionStateContainer<Tx> {
         let mut container = TransactionStateContainer::with_capacity(10 * 1024);
-        for (fifo_index, (from_keypair, to_pubkeys, lamports, seq_id, max_schedule_slot)) in
-            tx_infos.into_iter().enumerate()
-        {
+        // Production inserts every BAM batch at priority 0, so arrival order decides.
+        for (from_keypair, to_pubkeys, seq_id, max_schedule_slot) in tx_infos {
             let transaction =
-                prioritized_tranfers(from_keypair, to_pubkeys, lamports, u64::from(seq_id));
+                prioritized_tranfers(from_keypair, to_pubkeys, 1000, u64::from(seq_id));
             container.insert_new_batch(
                 std::iter::once((transaction, MaxAge::MAX)).collect(),
-                u64::MAX.saturating_sub(fifo_index as u64),
+                0,
                 false,
                 max_schedule_slot,
                 seq_id,
@@ -1026,12 +1015,10 @@ mod tests {
                 )
                 .unwrap();
         }
-        test.scheduler
-            .receive_completed(
-                &mut container,
-                &BufferedPacketsDecision::Consume(bank.clone()),
-            )
-            .unwrap();
+        test.receive_completed(
+            &mut container,
+            &BufferedPacketsDecision::Consume(bank.clone()),
+        );
 
         test.scheduler.schedule(&mut container, 0, 0).unwrap();
         assert_eq!(container.queue_size(), 2);
@@ -1040,20 +1027,12 @@ mod tests {
 
         // A stale Consume decision must not dispatch through the no-bank replacement gap.
         shared_leader_state.set_bank_replacement();
-        assert_eq!(
-            test.scheduler
-                .schedule(&mut container, 0, 0)
-                .unwrap()
-                .num_scheduled,
-            0
-        );
+        assert_eq!(test.schedule(&mut container), 0);
         assert_eq!(container.queue_size(), 2);
 
         // A held controller iteration preserves work through resolution.
         set_leader_bank(&mut shared_leader_state, Some(bank.clone()));
-        test.scheduler
-            .receive_completed(&mut container, &BufferedPacketsDecision::Hold)
-            .unwrap();
+        test.receive_completed(&mut container, &BufferedPacketsDecision::Hold);
         assert_eq!(test.scheduler.slot, Some(bank.slot()));
         assert_eq!(container.queue_size(), 2);
 
@@ -1070,11 +1049,7 @@ mod tests {
     #[test]
     fn test_scheduler_validates_selected_leader_bank() {
         let (bank_forks, mint) = test_bank_forks();
-        let bank = Arc::new(Bank::new_from_parent(
-            bank_forks.read().unwrap().working_bank(),
-            solana_leader_schedule::SlotLeader::new_unique(),
-            1,
-        ));
+        let bank = child_bank(&bank_forks.read().unwrap().working_bank(), 1);
         bank.register_unique_recent_blockhash_for_test();
         let mut test = create_test_scheduler(&bank_forks);
         set_leader_bank(&mut test.scheduler.shared_leader_state, Some(bank.clone()));
@@ -1097,24 +1072,16 @@ mod tests {
                 1,
             )
             .unwrap();
-        test.scheduler
-            .receive_completed(
-                &mut container,
-                &BufferedPacketsDecision::Consume(bank.clone()),
-            )
-            .unwrap();
+        test.receive_completed(
+            &mut container,
+            &BufferedPacketsDecision::Consume(bank.clone()),
+        );
         // BankForks still exposes a different bank which cannot validate this blockhash.
         assert_ne!(
             bank.bank_id(),
             bank_forks.read().unwrap().working_bank().bank_id()
         );
-        assert_eq!(
-            test.scheduler
-                .schedule(&mut container, 0, 0)
-                .unwrap()
-                .num_scheduled,
-            1
-        );
+        assert_eq!(test.schedule(&mut container), 1);
         assert_eq!(
             test.consume_work_receiver.try_recv().unwrap().target_slot,
             bank.slot()
@@ -1125,14 +1092,8 @@ mod tests {
     #[test]
     fn test_scheduler_basic() {
         let (bank_forks, _) = test_bank_forks();
-        let TestScheduler {
-            mut scheduler,
-            consume_work_receiver,
-            finished_consume_work_sender,
-            mut response_receiver,
-            ..
-        } = create_test_scheduler(&bank_forks);
-        scheduler.extra_checks_enabled = false;
+        let mut test = create_test_scheduler(&bank_forks);
+        test.scheduler.extra_checks_enabled = false;
 
         let keypair_a = Keypair::new();
 
@@ -1143,20 +1104,14 @@ mod tests {
         // First two batches conflict on fee payer and span the seq_id wrap boundary.
         // FIFO should schedule u32::MAX before 0.
         let mut container = create_container(vec![
-            (
-                &keypair_a,
-                vec![first_fifo_recipient],
-                1000,
-                u32::MAX,
-                u64::MAX,
-            ),
-            (&keypair_a, vec![blocked_recipient], 1500, 0, u64::MAX),
-            (&keypair_a, vec![Pubkey::new_unique()], 1500, 2, u64::MAX),
-            (&Keypair::new(), vec![second_recipient], 2000, 3, u64::MAX),
+            (&keypair_a, vec![first_fifo_recipient], u32::MAX, u64::MAX),
+            (&keypair_a, vec![blocked_recipient], 0, u64::MAX),
+            (&keypair_a, vec![Pubkey::new_unique()], 2, u64::MAX),
+            (&Keypair::new(), vec![second_recipient], 3, u64::MAX),
         ]);
 
         assert!(
-            scheduler.slot.is_none(),
+            test.scheduler.slot.is_none(),
             "Scheduler slot should be None initially"
         );
 
@@ -1164,38 +1119,30 @@ mod tests {
         let decision = BufferedPacketsDecision::Consume(bank);
 
         // Init scheduler with bank start info
-        scheduler
-            .receive_completed(&mut container, &decision)
-            .unwrap();
+        test.receive_completed(&mut container, &decision);
 
         assert!(
-            scheduler.slot.is_some(),
+            test.scheduler.slot.is_some(),
             "Scheduler slot should be set after receiving bank start"
         );
 
         // A stale Consume decision must not dispatch without an active leader Bank.
-        scheduler.shared_leader_state = SharedLeaderState::new(0, None, None);
-        assert_eq!(
-            scheduler
-                .schedule(&mut container, 0, 0)
-                .unwrap()
-                .num_scheduled,
-            0
+        test.scheduler.shared_leader_state = SharedLeaderState::new(0, None, None);
+        assert_eq!(test.schedule(&mut container), 0);
+        assert!(test.consume_work_receiver.try_recv().is_err());
+        set_leader_bank(
+            &mut test.scheduler.shared_leader_state,
+            decision.bank().cloned(),
         );
-        assert!(consume_work_receiver.try_recv().is_err());
-        set_leader_bank(&mut scheduler.shared_leader_state, decision.bank().cloned());
 
-        // Schedule the transactions
-        let result = scheduler.schedule(&mut container, 0, 0).unwrap();
-
-        // Only two should have been scheduled as one is blocked
-        assert_eq!(result.num_scheduled, 2);
+        // Schedule the transactions; only two should be scheduled as one is blocked
+        assert_eq!(test.schedule(&mut container), 2);
 
         // Receive the scheduled work
-        let work_1 = consume_work_receiver.try_recv().unwrap();
+        let work_1 = test.consume_work_receiver.try_recv().unwrap();
         assert_eq!(work_1.ids.len(), 1);
         assert!(work_1.admission.is_some());
-        let work_2 = consume_work_receiver.try_recv().unwrap();
+        let work_2 = test.consume_work_receiver.try_recv().unwrap();
         assert_eq!(work_2.ids.len(), 1);
         assert!(work_2.admission.is_some());
 
@@ -1220,8 +1167,7 @@ mod tests {
         );
 
         // Try scheduling; nothing should be scheduled as the remaining transaction is blocked
-        let result = scheduler.schedule(&mut container, 0, 0).unwrap();
-        assert_eq!(result.num_scheduled, 0);
+        assert_eq!(test.schedule(&mut container), 0);
 
         // Respond with finished work
         let responses = [
@@ -1245,17 +1191,16 @@ mod tests {
                 retryable_indexes: vec![],
                 extra_info: Some(vec![response]),
             };
-            finished_consume_work_sender.send(finished_work).unwrap();
+            test.finished_consume_work_sender
+                .send(finished_work)
+                .unwrap();
         }
 
         // Receive the finished work
-        let (num_transactions, _) = scheduler
-            .receive_completed(&mut container, &decision)
-            .unwrap();
-        assert_eq!(num_transactions, 2);
+        assert_eq!(test.receive_completed(&mut container, &decision), 2);
 
         // Check the responses
-        let (seq_id, Committed(committed)) = next_result(&mut response_receiver) else {
+        let (seq_id, Committed(committed)) = next_result(&mut test.response_receiver) else {
             panic!("expected Committed result");
         };
         assert_eq!(seq_id, u32::MAX);
@@ -1263,49 +1208,31 @@ mod tests {
         assert_eq!(committed.transaction_results[0].cus_consumed, 100);
 
         // Check the response for the second transaction (not committed)
-        let (seq_id, NotCommitted(not_committed)) = next_result(&mut response_receiver) else {
-            panic!("expected NotCommitted result");
-        };
-        assert_eq!(seq_id, 3);
         assert_eq!(
-            not_committed.reason,
-            Some(Reason::SchedulingError(SchedulingError::PohTimeout as i32))
+            next_not_committed(&mut test.response_receiver),
+            (
+                3,
+                Reason::SchedulingError(SchedulingError::PohTimeout as i32)
+            )
         );
 
         // Now try scheduling again; should schedule the remaining transaction
-        let result = scheduler.schedule(&mut container, 0, 0).unwrap();
-        assert_eq!(result.num_scheduled, 1);
+        assert_eq!(test.schedule(&mut container), 1);
         // Check that the remaining transaction is sent to the worker
-        let work_2 = consume_work_receiver.try_recv().unwrap();
+        let work_2 = test.consume_work_receiver.try_recv().unwrap();
         assert_eq!(work_2.ids.len(), 1);
 
         // Try scheduling; nothing should be scheduled as the remaining transaction is blocked
-        let result = scheduler.schedule(&mut container, 0, 0).unwrap();
-        assert_eq!(result.num_scheduled, 0);
+        assert_eq!(test.schedule(&mut container), 0);
 
-        // Send back the finished work for the second transaction
-        let finished_work = FinishedConsumeWork {
-            work: work_2,
-            retryable_indexes: vec![],
-            extra_info: Some(vec![TransactionResult::Committed(
-                TransactionCommittedResult {
-                    cus_consumed: 1500,
-                    feepayer_balance_lamports: 1500,
-                    loaded_accounts_data_size: 20,
-                    execution_success: true,
-                },
-            )]),
-        };
-        finished_consume_work_sender.send(finished_work).unwrap();
-
-        // Receive the finished work
-        let (num_transactions, _) = scheduler
-            .receive_completed(&mut container, &decision)
-            .unwrap();
-        assert_eq!(num_transactions, 1);
+        // Send back and receive the finished work for the second transaction
+        assert_eq!(
+            finish_committed(&mut test, &mut container, &decision, work_2, 1500),
+            1
+        );
 
         // Check the response for the next transaction
-        let (seq_id, Committed(committed)) = next_result(&mut response_receiver) else {
+        let (seq_id, Committed(committed)) = next_result(&mut test.response_receiver) else {
             panic!("expected Committed result");
         };
         assert_eq!(seq_id, 0);
@@ -1313,10 +1240,10 @@ mod tests {
         assert_eq!(committed.transaction_results[0].cus_consumed, 1500);
 
         // Receive the finished work
-        let (num_transactions, _) = scheduler
-            .receive_completed(&mut container, &BufferedPacketsDecision::Forward)
-            .unwrap();
-        assert_eq!(num_transactions, 0);
+        assert_eq!(
+            test.receive_completed(&mut container, &BufferedPacketsDecision::Forward),
+            0
+        );
 
         // Check that container + prio-graph are empty
         assert!(
@@ -1324,22 +1251,19 @@ mod tests {
             "Container should be empty after processing all transactions"
         );
         assert!(
-            scheduler.prio_graph.is_empty(),
+            test.scheduler.prio_graph.is_empty(),
             "Prio-graph should be empty after processing all transactions"
         );
 
         // Receive the NotCommitted Result
-        let (seq_id, NotCommitted(not_committed)) = next_result(&mut response_receiver) else {
-            panic!("expected NotCommitted result");
-        };
-        assert_eq!(seq_id, 2);
         assert_eq!(
-            not_committed.reason,
-            Some(Reason::SchedulingError(
-                SchedulingError::OutsideLeaderSlot as i32
-            ))
+            next_not_committed(&mut test.response_receiver),
+            (
+                2,
+                Reason::SchedulingError(SchedulingError::OutsideLeaderSlot as i32)
+            )
         );
-        assert_eq!(scheduler.take_dropped_counts(), (1, 0));
+        assert_eq!(test.scheduler.take_dropped_counts(), (1, 0));
     }
 
     /// Regression test for the `solBamSched` "blocking node must exist" panic.
@@ -1354,7 +1278,6 @@ mod tests {
     #[test_case::test_case(true; "reused_work")]
     fn test_pull_bundle_with_shared_writable_account_does_not_panic(reuse_work: bool) {
         let (mut test, bank) = admission_scheduler();
-        let scheduler = &mut test.scheduler;
 
         // One batch, two transactions sharing a writable account: both are
         // signed by `keypair_a`, so both write its fee-payer account (index 0).
@@ -1381,12 +1304,11 @@ mod tests {
             u64::MAX,
             0,
         );
-        scheduler
-            .receive_completed(
-                &mut container,
-                &BufferedPacketsDecision::Consume(bank.clone()),
-            )
-            .unwrap();
+        test.receive_completed(
+            &mut container,
+            &BufferedPacketsDecision::Consume(bank.clone()),
+        );
+        let scheduler = &mut test.scheduler;
 
         // Must not panic; the bundle becomes a single schedulable node.
         scheduler.pull_into_prio_graph(&mut container, &bank);
@@ -1403,7 +1325,6 @@ mod tests {
                 transactions: Vec::with_capacity(super::MAX_PACKETS_PER_BUNDLE),
                 max_ages: Vec::with_capacity(super::MAX_PACKETS_PER_BUNDLE),
                 revert_on_error: false,
-                respond_with_extra_info: true,
                 target_slot: bank.slot(),
                 admission: None,
             });
@@ -1462,9 +1383,7 @@ mod tests {
         let malformed_ids = container.get_batch(malformed).unwrap().0.clone();
         let dependent_ids = container.get_batch(dependent).unwrap().0.clone();
         let decision = BufferedPacketsDecision::Consume(bank.clone());
-        test.scheduler
-            .receive_completed(&mut container, &decision)
-            .unwrap();
+        test.receive_completed(&mut container, &decision);
         test.scheduler.pull_into_prio_graph(&mut container, &bank);
         // Keep the graph dependency and batch IDs, but remove the referenced transaction states.
         for &index in missing {
@@ -1486,20 +1405,12 @@ mod tests {
             (0, usize::from(!missing.is_empty()))
         );
         if let Some(&index) = missing.first() {
-            let (seq_id, NotCommitted(result)) = next_result(&mut test.response_receiver) else {
-                panic!("expected rejection of the incomplete batch");
-            };
-            assert_eq!(seq_id, 0);
             assert_eq!(
-                result.reason,
-                Some(Reason::TransactionError(
-                    jito_protos::proto::bam_types::TransactionError {
-                        index: index as u32,
-                        reason:
-                            jito_protos::proto::bam_types::TransactionErrorReason::SanitizeFailure
-                                as i32,
-                    }
-                ))
+                next_not_committed(&mut test.response_receiver),
+                (
+                    0,
+                    transaction_error(index, TransactionErrorReason::SanitizeFailure)
+                )
             );
         } else {
             // Missing metadata leaves no seq_id to report, but must still release dependents.
@@ -1527,9 +1438,7 @@ mod tests {
                 extra_info: None,
             })
             .unwrap();
-        test.scheduler
-            .receive_completed(&mut container, &decision)
-            .unwrap();
+        test.receive_completed(&mut container, &decision);
         assert_eq!(block_cost_and_in_flight(&bank), (0, 0));
         assert_eq!(container.buffer_size(), 0);
         assert!(test.scheduler.prio_graph.is_empty());
@@ -1548,10 +1457,11 @@ mod tests {
             &mut self,
             container: &mut TransactionStateContainer<Tx>,
             decision: &BufferedPacketsDecision,
-        ) {
+        ) -> usize {
             self.scheduler
                 .receive_completed(container, decision)
-                .unwrap();
+                .unwrap()
+                .0
         }
     }
 
@@ -1631,7 +1541,7 @@ mod tests {
         decision: &BufferedPacketsDecision,
         work: ConsumeWork<Tx>,
         cus_consumed: u32,
-    ) {
+    ) -> usize {
         let processed_results = vec![
             TransactionResult::Committed(TransactionCommittedResult {
                 cus_consumed,
@@ -1648,7 +1558,7 @@ mod tests {
                 extra_info: Some(processed_results),
             })
             .unwrap();
-        test.receive_completed(container, decision);
+        test.receive_completed(container, decision)
     }
 
     fn next_result(
@@ -1667,11 +1577,7 @@ mod tests {
         let (bank_forks, _) = test_bank_forks();
         let mut test = create_test_scheduler(&bank_forks);
         test.scheduler.extra_checks_enabled = false;
-        let bank = Arc::new(Bank::new_from_parent(
-            bank_forks.read().unwrap().working_bank(),
-            SlotLeader::new_unique(),
-            1,
-        ));
+        let bank = child_bank(&bank_forks.read().unwrap().working_bank(), 1);
         set_leader_bank(&mut test.scheduler.shared_leader_state, Some(bank.clone()));
         (test, bank)
     }
@@ -2004,15 +1910,9 @@ mod tests {
         // A and B are independent; C shares B's fee payer and is blocked behind it.
         let keypair_b = Keypair::new();
         let mut container = create_container(vec![
-            (
-                &Keypair::new(),
-                vec![Pubkey::new_unique()],
-                1000,
-                0,
-                u64::MAX,
-            ),
-            (&keypair_b, vec![Pubkey::new_unique()], 1000, 1, bank.slot()),
-            (&keypair_b, vec![Pubkey::new_unique()], 1000, 2, bank.slot()),
+            (&Keypair::new(), vec![Pubkey::new_unique()], 0, u64::MAX),
+            (&keypair_b, vec![Pubkey::new_unique()], 1, bank.slot()),
+            (&keypair_b, vec![Pubkey::new_unique()], 2, bank.slot()),
         ]);
         let decision = BufferedPacketsDecision::Consume(bank.clone());
         test.receive_completed(&mut container, &decision);
@@ -2023,31 +1923,22 @@ mod tests {
 
         // Leaving the slot returns both the deferred head and its expired dependent to BAM.
         let boundary = if next_slot {
-            BufferedPacketsDecision::Consume(Arc::new(Bank::new_from_parent(
-                bank.clone(),
-                SlotLeader::new_unique(),
-                bank.slot() + 1,
-            )))
+            BufferedPacketsDecision::Consume(child_bank(&bank, bank.slot() + 1))
         } else {
             BufferedPacketsDecision::Forward
         };
-        test.scheduler
-            .receive_completed(&mut container, &boundary)
-            .unwrap();
+        test.receive_completed(&mut container, &boundary);
         assert!(test.scheduler.pending_admission.is_empty());
         assert!(test.scheduler.prio_graph.is_empty());
         assert!(container.pop().is_none());
 
         let mut seq_ids = vec![];
         for _ in 0..2 {
-            let (seq_id, result) = next_result(&mut test.response_receiver);
-            assert!(matches!(
-                result,
-                NotCommitted(not_committed)
-                    if not_committed.reason == Some(Reason::SchedulingError(
-                        SchedulingError::OutsideLeaderSlot as i32
-                    ))
-            ));
+            let (seq_id, reason) = next_not_committed(&mut test.response_receiver);
+            assert_eq!(
+                reason,
+                Reason::SchedulingError(SchedulingError::OutsideLeaderSlot as i32)
+            );
             seq_ids.push(seq_id);
         }
         seq_ids.sort_unstable();
@@ -2121,11 +2012,7 @@ mod tests {
             parent.clear_slot_signatures(bank.slot());
         };
         clear_bank(&bank_a);
-        let bank_b = Arc::new(Bank::new_from_parent(
-            bank_a.parent().unwrap(),
-            SlotLeader::new_unique(),
-            bank_a.slot(),
-        ));
+        let bank_b = child_bank(&bank_a.parent().unwrap(), bank_a.slot());
         set_block_cost_limit(&bank_b, estimate);
         set_leader_bank(
             &mut test.scheduler.shared_leader_state,
@@ -2145,14 +2032,13 @@ mod tests {
             assert!(test.scheduler.prio_graph.is_empty());
             assert_eq!(container.buffer_size(), 0);
             for expected_seq_id in 0..3 {
-                let (seq_id, result) = next_result(&mut test.response_receiver);
-                assert_eq!(seq_id, expected_seq_id);
-                assert!(matches!(
-                    result,
-                    NotCommitted(not_committed) if not_committed.reason == Some(
+                assert_eq!(
+                    next_not_committed(&mut test.response_receiver),
+                    (
+                        expected_seq_id,
                         Reason::SchedulingError(SchedulingError::OutsideLeaderSlot as i32)
                     )
-                ));
+                );
             }
             assert!(test.response_receiver.try_recv().is_err());
             return;
@@ -2166,11 +2052,7 @@ mod tests {
 
         // Replace again while A is dispatched, B is deferred, and C retains its original key.
         clear_bank(&bank_b);
-        let bank_c = Arc::new(Bank::new_from_parent(
-            bank_a.parent().unwrap(),
-            SlotLeader::new_unique(),
-            bank_a.slot(),
-        ));
+        let bank_c = child_bank(&bank_a.parent().unwrap(), bank_a.slot());
         set_block_cost_limit(&bank_c, estimate * 3);
         set_leader_bank(
             &mut test.scheduler.shared_leader_state,
@@ -2230,11 +2112,7 @@ mod tests {
         let parent = bank_1.parent().unwrap();
         parent.mark_banks_removed(&[(bank_1.slot(), bank_1.bank_id())]);
         parent.clear_slot_signatures(bank_1.slot());
-        let bank_1b = Arc::new(Bank::new_from_parent(
-            bank_1.parent().unwrap(),
-            SlotLeader::new_unique(),
-            bank_1.slot(),
-        ));
+        let bank_1b = child_bank(&parent, bank_1.slot());
         assert_ne!(bank_1b.bank_id(), bank_1.bank_id());
         set_leader_bank(
             &mut test.scheduler.shared_leader_state,
@@ -2243,9 +2121,7 @@ mod tests {
         let decision = BufferedPacketsDecision::Consume(bank_1b.clone());
         // Old work returned with its admission attached must drain before C can dispatch.
         for (work, remaining) in [(work_a, 1), (work_b, 0)] {
-            test.scheduler
-                .receive_completed(&mut container, &decision)
-                .unwrap();
+            test.receive_completed(&mut container, &decision);
             test.scheduler.schedule(&mut container, 0, 0).unwrap();
             assert!(test.consume_work_receiver.try_recv().is_err());
             assert_eq!(test.scheduler.slot, None);
@@ -2260,9 +2136,7 @@ mod tests {
         // The previous BankId's retry deadline must not delay replacement preparation.
         test.scheduler.tip_retry_at =
             Some((bank_1.bank_id(), Instant::now() + Duration::from_secs(60)));
-        test.scheduler
-            .receive_completed(&mut container, &decision)
-            .unwrap();
+        test.receive_completed(&mut container, &decision);
         test.scheduler.schedule(&mut container, 0, 0).unwrap();
         let work_c = test.consume_work_receiver.try_recv().unwrap();
         let admission = work_c.admission.as_ref().unwrap();
@@ -2315,79 +2189,24 @@ mod tests {
                 .iter()
                 .all(|work| work.admission.is_none())
         );
-        assert!(matches!(
-            next_result(&mut test.response_receiver),
-            (0, NotCommitted(not_committed))
-                if not_committed.reason
-                    == Some(Reason::SchedulingError(SchedulingError::PohTimeout as i32))
-        ));
+        assert_eq!(
+            next_not_committed(&mut test.response_receiver),
+            (
+                0,
+                Reason::SchedulingError(SchedulingError::PohTimeout as i32)
+            )
+        );
     }
 
     #[test_case::test_case(false; "queueing")]
     #[test_case::test_case(true; "admission")]
     fn nonce_rotation_bundle_prechecks(admission_only: bool) {
         use {
-            super::super::bam_utils::tests::{NoncePrecheckCase::*, NonceRotationFixture},
-            jito_protos::proto::bam_types::TransactionErrorReason,
+            super::super::bam_utils::tests::{NoncePrecheckCase, NonceRotationFixture},
+            strum::IntoEnumIterator,
         };
-        for (case, expected) in [
-            (
-                StaleNonce,
-                Some((1, TransactionErrorReason::BlockhashNotFound)),
-            ),
-            (
-                UnadvanceableNonce,
-                Some((1, TransactionErrorReason::BlockhashNotFound)),
-            ),
-            (
-                MissingNonce,
-                Some((1, TransactionErrorReason::BlockhashNotFound)),
-            ),
-            (
-                InvalidNonceSize,
-                Some((1, TransactionErrorReason::BlockhashNotFound)),
-            ),
-            (
-                MalformedNonce,
-                Some((1, TransactionErrorReason::BlockhashNotFound)),
-            ),
-            (
-                WrongNonceOwner,
-                Some((1, TransactionErrorReason::BlockhashNotFound)),
-            ),
-            (Rotation, None),
-            (
-                Readonly,
-                Some((1, TransactionErrorReason::BlockhashNotFound)),
-            ),
-            (
-                Unrelated,
-                Some((1, TransactionErrorReason::BlockhashNotFound)),
-            ),
-            (
-                Reversed,
-                Some((0, TransactionErrorReason::BlockhashNotFound)),
-            ),
-            (
-                AgedRecentHashReplay,
-                Some((1, TransactionErrorReason::BlockhashNotFound)),
-            ),
-            (
-                MalformedBudget,
-                Some((
-                    1,
-                    TransactionErrorReason::InvalidLoadedAccountsDataSizeLimit,
-                )),
-            ),
-        ] {
-            let (bank_forks, _) = test_bank_forks();
-            let mut test = create_test_scheduler(&bank_forks);
-            let bank = Arc::new(Bank::new_from_parent(
-                bank_forks.read().unwrap().working_bank(),
-                SlotLeader::new_unique(),
-                1,
-            ));
-            set_leader_bank(&mut test.scheduler.shared_leader_state, Some(bank.clone()));
+        for case in NoncePrecheckCase::iter() {
+            let (mut test, bank) = admission_scheduler();
             let fixture = NonceRotationFixture::new(&bank);
             let transactions = fixture.transactions(&bank, case);
             let mut container = TransactionStateContainer::with_capacity(16);
@@ -2408,12 +2227,10 @@ mod tests {
                     7,
                 )
                 .unwrap();
-            test.scheduler
-                .receive_completed(
-                    &mut container,
-                    &BufferedPacketsDecision::Consume(bank.clone()),
-                )
-                .unwrap();
+            test.receive_completed(
+                &mut container,
+                &BufferedPacketsDecision::Consume(bank.clone()),
+            );
             // Isolate admission: bypass queue validation only while inserting into the graph.
             test.scheduler.extra_checks_enabled = !admission_only;
             test.scheduler.pull_into_prio_graph(&mut container, &bank);
@@ -2425,22 +2242,12 @@ mod tests {
                 .scheduler
                 .send_to_workers(&mut container, &bank)
                 .unwrap();
-            if let Some((index, error)) = expected {
+            if let Some(expected) = case.expected() {
                 assert_eq!(scheduled, 0, "{case:?}");
                 assert!(test.consume_work_receiver.try_recv().is_err());
-                let (seq_id, result) = next_result(&mut test.response_receiver);
-                assert_eq!(seq_id, 7);
-                let NotCommitted(result) = result else {
-                    panic!("expected rejection");
-                };
                 assert_eq!(
-                    result.reason,
-                    Some(Reason::TransactionError(
-                        jito_protos::proto::bam_types::TransactionError {
-                            index,
-                            reason: error as i32,
-                        }
-                    ))
+                    next_not_committed(&mut test.response_receiver),
+                    (7, expected)
                 );
             } else {
                 assert!(

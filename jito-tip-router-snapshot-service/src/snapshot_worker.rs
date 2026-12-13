@@ -5,7 +5,7 @@ use {
         CandidateIdentity,
         artifact_store::{ArtifactStore, ArtifactStoreError},
         config::TipRouterSnapshotConfig,
-        stake_meta::{self, StakeMetaCapture, StakeMetaError},
+        stake_meta::{self, StakeMetaError},
     },
     crossbeam_channel::Sender,
     solana_runtime::bank::Bank,
@@ -24,63 +24,45 @@ pub(crate) enum SnapshotWorkerError {
     StakeMeta(#[from] StakeMetaError),
     #[error("artifact store failed: {0}")]
     ArtifactStore(#[from] ArtifactStoreError),
+    #[error("worker panicked")]
+    Panicked,
 }
 
 pub(crate) type SnapshotWorkerResult = Result<PathBuf, SnapshotWorkerError>;
 
 pub(crate) struct WorkerCompletion {
     pub(crate) candidate: CandidateIdentity,
-    pub(crate) outcome: WorkerOutcome,
+    pub(crate) outcome: SnapshotWorkerResult,
 }
 
-pub(crate) enum WorkerOutcome {
-    Written(PathBuf),
-    Failed(SnapshotWorkerError),
-    Panicked,
-}
-
-pub(crate) struct SnapshotWorkerHandle {
+pub(crate) fn spawn(
+    config: TipRouterSnapshotConfig,
+    artifact_store: ArtifactStore,
     candidate: CandidateIdentity,
-    handle: JoinHandle<()>,
+    parent_bank: Arc<Bank>,
+    completion_sender: Sender<WorkerCompletion>,
+) -> io::Result<JoinHandle<()>> {
+    spawn_worker(candidate, completion_sender, move || {
+        generate_and_write_snapshot(&config, &artifact_store, candidate, parent_bank)
+    })
 }
 
-impl SnapshotWorkerHandle {
-    pub(crate) fn spawn(
-        config: TipRouterSnapshotConfig,
-        artifact_store: ArtifactStore,
-        candidate: CandidateIdentity,
-        parent_bank: Arc<Bank>,
-        completion_sender: Sender<WorkerCompletion>,
-    ) -> io::Result<Self> {
-        let handle = Builder::new()
-            .name(format!(
-                "tipRtSnapshot-{}-{}",
-                candidate.epoch, candidate.slot
-            ))
-            .spawn(move || {
-                let outcome = match catch_unwind(AssertUnwindSafe(|| {
-                    generate_and_write_snapshot(&config, &artifact_store, candidate, parent_bank)
-                })) {
-                    Ok(Ok(path)) => WorkerOutcome::Written(path),
-                    Ok(Err(err)) => WorkerOutcome::Failed(err),
-                    Err(_) => WorkerOutcome::Panicked,
-                };
-                let _ = completion_sender.send(WorkerCompletion { candidate, outcome });
-            })?;
-
-        Ok(Self { candidate, handle })
-    }
-
-    pub(crate) fn join_after_completion(self, completion: WorkerCompletion) -> WorkerCompletion {
-        let candidate = self.candidate;
-        if self.handle.join().is_err() {
-            return WorkerCompletion {
-                candidate,
-                outcome: WorkerOutcome::Panicked,
-            };
-        }
-        completion
-    }
+fn spawn_worker(
+    candidate: CandidateIdentity,
+    completion_sender: Sender<WorkerCompletion>,
+    work: impl FnOnce() -> SnapshotWorkerResult + Send + 'static,
+) -> io::Result<JoinHandle<()>> {
+    Builder::new()
+        .name(format!(
+            "tipRtSnapshot-{}-{}",
+            candidate.epoch, candidate.slot
+        ))
+        .spawn(move || {
+            // A validator's panic hook exits first; anywhere else a panic is a failed worker.
+            let outcome =
+                catch_unwind(AssertUnwindSafe(work)).unwrap_or(Err(SnapshotWorkerError::Panicked));
+            let _ = completion_sender.send(WorkerCompletion { candidate, outcome });
+        })
 }
 
 fn generate_and_write_snapshot(
@@ -91,9 +73,37 @@ fn generate_and_write_snapshot(
 ) -> SnapshotWorkerResult {
     // The account state needed for stake metadata is captured immediately, so the worker can drop
     // its Arc<Bank> before building the collection.
-    let stake_meta_capture = StakeMetaCapture::new(parent_bank)?;
-
-    let stake_meta = stake_meta::collect_stake_meta(config, stake_meta_capture)?;
+    let stake_meta = stake_meta::generate_stake_meta_collection(
+        parent_bank,
+        &config.tip_distribution_program_id,
+        &config.priority_fee_distribution_program_id,
+        &config.tip_payment_program_id,
+    )?;
 
     Ok(artifact_store.write_candidate(candidate, &stake_meta)?)
+}
+
+#[cfg(test)]
+mod tests {
+    use {super::*, solana_runtime::bank::BankId};
+
+    #[test]
+    fn panicking_worker_reports_a_failure() {
+        let (sender, receiver) = crossbeam_channel::unbounded();
+        let candidate = CandidateIdentity {
+            epoch: 1,
+            slot: 2,
+            bank_id: BankId::new(3),
+        };
+        spawn_worker(candidate, sender, || panic!("snapshot worker test panic"))
+            .unwrap()
+            .join()
+            .unwrap();
+        let completion = receiver.try_recv().unwrap();
+        assert_eq!(completion.candidate, candidate);
+        assert!(matches!(
+            completion.outcome,
+            Err(SnapshotWorkerError::Panicked)
+        ));
+    }
 }

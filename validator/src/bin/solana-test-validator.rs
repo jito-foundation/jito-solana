@@ -428,7 +428,7 @@ fn main() {
         };
 
     genesis.bam_url = Arc::new(ArcSwap::from_pointee(
-        commands::bam::extract_bam_url(&matches).unwrap_or_else(|err| {
+        commands::bam::parse_bam_url(matches.value_of("bam_url")).unwrap_or_else(|err| {
             println!("Error: BAM URL invalid: {err}");
             exit(1);
         }),

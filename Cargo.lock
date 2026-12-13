@@ -4150,6 +4150,7 @@ dependencies = [
  "solana-runtime",
  "solana-stake-interface",
  "solana-vote",
+ "strum",
  "tempfile",
  "test-case",
  "thiserror 2.0.21",

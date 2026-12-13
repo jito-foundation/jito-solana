@@ -1,18 +1,15 @@
 use {
     super::{
         TipRouterSnapshotServiceError, TipRouterSnapshotServiceResult,
-        metrics::{
-            CandidateFailureEvent, report_candidate_failure, report_publication_failure,
-            report_spawn_failure, report_worker_outcome,
-        },
+        metrics::{CandidateFailureEvent, report_candidate_failure, report_worker_outcome},
         publication_state::SnapshotPublicationTracker,
-        worker_pool::{SnapshotWorkerPool, WorkerShutdownTimeout},
+        worker_pool::SnapshotWorkerPool,
     },
     crate::{
         CandidateIdentity,
         artifact_store::{ArtifactStore, PublishError},
         config::TipRouterSnapshotConfig,
-        snapshot_worker::{WorkerCompletion, WorkerOutcome},
+        snapshot_worker::WorkerCompletion,
     },
     crossbeam_channel::{Receiver, Sender},
     log::{debug, error, info, warn},
@@ -26,7 +23,7 @@ use {
             Arc,
             atomic::{AtomicBool, Ordering},
         },
-        time::Duration,
+        time::{Duration, Instant},
     },
 };
 
@@ -98,7 +95,7 @@ impl TipRouterSnapshotServiceContext {
                 // The canonical artifact is already visible; leftover candidates only use disk.
                 if let Err(err) = artifact_store.remove_candidates_for_epoch(winner.epoch) {
                     warn!("published tip-router snapshot winner {winner}, but {err}");
-                    report_candidate_failure(CandidateFailureEvent::Cleanup, &err, winner);
+                    report_candidate_failure(CandidateFailureEvent::CleanupFailed, &err, winner);
                 }
             }
             Err(PublishError::AlreadyPublished { path }) => {
@@ -111,9 +108,8 @@ impl TipRouterSnapshotServiceContext {
             }
             Err(err) => {
                 warn!("failed to finalize tip-router snapshot winner {winner}: {err}");
-                report_publication_failure(&err, winner);
-                self.publication_state
-                    .record_winner_publication_failure(winner);
+                report_candidate_failure(CandidateFailureEvent::PublicationFailed, &err, winner);
+                self.publication_state.record_winner_publication_failure();
             }
         }
 
@@ -162,7 +158,7 @@ impl TipRouterSnapshotServiceContext {
             parent_bank,
         ) {
             error!("failed to spawn tip-router snapshot worker for {candidate}: {err}");
-            report_spawn_failure(&err, candidate);
+            report_candidate_failure(CandidateFailureEvent::SpawnFailed, &err, candidate);
             return Ok(());
         }
 
@@ -176,24 +172,17 @@ impl TipRouterSnapshotServiceContext {
         artifact_store: &ArtifactStore,
         worker_completion: WorkerCompletion,
     ) -> TipRouterSnapshotServiceResult {
-        let Some(completion) = self.workers.complete_worker(worker_completion) else {
+        let Some(WorkerCompletion { candidate, outcome }) =
+            self.workers.complete_worker(worker_completion)
+        else {
             // Weird case where the worker was already removed and this has been duplicated
             return Ok(());
         };
-        self.record_worker_completion(artifact_store, completion)
-    }
-
-    fn record_worker_completion(
-        &mut self,
-        artifact_store: &ArtifactStore,
-        completion: WorkerCompletion,
-    ) -> TipRouterSnapshotServiceResult {
-        let WorkerCompletion { candidate, outcome } = completion;
 
         report_worker_outcome(&outcome, candidate);
 
         match outcome {
-            WorkerOutcome::Written(path) => {
+            Ok(path) => {
                 debug!(
                     "wrote tip-router snapshot candidate {candidate} to {}",
                     path.display()
@@ -204,31 +193,18 @@ impl TipRouterSnapshotServiceContext {
                     return self.publish_winner(winner, artifact_store);
                 }
             }
-            WorkerOutcome::Failed(err) => {
+            Err(err) => {
                 error!("tip-router snapshot candidate {candidate} failed: {err}");
                 if self.publication_state.record_candidate_failure(candidate) {
-                    return self.rooted_candidate_failed(candidate);
-                }
-            }
-            WorkerOutcome::Panicked => {
-                error!("tip-router snapshot worker panicked for {candidate}");
-                if self.publication_state.record_candidate_failure(candidate) {
-                    return self.rooted_candidate_failed(candidate);
+                    return Err(TipRouterSnapshotServiceError::RootedCandidateFailed {
+                        epoch: candidate.epoch,
+                        slot: candidate.slot,
+                        bank_id: candidate.bank_id,
+                    });
                 }
             }
         }
         Ok(())
-    }
-
-    fn rooted_candidate_failed(
-        &self,
-        candidate: CandidateIdentity,
-    ) -> TipRouterSnapshotServiceResult {
-        Err(TipRouterSnapshotServiceError::RootedCandidateFailed {
-            epoch: candidate.epoch,
-            slot: candidate.slot,
-            bank_id: candidate.bank_id,
-        })
     }
 
     pub(super) fn shutdown_workers(
@@ -237,51 +213,22 @@ impl TipRouterSnapshotServiceContext {
         completion_receiver: &Receiver<WorkerCompletion>,
         exit: &Arc<AtomicBool>,
     ) -> TipRouterSnapshotServiceResult {
-        self.shutdown_workers_with_timeout(
-            artifact_store,
-            completion_receiver,
-            exit,
-            ARTIFACT_WORKERS_SHUTDOWN_TIMEOUT,
-        )
-    }
-
-    fn shutdown_workers_with_timeout(
-        &mut self,
-        artifact_store: &ArtifactStore,
-        completion_receiver: &Receiver<WorkerCompletion>,
-        exit: &Arc<AtomicBool>,
-        timeout: Duration,
-    ) -> TipRouterSnapshotServiceResult {
+        let deadline = Instant::now() + ARTIFACT_WORKERS_SHUTDOWN_TIMEOUT;
         let mut first_error = None;
-
-        let (completions, shutdown_timeout) = match self
-            .workers
-            .shutdown_with_timeout(completion_receiver, timeout)
-        {
-            Ok(completions) => (completions, None),
-            Err(WorkerShutdownTimeout {
-                worker_count,
-                timeout,
-                completions,
-            }) => (
-                completions,
-                Some(
+        while !self.workers.is_empty() {
+            // The pool holds a completion sender, so only `Timeout` is possible.
+            let Ok(completion) = completion_receiver.recv_deadline(deadline) else {
+                exit.store(true, Ordering::Relaxed);
+                return Err(
                     TipRouterSnapshotServiceError::ArtifactWorkersShutdownTimeout {
-                        worker_count,
-                        timeout,
+                        worker_count: self.workers.len(),
+                        timeout: ARTIFACT_WORKERS_SHUTDOWN_TIMEOUT,
                     },
-                ),
-            ),
-        };
-        for completion in completions {
-            if let Err(err) = self.record_worker_completion(artifact_store, completion) {
+                );
+            };
+            if let Err(err) = self.handle_worker_completion(artifact_store, completion) {
                 first_error.get_or_insert(err);
             }
-        }
-
-        if let Some(shutdown_timeout) = shutdown_timeout {
-            exit.store(true, Ordering::Relaxed);
-            return Err(shutdown_timeout);
         }
 
         first_error.map_or(Ok(()), Err)

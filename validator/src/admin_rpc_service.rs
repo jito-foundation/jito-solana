@@ -39,6 +39,7 @@ use {
     solana_pubkey::Pubkey,
     solana_runtime::{bank::VATHealthError, snapshot_controller::SnapshotController},
     solana_signer::Signer,
+    solana_turbine::ShredReceiverAddresses,
     solana_validator_exit::Exit,
     std::{
         collections::{HashMap, HashSet},
@@ -700,20 +701,16 @@ impl AdminRpc for AdminRpcImpl {
     }
 
     fn set_bam_url(&self, meta: Self::Metadata, bam_url: Option<String>) -> Result<()> {
-        let bam_url = bam_url.filter(|url| !url.trim().is_empty());
-
-        if meta.enable_scheduler_bindings && bam_url.is_some() {
-            let error = Error::invalid_params("BAM conflicts with external scheduler bindings");
-            return Err(error);
+        // Reject a conflicting URL before parsing it.
+        if meta.enable_scheduler_bindings
+            && bam_url.as_deref().is_some_and(|url| !url.trim().is_empty())
+        {
+            return Err(Error::invalid_params(
+                "BAM conflicts with external scheduler bindings",
+            ));
         }
-
-        let bam_url = bam_url
-            .map(|url| {
-                crate::commands::bam::normalize_bam_url(&url)
-                    .map_err(|err| jsonrpc_core::error::Error::invalid_params(err.to_string()))
-            })
-            .transpose()?;
-
+        let bam_url = crate::commands::bam::parse_bam_url(bam_url.as_deref())
+            .map_err(|err| Error::invalid_params(err.to_string()))?;
         meta.bam_url.store(Arc::new(bam_url));
         Ok(())
     }
@@ -783,18 +780,8 @@ impl AdminRpc for AdminRpcImpl {
     }
 
     fn set_shred_receiver_address(&self, meta: Self::Metadata, addr: String) -> Result<()> {
-        let shred_receiver_addresses =
-            parse_shred_receiver_addresses([addr.as_str()]).map_err(|err| {
-                jsonrpc_core::error::Error::invalid_params(format!(
-                    "invalid shred receiver address for {addr}. Err: {err}",
-                ))
-            })?;
-
-        meta.with_post_init(|post_init| {
-            post_init
-                .shred_receiver_addresses
-                .store(Arc::new(shred_receiver_addresses));
-            Ok(())
+        AdminRpcImpl::set_shred_receiver_addresses(meta, &addr, "shred receiver", |post_init| {
+            &post_init.shred_receiver_addresses
         })
     }
 
@@ -803,19 +790,12 @@ impl AdminRpc for AdminRpcImpl {
         meta: Self::Metadata,
         addr: String,
     ) -> Result<()> {
-        let shred_receiver_addresses =
-            parse_shred_receiver_addresses([addr.as_str()]).map_err(|err| {
-                jsonrpc_core::error::Error::invalid_params(format!(
-                    "invalid shred retransmit receiver address for {addr}. Err: {err}",
-                ))
-            })?;
-
-        meta.with_post_init(|post_init| {
-            post_init
-                .shred_retransmit_receiver_addresses
-                .store(Arc::new(shred_receiver_addresses));
-            Ok(())
-        })
+        AdminRpcImpl::set_shred_receiver_addresses(
+            meta,
+            &addr,
+            "shred retransmit receiver",
+            |post_init| &post_init.shred_retransmit_receiver_addresses,
+        )
     }
 
     fn set_staked_nodes_overrides(&self, meta: Self::Metadata, path: String) -> Result<()> {
@@ -1103,6 +1083,21 @@ impl AdminRpc for AdminRpcImpl {
 }
 
 impl AdminRpcImpl {
+    fn set_shred_receiver_addresses(
+        meta: AdminRpcRequestMetadata,
+        addr: &str,
+        kind: &str,
+        target: fn(&AdminRpcRequestMetadataPostInit) -> &ArcSwap<ShredReceiverAddresses>,
+    ) -> Result<()> {
+        let addresses = parse_shred_receiver_addresses([addr]).map_err(|err| {
+            Error::invalid_params(format!("invalid {kind} address for {addr}. Err: {err}"))
+        })?;
+        meta.with_post_init(|post_init| {
+            target(post_init).store(Arc::new(addresses));
+            Ok(())
+        })
+    }
+
     fn add_authorized_voter_keypair(
         meta: AdminRpcRequestMetadata,
         authorized_voter: Keypair,

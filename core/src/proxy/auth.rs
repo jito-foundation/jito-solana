@@ -1,5 +1,7 @@
 use {
-    crate::proxy::{ProxyError, error_chain, sanitize_status_message_for_influx},
+    crate::proxy::{
+        CONNECTION_TIMEOUT, ProxyError, error_chain, sanitize_status_message_for_influx,
+    },
     arc_swap::ArcSwap,
     chrono::Utc,
     jito_protos::proto::auth::{
@@ -10,7 +12,7 @@ use {
     solana_keypair::Keypair,
     solana_pubkey::Pubkey,
     solana_signer::Signer,
-    std::{sync::Arc, time::Duration},
+    std::sync::Arc,
     tokio::time::timeout,
     tonic::{
         Code, Request, Status,
@@ -18,6 +20,9 @@ use {
         transport::{Channel, Endpoint},
     },
 };
+
+/// 1.5 × the stages' 1 s refresh tick, in whole seconds.
+const REFRESH_WITHIN_S: u64 = 1;
 
 pub(crate) struct AuthRefreshState {
     auth_client: AuthServiceClient<Channel>,
@@ -44,19 +49,17 @@ impl AuthRefreshState {
     pub(crate) async fn maybe_refresh(
         &mut self,
         cluster_info: &ClusterInfo,
-        connection_timeout: &Duration,
-        refresh_within_s: u64,
     ) -> crate::proxy::Result<(bool, bool)> {
         let refresh_deadline = Utc::now()
             .timestamp()
-            .saturating_add_unsigned(refresh_within_s);
+            .saturating_add_unsigned(REFRESH_WITHIN_S);
 
         if expires_by(&self.refresh_token, refresh_deadline) {
             let keypair = cluster_info.keypair();
             // Close the identity-rotation race between the outer check and reauthentication.
             self.validate_identity(keypair.pubkey())?;
             let (new_access_token, new_refresh_token) = timeout(
-                *connection_timeout,
+                CONNECTION_TIMEOUT,
                 generate_auth_tokens(&mut self.auth_client, keypair.as_ref()),
             )
             .await
@@ -66,7 +69,7 @@ impl AuthRefreshState {
             Ok((false, true))
         } else if expires_by(&self.access_token.load(), refresh_deadline) {
             let new_access_token = timeout(
-                *connection_timeout,
+                CONNECTION_TIMEOUT,
                 refresh_access_token(&mut self.auth_client, &self.refresh_token),
             )
             .await
@@ -108,17 +111,16 @@ impl Interceptor for AuthInterceptor {
 
 pub(crate) async fn auth_client_from_endpoint(
     endpoint: &Endpoint,
-    connection_timeout: &Duration,
     keypair: &Keypair,
 ) -> crate::proxy::Result<AuthRefreshState> {
     let mut auth_client = AuthServiceClient::new(
-        timeout(*connection_timeout, endpoint.connect())
+        timeout(CONNECTION_TIMEOUT, endpoint.connect())
             .await
             .map_err(|_| ProxyError::AuthenticationConnectionTimeout)?
             .map_err(|err| ProxyError::AuthenticationConnectionError(error_chain(&err)))?,
     );
     let (access_token, refresh_token) = timeout(
-        *connection_timeout,
+        CONNECTION_TIMEOUT,
         generate_auth_tokens(&mut auth_client, keypair),
     )
     .await

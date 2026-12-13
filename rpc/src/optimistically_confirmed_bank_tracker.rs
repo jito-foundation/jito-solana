@@ -723,53 +723,33 @@ mod tests {
         assert!(rejecting_receiver.try_recv().is_err());
     }
 
-    #[test]
-    fn test_bank_notification_broadcast_fails_when_all_subscribers_are_disconnected() {
-        let (sender, receiver) = BankNotificationSender::channel("disconnected-subscriber");
-        drop(receiver);
-        let broadcaster = BankNotificationBroadcaster::new(vec![sender]);
-
-        assert_eq!(
-            broadcaster.send((
-                BankNotification::OptimisticallyConfirmed(42, Hash::new_unique()),
-                None,
-            )),
-            Err(BankNotificationBroadcastError)
-        );
-    }
-
-    #[test]
-    fn test_bank_notification_broadcast_fans_out_to_all_connected_subscribers() {
-        let (first_sender, first_receiver) = BankNotificationSender::channel("first-subscriber");
-        let (second_sender, second_receiver) = BankNotificationSender::channel("second-subscriber");
-        let broadcaster = BankNotificationBroadcaster::new(vec![first_sender, second_sender]);
+    #[test_case::test_case(&[false]; "fails_when_all_subscribers_are_disconnected")]
+    #[test_case::test_case(&[true, true]; "fans_out_to_all_connected_subscribers")]
+    #[test_case::test_case(&[false, true]; "succeeds_with_one_connected_subscriber")]
+    fn test_bank_notification_broadcast(connected: &[bool]) {
+        // A disconnected subscriber's receiver is dropped before the send.
+        let (senders, receivers): (Vec<_>, Vec<_>) = connected
+            .iter()
+            .map(|&connected| {
+                let (sender, receiver) = BankNotificationSender::channel("subscriber");
+                (sender, connected.then_some(receiver))
+            })
+            .unzip();
+        let receivers: Vec<_> = receivers.into_iter().flatten().collect();
+        let broadcaster = BankNotificationBroadcaster::new(senders);
         let hash = Hash::new_unique();
 
         assert_eq!(
             broadcaster.send((BankNotification::OptimisticallyConfirmed(42, hash), Some(7))),
-            Ok(())
+            if receivers.is_empty() {
+                Err(BankNotificationBroadcastError)
+            } else {
+                Ok(())
+            }
         );
-        for receiver in [first_receiver, second_receiver] {
+        for receiver in receivers {
             assert_confirmed_notification(&receiver, hash);
         }
-    }
-
-    #[test]
-    fn test_bank_notification_broadcast_succeeds_with_one_connected_subscriber() {
-        let (disconnected_sender, disconnected_receiver) =
-            BankNotificationSender::channel("disconnected-subscriber");
-        drop(disconnected_receiver);
-        let (connected_sender, connected_receiver) =
-            BankNotificationSender::channel("connected-subscriber");
-        let broadcaster =
-            BankNotificationBroadcaster::new(vec![disconnected_sender, connected_sender]);
-        let hash = Hash::new_unique();
-
-        assert_eq!(
-            broadcaster.send((BankNotification::OptimisticallyConfirmed(42, hash), Some(7))),
-            Ok(())
-        );
-        assert_confirmed_notification(&connected_receiver, hash);
     }
 
     #[test]

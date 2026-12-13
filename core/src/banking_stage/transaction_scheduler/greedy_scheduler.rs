@@ -272,12 +272,11 @@ fn try_schedule_transaction<Tx: TransactionWithMeta>(
 
     // Check bundle account locks doesn't have it yet
     let l_account_locks = bundle_account_locker.account_locks();
-    for (lock, writable) in transaction_account_locks.clone() {
-        if l_account_locks.write_locks().contains_key(lock)
-            || (writable && l_account_locks.read_locks().contains_key(lock))
-        {
-            return Err(TransactionSchedulingError::UnschedulableConflicts);
-        }
+    if transaction_account_locks
+        .clone()
+        .any(|(lock, writable)| l_account_locks.conflicts(lock, writable))
+    {
+        return Err(TransactionSchedulingError::UnschedulableConflicts);
     }
     // The scheduler's own account locks below are never read by the bundle stage.
     drop(l_account_locks);

@@ -446,8 +446,7 @@ pub fn execute(
 
     let tip_manager_config = tip_manager_config_from_matches(matches, voting_disabled);
     let mut extra_bank_notification_senders = Vec::new();
-    let tip_router_service_setup =
-        tip_router::setup(matches, &mut extra_bank_notification_senders)?;
+    let tip_router_service_setup = tip_router::setup(matches, &mut extra_bank_notification_senders);
 
     let block_engine_config = Arc::new(ArcSwap::from_pointee(BlockEngineConfig {
         block_engine_url: value_of(matches, "block_engine_url").unwrap_or_default(),
@@ -455,9 +454,9 @@ pub fn execute(
         trust_packets: matches.is_present("trust_block_engine_packets"),
     }));
 
-    let bam_url = Arc::new(ArcSwap::from_pointee(
-        crate::commands::bam::extract_bam_url(matches)?,
-    ));
+    let bam_url = Arc::new(ArcSwap::from_pointee(crate::commands::bam::parse_bam_url(
+        matches.value_of("bam_url"),
+    )?));
 
     // Defaults are set in cli definition, safe to use unwrap() here
     let expected_heartbeat_interval_ms =
@@ -607,7 +606,6 @@ pub fn execute(
         block_engine_config,
         shred_receiver_addresses,
         shred_retransmit_receiver_addresses,
-        multicast_receiver_address: Arc::new(ArcSwap::from_pointee(None)),
         tip_manager_config,
         bam_url,
         disable_multicast_shred_check: matches.is_present("disable_multicast_shred_check"),

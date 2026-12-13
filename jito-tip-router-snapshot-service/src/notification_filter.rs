@@ -1,16 +1,4 @@
-use {
-    solana_clock::{Epoch, Slot},
-    solana_epoch_schedule::EpochSchedule,
-    solana_rpc::optimistically_confirmed_bank_tracker::{BankNotification, BankNotificationFilter},
-};
-
-fn is_epoch_boundary_child(
-    child_epoch: Epoch,
-    parent_slot: Slot,
-    epoch_schedule: &EpochSchedule,
-) -> bool {
-    child_epoch > epoch_schedule.get_epoch(parent_slot)
-}
+use solana_rpc::optimistically_confirmed_bank_tracker::{BankNotification, BankNotificationFilter};
 
 /// Accepts epoch-boundary frozen banks and exact rooted chains the Tip Router service can act on.
 #[derive(Clone, Copy, Debug, Default)]
@@ -24,7 +12,7 @@ impl BankNotificationFilter for TipRouterEpochBoundaryFilter {
                 // parent's epoch from `parent_slot` rather than `parent()` keeps this free of the
                 // lock and `Arc` clone that `Bank::parent` costs, and still holds when the first
                 // slots of an epoch are skipped.
-                is_epoch_boundary_child(bank.epoch(), bank.parent_slot(), bank.epoch_schedule())
+                bank.epoch() > bank.epoch_schedule().get_epoch(bank.parent_slot())
             }
             BankNotification::NewRootedChain(..) => true,
             BankNotification::OptimisticallyConfirmed(..) | BankNotification::NewRootBank(_) => {

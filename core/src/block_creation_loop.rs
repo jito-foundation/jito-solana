@@ -2397,14 +2397,7 @@ mod tests {
         assert_eq!(new_bank.slot(), leader_slot);
         assert_eq!(new_bank.parent_slot(), new_parent_slot);
         assert!(!optimistic_leader_state.atomic_batches_enabled());
-        assert!(
-            ctx.poh_recorder
-                .read()
-                .unwrap()
-                .shared_leader_state()
-                .load()
-                .atomic_batches_enabled()
-        );
+        assert!(shared_leader_state.load().atomic_batches_enabled());
 
         // Reject both provisional batches on the replacement fork, then verify a valid control
         // transaction commits through the real consume worker.

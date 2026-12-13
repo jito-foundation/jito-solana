@@ -54,6 +54,8 @@ use {
     },
 };
 
+pub mod transaction_scheduler;
+
 mod alpenglow_timing;
 pub mod committer;
 pub(crate) mod consume_worker;
@@ -62,7 +64,6 @@ pub mod decision_maker;
 pub(crate) mod leader_slot_timing_metrics;
 pub mod qos_service;
 pub mod scheduler_messages;
-pub mod transaction_scheduler;
 
 #[cfg(unix)]
 mod progress_tracker;
@@ -91,8 +92,6 @@ fn bind_arena(assigned_arena: Option<Arena>) -> Option<DisableThreadTcacheOnDrop
         DisableThreadTcacheOnDrop::new(arena)
     })
 }
-
-const BAM_METRICS_ID_OFFSET: u32 = 10_000;
 
 pub struct BankingStage {
     banking_shutdown_signal: CancellationToken,
@@ -378,7 +377,6 @@ impl BankingStage {
                 .name("solBnkTxSched".to_string())
                 .spawn(move || {
                     let mut scheduler_controller = SchedulerController::new(
-                        0,
                         exit,
                         scheduler_config,
                         decision_maker,
@@ -473,7 +471,6 @@ impl BankingStage {
                         );
 
                         let mut scheduler_controller = SchedulerController::new(
-                            BAM_METRICS_ID_OFFSET,
                             bam_scheduler_exit,
                             bam_scheduler_config,
                             bam_decision_maker,
@@ -784,9 +781,7 @@ mod tests {
         solana_runtime_transaction::runtime_transaction::RuntimeTransaction,
         solana_signer::Signer,
         solana_system_transaction as system_transaction,
-        solana_transaction::{
-            Transaction, sanitized::SanitizedTransaction, versioned::VersionedTransaction,
-        },
+        solana_transaction::{Transaction, sanitized::SanitizedTransaction},
         std::{
             assert_matches,
             thread::sleep,
@@ -1146,18 +1141,8 @@ mod tests {
         let pubkey2 = solana_pubkey::new_rand();
 
         let txs = vec![
-            VersionedTransaction::from(system_transaction::transfer(
-                &mint_keypair,
-                &pubkey,
-                1,
-                genesis_config.hash(),
-            )),
-            VersionedTransaction::from(system_transaction::transfer(
-                &keypair2,
-                &pubkey2,
-                1,
-                genesis_config.hash(),
-            )),
+            system_transaction::transfer(&mint_keypair, &pubkey, 1, genesis_config.hash()).into(),
+            system_transaction::transfer(&keypair2, &pubkey2, 1, genesis_config.hash()).into(),
         ];
 
         let summary = recorder.record_transactions(bank.bank_id(), txs.clone(), true);
