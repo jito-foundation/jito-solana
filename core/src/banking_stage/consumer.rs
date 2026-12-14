@@ -5,7 +5,9 @@ use {
         qos_service::QosService,
         scheduler_messages::MaxAge,
     },
-    crate::bundle_stage::bundle_account_locker::BundleAccountLocker,
+    crate::bundle_stage::{
+        bundle_account_locker::BundleAccountLocker, execution_account_locks::ExecutionAccountLocks,
+    },
     smallvec::SmallVec,
     solana_accounts_db::accounts::TransactionAccountLocksIterator,
     solana_measure::measure_us,
@@ -112,19 +114,27 @@ pub struct Consumer {
     committer: Committer,
     transaction_recorder: TransactionRecorder,
     log_messages_bytes_limit: Option<usize>,
+    execution_account_locks: ExecutionAccountLocks,
 }
 
 impl Consumer {
+    /// Every `Consumer` executing on the same bank must share `execution_account_locks`.
     pub fn new(
         committer: Committer,
         transaction_recorder: TransactionRecorder,
         log_messages_bytes_limit: Option<usize>,
+        execution_account_locks: ExecutionAccountLocks,
     ) -> Self {
         Self {
             committer,
             transaction_recorder,
             log_messages_bytes_limit,
+            execution_account_locks,
         }
+    }
+
+    pub fn execution_account_locks(&self) -> &ExecutionAccountLocks {
+        &self.execution_account_locks
     }
 
     #[cfg(test)]
@@ -265,8 +275,10 @@ impl Consumer {
         // Once accounts are locked, other threads cannot encode transactions that will modify the
         // same account state.
         let l_bundle_account_locker = bundle_account_locker.map(|locker| locker.account_locks());
-        let (batch, lock_us) = measure_us!(
-            bank.prepare_sanitized_batch_with_results(
+        let ((execution_locks, batch), lock_us) = measure_us!({
+            // Other executors on this bank don't share this batch's scheduler, so lock its
+            // accounts against them; the bank's own account locks are going away upstream.
+            let execution_locks = self.execution_account_locks.try_lock_batch(
                 txs,
                 transaction_qos_cost_results
                     .iter()
@@ -296,9 +308,14 @@ impl Consumer {
                         }
                         Err(err) => Err(err.clone()),
                     }),
-            )
-        );
-        drop(l_bundle_account_locker);
+            );
+            drop(l_bundle_account_locker);
+            let batch = bank.prepare_sanitized_batch_with_results(
+                txs,
+                execution_locks.results().iter().cloned(),
+            );
+            (execution_locks, batch)
+        });
 
         // retryable_txs includes AccountInUse, WouldExceedMaxBlockCostLimit
         // WouldExceedMaxAccountCostLimit, WouldExceedMaxVoteCostLimit
@@ -307,7 +324,10 @@ impl Consumer {
             self.execute_and_commit_transactions_locked(bank, &batch, flags, revert_on_error);
 
         // Once the accounts are new transactions can enter the pipeline to process them
-        let (_, unlock_us) = measure_us!(drop(batch));
+        let (_, unlock_us) = measure_us!({
+            drop(batch);
+            drop(execution_locks);
+        });
 
         let ExecuteAndCommitTransactionsOutput {
             ref commit_transactions_result,
@@ -778,7 +798,7 @@ mod tests {
         record_receiver.restart(bank.bank_id());
 
         let committer = Committer::new(transaction_status_sender, None);
-        let consumer = Consumer::new(committer, recorder, None);
+        let consumer = Consumer::new(committer, recorder, None, ExecutionAccountLocks::default());
 
         TestFrame {
             mint_keypair,
@@ -800,7 +820,7 @@ mod tests {
         record_receiver.restart(bank.bank_id());
 
         let committer = Committer::new(None, None);
-        let consumer = Consumer::new(committer, recorder, None);
+        let consumer = Consumer::new(committer, recorder, None, ExecutionAccountLocks::default());
         consumer.process_and_record_transactions(&bank, &transactions)
     }
 
@@ -1158,13 +1178,16 @@ mod tests {
             system_transaction::transfer(&mint_keypair, &pubkey, 2, bank.last_blockhash()),
         ]);
 
+        // Another executor's batch holds `pubkey`.
         let conflicting_transaction = sanitize_transactions(vec![system_transaction::transfer(
             &Keypair::new(),
             &pubkey,
             1,
             bank.last_blockhash(),
         )]);
-        bank.try_lock_accounts(&conflicting_transaction);
+        let _held = consumer
+            .execution_account_locks()
+            .try_lock_batch(&conflicting_transaction, [Ok(())].into_iter());
 
         let process_transactions_batch_output =
             consumer.process_and_record_transactions(&bank, &transactions);
@@ -1309,16 +1332,17 @@ mod tests {
 
         // with a duplicate transaction, we get a conflict from message hash equality in the batch
         // with no duplicate, we must take a cross-batch lock on an account to create a conflict
-        if !use_duplicate_transaction {
-            let conflicting_transaction =
-                sanitize_transactions(vec![system_transaction::transfer(
-                    &Keypair::new(),
-                    &pubkey1,
-                    1,
-                    bank.last_blockhash(),
-                )]);
-            bank.try_lock_accounts(&conflicting_transaction);
-        }
+        let conflicting_transaction = sanitize_transactions(vec![system_transaction::transfer(
+            &Keypair::new(),
+            &pubkey1,
+            1,
+            bank.last_blockhash(),
+        )]);
+        let _held = (!use_duplicate_transaction).then(|| {
+            consumer
+                .execution_account_locks()
+                .try_lock_batch(&conflicting_transaction, [Ok(())].into_iter())
+        });
 
         let process_transactions_batch_output =
             consumer.process_and_record_transactions(&bank, &transactions);
@@ -1934,6 +1958,7 @@ mod tests {
             Committer::new(None, None),
             TransactionRecorder::new(record_sender),
             None,
+            ExecutionAccountLocks::default(),
         );
         let ProcessTransactionBatchOutput {
             cost_model_throttled_transactions_count: _cost_model_throttled_transactions_count,
