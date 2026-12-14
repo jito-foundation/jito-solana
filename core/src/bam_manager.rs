@@ -432,10 +432,12 @@ impl BamManager {
     fn resolve_bam_url(configured: &BamUrl, cluster: ClusterType) -> String {
         let resolved = configured.resolve(cluster);
         if resolved != configured.url {
-            info!(
-                "BAM url {} replaced by registry {resolved}; pass --bam-direct to connect to it \
-                 directly",
-                configured.url
+            warn!(
+                "BAM url {url} is overridden by the BAM registry {resolved}, which picks the \
+                 nearest healthy BAM node. Recommended: set --bam-url {resolved} to use the \
+                 registry without this warning. To connect to {url} itself instead, add \
+                 --bam-direct at startup or to set-bam-config.",
+                url = configured.url
             );
             datapoint_info!(
                 "bam_manager-registry_override",
