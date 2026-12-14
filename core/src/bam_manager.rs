@@ -4,6 +4,7 @@
 /// - Updates TPU config
 /// - Updates block builder fee info
 /// - Coordinates the switch between Block Engine bundle processing and BAM
+/// - Starts BAM discovery process should a registry URL be provided for BAM
 use std::{
     net::{Ipv4Addr, SocketAddr, SocketAddrV4},
     str::FromStr,
@@ -19,7 +20,7 @@ use {
             BamConnection, MAX_DURATION_BETWEEN_NODE_HEARTBEATS, WAIT_TO_RECONNECT_DURATION,
         },
         bam_dependencies::{BamConnectionState, BamDependencies, BamOutboundMessage},
-        bam_discovery::{self, BamDiscovery},
+        bam_discovery::{BamDiscovery, BamUrl},
         proxy::{block_engine_stage::BlockBuilderFeeInfo, error_chain},
     },
     arc_swap::ArcSwap,
@@ -29,6 +30,7 @@ use {
         bam_types::{LeaderState, Socket},
     },
     solana_clock::Epoch,
+    solana_cluster_type::ClusterType,
     solana_gossip::cluster_info::ClusterInfo,
     solana_ledger::leader_schedule_cache::LeaderScheduleCache,
     solana_poh::poh_recorder::PohRecorder,
@@ -71,14 +73,15 @@ impl ConnectFailures {
 }
 
 pub struct BamConnectionIdentityUpdater {
-    bam_url: Arc<ArcSwap<Option<String>>>,
+    bam_url: Arc<ArcSwap<Option<BamUrl>>>,
     new_identity: Arc<ArcSwap<Option<Pubkey>>>,
     identity_changed_force_reconnect: Arc<AtomicBool>,
 }
 
 impl NotifyKeyUpdate for BamConnectionIdentityUpdater {
     fn update_key(&self, key: &solana_keypair::Keypair) -> Result<(), Box<dyn core::error::Error>> {
-        if let Some(disconnect_url) = self.bam_url.load().as_deref() {
+        if let Some(configured) = self.bam_url.load().as_ref() {
+            let disconnect_url = configured.url.as_str();
             datapoint_warn!(
                 "bam-manager_identity-changed",
                 ("count", 1, i64),
@@ -105,7 +108,7 @@ pub struct BamManager {
 impl BamManager {
     pub fn new(
         exit: Arc<AtomicBool>,
-        bam_url: Arc<ArcSwap<Option<String>>>,
+        bam_url: Arc<ArcSwap<Option<BamUrl>>>,
         dependencies: BamDependencies,
         outbound_receiver: mpsc::Receiver<BamOutboundMessage>,
         poh_recorder: Arc<RwLock<PohRecorder>>,
@@ -143,7 +146,7 @@ impl BamManager {
 
     fn run(
         exit: Arc<AtomicBool>,
-        bam_url: Arc<ArcSwap<Option<String>>>,
+        bam_url: Arc<ArcSwap<Option<BamUrl>>>,
         dependencies: BamDependencies,
         outbound_receiver: mpsc::Receiver<BamOutboundMessage>,
         poh_recorder: Arc<RwLock<PohRecorder>>,
@@ -159,6 +162,7 @@ impl BamManager {
         let mut current_connection = None;
         let mut outbound_receiver = Some(outbound_receiver);
         let mut configured_bam_url = Arc::new(None);
+        let mut direct_url = Arc::new(None);
         let mut discovery = None;
         let mut last_observed_bam_url = Arc::new(None);
         let shared_leader_state = poh_recorder.read().unwrap().shared_leader_state();
@@ -173,9 +177,11 @@ impl BamManager {
                 let cluster_info = dependencies.cluster_info.clone();
                 let leader_schedule_cache = dependencies.leader_schedule_cache.clone();
                 let sharable_banks = dependencies.sharable_banks.clone();
+                let follow_url = latest_bam_url.as_ref().as_ref().map(|configured| {
+                    Self::resolve_bam_url(configured, sharable_banks.working().cluster_type())
+                });
                 discovery = BamDiscovery::new(
-                    &latest_bam_url,
-                    bam_discovery::default_registry_url(sharable_banks.working().cluster_type()),
+                    &follow_url,
                     dependencies.bam_enabled.clone(),
                     move || {
                         Self::on_leader_schedule(
@@ -186,6 +192,12 @@ impl BamManager {
                     },
                     runtime.handle(),
                 );
+                direct_url = Arc::new(
+                    latest_bam_url
+                        .as_ref()
+                        .as_ref()
+                        .map(|configured| configured.url.clone()),
+                );
                 configured_bam_url = latest_bam_url;
             }
 
@@ -193,7 +205,7 @@ impl BamManager {
             // is dynamically chosen from the discovery process.
             let connect_url = discovery
                 .as_ref()
-                .map_or_else(|| configured_bam_url.clone(), BamDiscovery::selected_url);
+                .map_or_else(|| direct_url.clone(), BamDiscovery::selected_url);
             if connect_url != last_observed_bam_url {
                 match connect_url.as_deref() {
                     Some(new_url) => info!("BAM URL changed, connecting to new URL: {new_url}"),
@@ -415,6 +427,23 @@ impl BamManager {
 
         drop(current_connection);
         runtime.shutdown_timeout(RUNTIME_SHUTDOWN_TIMEOUT);
+    }
+
+    fn resolve_bam_url(configured: &BamUrl, cluster: ClusterType) -> String {
+        let resolved = configured.resolve(cluster);
+        if resolved != configured.url {
+            info!(
+                "BAM url {} replaced by registry {resolved}; pass --bam-direct to connect to it \
+                 directly",
+                configured.url
+            );
+            datapoint_info!(
+                "bam_manager-registry_override",
+                ("configured_url", configured.url.as_str(), String),
+                ("registry_url", resolved, String),
+            );
+        }
+        resolved.to_string()
     }
 
     // Matches the check BAM nodes run when a validator authenticates.

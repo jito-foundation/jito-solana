@@ -89,7 +89,7 @@ pub fn is_registry_url(url: &Url) -> bool {
     url.path() != "/"
 }
 
-pub fn default_registry_url(cluster: ClusterType) -> Option<&'static str> {
+fn default_registry_url(cluster: ClusterType) -> Option<&'static str> {
     match cluster {
         ClusterType::MainnetBeta => Some("https://mainnet.registry.bam.jito.wtf/v1/nodes"),
         ClusterType::Testnet => Some("https://testnet.registry.bam.jito.wtf/v1/nodes"),
@@ -97,9 +97,25 @@ pub fn default_registry_url(cluster: ClusterType) -> Option<&'static str> {
     }
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct BamUrl {
+    pub url: String,
+    /// Connect to `url` itself instead of the cluster's registry.
+    pub direct: bool,
+}
+
+impl BamUrl {
+    /// A node URL resolves to the cluster's registry unless `direct` is set.
+    pub fn resolve(&self, cluster: ClusterType) -> &str {
+        if self.direct || Url::parse(&self.url).is_ok_and(|url| is_registry_url(&url)) {
+            return &self.url;
+        }
+        default_registry_url(cluster).unwrap_or(&self.url)
+    }
+}
+
 struct RegistryFollower {
     http_client: reqwest::Client,
-    direct: Option<String>,
     registry_url: String,
     // Retain the last successful registry response across fetch failures.
     registry_nodes: Vec<ServedNode>,
@@ -112,7 +128,7 @@ struct RegistryFollower {
 }
 
 impl RegistryFollower {
-    fn new(registry_url: String, direct: Option<String>) -> Option<Self> {
+    fn new(registry_url: String) -> Option<Self> {
         let http_client = reqwest::Client::builder()
             .timeout(FETCH_TIMEOUT)
             .build()
@@ -121,7 +137,6 @@ impl RegistryFollower {
         let now = Instant::now();
         Some(Self {
             http_client,
-            direct,
             registry_url,
             registry_nodes: Vec::new(),
             ranked: Vec::new(),
@@ -134,9 +149,6 @@ impl RegistryFollower {
     }
 
     async fn refresh(&mut self, bam_enabled: &AtomicU8, scheduled: bool) {
-        if self.direct.is_some() {
-            return;
-        }
         let now = Instant::now();
 
         if now >= self.resync_at {
@@ -201,23 +213,6 @@ impl RegistryFollower {
         self.stalled_since = BamDiscovery::stall_since(state, self.stalled_since);
         let stuck = self.stalled_since.elapsed() >= CONNECT_GRACE;
 
-        if let Some(direct) = &self.direct {
-            if BamDiscovery::publish(bam_url, direct) {
-                info!("BAM discovery selected configured node {direct}");
-                self.stalled_since = Instant::now();
-            } else if stuck {
-                info!(
-                    "BAM discovery: {direct} did not connect within {CONNECT_GRACE:?}, falling \
-                     back to registry {}",
-                    self.registry_url
-                );
-                self.direct = None;
-                self.resync_at = Instant::now();
-                self.probe_at = self.resync_at;
-            }
-            return;
-        }
-
         // A node can answer the probe and still refuse the scheduler stream.
         let current_url = bam_url.load_full();
         if stuck && BamDiscovery::on_pick(current_url.as_deref(), &self.ranked, self.cursor) {
@@ -229,7 +224,7 @@ impl RegistryFollower {
 
         if (stuck || BamDiscovery::needs_pick(state, current_url.as_deref(), &self.registry_nodes))
             && let Some(node) = self.ranked.get(self.cursor)
-            && BamDiscovery::publish_node(bam_url, node)
+            && BamDiscovery::publish(bam_url, node)
         {
             self.stalled_since = Instant::now();
         }
@@ -246,22 +241,16 @@ pub struct BamDiscovery {
 
 impl BamDiscovery {
     pub fn new(
+        // Discovery only runs when the configured BAM url points to a registry.
         configured_url: &Option<String>,
-        fallback_registry: Option<&str>,
         bam_enabled: Arc<AtomicU8>,
         on_leader_schedule: impl Fn() -> bool + Send + 'static,
         runtime: &runtime::Handle,
     ) -> Option<Self> {
-        let (registry_url, direct) = Self::follow(configured_url, fallback_registry)?;
-        match &direct {
-            Some(direct) => info!(
-                "BAM discovery connecting to {direct}, falling back to registry {registry_url} if \
-                 it does not connect"
-            ),
-            None => info!("BAM discovery following registry {registry_url}"),
-        }
+        let registry_url = Self::registry_url(configured_url)?;
+        info!("BAM discovery following registry {registry_url}");
         // Building the HTTP client loads the native root store; keep that off the runtime.
-        let follower = RegistryFollower::new(registry_url, direct);
+        let mut follower = RegistryFollower::new(registry_url)?;
 
         let selected_url = Arc::new(ArcSwap::from_pointee(None));
         let selection_lock = Arc::new(Mutex::new(()));
@@ -269,9 +258,6 @@ impl BamDiscovery {
             let selected_url = selected_url.clone();
             let selection_lock = selection_lock.clone();
             async move {
-                let Some(mut follower) = follower else {
-                    return;
-                };
                 loop {
                     // Fetching and probing can take seconds, so check the schedule again after.
                     follower.refresh(&bam_enabled, on_leader_schedule()).await;
@@ -303,14 +289,10 @@ impl BamDiscovery {
         self.selection_lock.lock().unwrap()
     }
 
-    fn follow(
-        configured: &Option<String>,
-        fallback_registry: Option<&str>,
-    ) -> Option<(String, Option<String>)> {
+    fn registry_url(configured: &Option<String>) -> Option<String> {
         let raw = configured.as_deref()?;
         match Url::parse(raw) {
-            Ok(url) if is_registry_url(&url) => Some((raw.to_owned(), None)),
-            Ok(_) => fallback_registry.map(|registry| (registry.to_owned(), Some(raw.to_owned()))),
+            Ok(url) => is_registry_url(&url).then(|| raw.to_owned()),
             Err(err) => {
                 error!("BAM url {raw} does not parse, discovery idle: {err}");
                 None
@@ -374,18 +356,11 @@ impl BamDiscovery {
         (cursor + 1) % len.max(1)
     }
 
-    fn publish(bam_url: &ArcSwap<Option<String>>, url: &str) -> bool {
-        if bam_url.load().as_deref() == Some(url) {
+    fn publish(bam_url: &ArcSwap<Option<String>>, node: &RankedNode) -> bool {
+        if bam_url.load().as_deref() == Some(node.url.as_str()) {
             return false;
         }
-        bam_url.store(Arc::new(Some(url.to_owned())));
-        true
-    }
-
-    fn publish_node(bam_url: &ArcSwap<Option<String>>, node: &RankedNode) -> bool {
-        if !Self::publish(bam_url, &node.url) {
-            return false;
-        }
+        bam_url.store(Arc::new(Some(node.url.clone())));
         info!(
             "BAM discovery selected {} ({}, {}us)",
             node.url, node.region, node.rtt_us
@@ -725,22 +700,30 @@ mod tests {
         assert_eq!(is_registry_url(&Url::parse(url).unwrap()), expected);
     }
 
-    const FALLBACK: Option<&str> = Some("http://127.0.0.1:1/nodes");
+    const REGIONAL_NODE: &str = "http://ams.mainnet.bam.jito.wtf:50055";
 
-    #[test_case(Some("https://203.0.113.1:50056"), None, false ; "direct node without a fallback")]
-    #[test_case(Some("https://203.0.113.1:50056"), FALLBACK, true ; "direct node with a fallback")]
-    #[test_case(None, FALLBACK, false ; "no url")]
-    #[test_case(Some("not a url"), FALLBACK, false ; "unparseable url")]
-    #[test_case(Some("http://127.0.0.1:1/nodes"), None, true ; "registry")]
-    fn test_discovery_runs_for_a_registry_or_a_fallback(
-        configured: Option<&str>,
-        fallback_registry: Option<&str>,
-        runs: bool,
-    ) {
+    #[test_case(REGIONAL_NODE, false, ClusterType::MainnetBeta, "https://mainnet.registry.bam.jito.wtf/v1/nodes" ; "mainnet node becomes the registry")]
+    #[test_case(REGIONAL_NODE, false, ClusterType::Testnet, "https://testnet.registry.bam.jito.wtf/v1/nodes" ; "testnet node becomes the registry")]
+    #[test_case(REGIONAL_NODE, true, ClusterType::MainnetBeta, REGIONAL_NODE ; "direct keeps the node")]
+    #[test_case("https://dev.testnet.registry.bam.jito.wtf/v1/nodes", false, ClusterType::Testnet, "https://dev.testnet.registry.bam.jito.wtf/v1/nodes" ; "given registry is kept")]
+    #[test_case(REGIONAL_NODE, false, ClusterType::Devnet, REGIONAL_NODE ; "devnet has no registry")]
+    #[test_case(REGIONAL_NODE, false, ClusterType::Development, REGIONAL_NODE ; "development has no registry")]
+    fn test_resolve(url: &str, direct: bool, cluster: ClusterType, expected: &str) {
+        let configured = BamUrl {
+            url: url.to_string(),
+            direct,
+        };
+        assert_eq!(configured.resolve(cluster), expected);
+    }
+
+    #[test_case(Some("https://203.0.113.1:50056"), false ; "direct node")]
+    #[test_case(None, false ; "no url")]
+    #[test_case(Some("not a url"), false ; "unparseable url")]
+    #[test_case(Some("http://127.0.0.1:1/nodes"), true ; "registry")]
+    fn test_discovery_only_runs_for_a_registry(configured: Option<&str>, runs: bool) {
         let runtime = runtime::Runtime::new().unwrap();
         let discovery = BamDiscovery::new(
             &configured.map(str::to_owned),
-            fallback_registry,
             Arc::new(AtomicU8::new(BamConnectionState::Disconnected as u8)),
             || true,
             runtime.handle(),
@@ -755,7 +738,6 @@ mod tests {
         let runtime = runtime::Runtime::new().unwrap();
         let discovery = BamDiscovery::new(
             &Some("http://127.0.0.1:1/nodes".to_string()),
-            None,
             Arc::new(AtomicU8::new(BamConnectionState::Disconnected as u8)),
             || true,
             runtime.handle(),
@@ -796,7 +778,7 @@ mod tests {
     #[test_case(Some("https://203.0.113.9:50056") ; "test_publish_replaces_a_different_url")]
     fn test_publish_stores_the_url(current_url: Option<&str>) {
         let bam_url = ArcSwap::from_pointee(current_url.map(str::to_string));
-        BamDiscovery::publish_node(&bam_url, &ranked_node("203.0.113.1"));
+        BamDiscovery::publish(&bam_url, &ranked_node("203.0.113.1"));
         assert_eq!(
             bam_url.load_full().as_deref(),
             Some("https://203.0.113.1:50056"),
@@ -807,13 +789,12 @@ mod tests {
     fn test_publish_leaves_an_unchanged_url_untouched() {
         let bam_url = ArcSwap::from_pointee(Some("https://203.0.113.1:50056".to_string()));
         let before = bam_url.load_full();
-        BamDiscovery::publish_node(&bam_url, &ranked_node("203.0.113.1"));
+        BamDiscovery::publish(&bam_url, &ranked_node("203.0.113.1"));
         assert!(Arc::ptr_eq(&before, &bam_url.load_full()));
     }
 
     fn ranked_follower(ips: &[&str]) -> RegistryFollower {
-        let mut follower =
-            RegistryFollower::new("http://127.0.0.1:1/nodes".to_string(), None).unwrap();
+        let mut follower = RegistryFollower::new("http://127.0.0.1:1/nodes".to_string()).unwrap();
         follower.registry_nodes = ips.iter().map(|ip| served_node(ip)).collect();
         follower.ranked = ips.iter().map(|ip| ranked_node(ip)).collect();
         follower
@@ -855,54 +836,6 @@ mod tests {
         // Leaving the schedule drops the pick and rewinds to the best node.
         assert_eq!(select(false), None);
         assert_eq!(select(true).as_deref(), Some(BEST));
-    }
-
-    const DIRECT: &str = "http://ams.mainnet.bam.jito.wtf:50055";
-
-    fn direct_follower(ips: &[&str]) -> RegistryFollower {
-        let mut follower = ranked_follower(ips);
-        follower.direct = Some(DIRECT.to_string());
-        follower
-    }
-
-    #[test]
-    fn test_direct_node_is_published_while_it_is_not_stuck() {
-        let mut follower = direct_follower(&["203.0.113.1"]);
-        let bam_url = ArcSwap::from_pointee(None);
-        for _ in 0..5 {
-            follower.select(
-                &bam_url,
-                &AtomicU8::new(BamConnectionState::Disconnected as u8),
-                &Mutex::new(()),
-                true,
-            );
-            assert_eq!(bam_url.load_full().as_deref(), Some(DIRECT));
-        }
-    }
-
-    #[test]
-    fn test_stuck_direct_node_falls_back_to_the_registry() {
-        let mut follower = direct_follower(&["203.0.113.1", "203.0.113.2"]);
-        let bam_url = ArcSwap::from_pointee(None);
-        let picks: Vec<_> = (0..3)
-            .map(|_| select_after_failed_connect(&mut follower, &bam_url, true))
-            .collect();
-        assert_eq!(picks[0].as_deref(), Some(DIRECT));
-        assert_eq!(picks[2].as_deref(), Some(BEST));
-    }
-
-    #[test]
-    fn test_unscheduled_direct_node_never_falls_back() {
-        let mut follower = direct_follower(&["203.0.113.1", "203.0.113.2"]);
-        let bam_url = ArcSwap::from_pointee(None);
-        let mut select =
-            |scheduled| select_after_failed_connect(&mut follower, &bam_url, scheduled);
-
-        assert_eq!(select(true).as_deref(), Some(DIRECT));
-        for _ in 0..5 {
-            assert_eq!(select(false), None);
-        }
-        assert_eq!(select(true).as_deref(), Some(DIRECT));
     }
 
     #[tokio::test]

@@ -148,7 +148,7 @@ impl Tpu {
         relayer_config: Arc<ArcSwap<RelayerConfig>>,
         tip_manager_config: TipManagerConfig,
         shred_receivers: solana_turbine::ShredReceivers,
-        bam_url: Arc<ArcSwap<Option<String>>>,
+        bam_url: Arc<ArcSwap<Option<crate::bam_discovery::BamUrl>>>,
     ) -> Self {
         let TpuSockets {
             broadcast: broadcast_sockets,

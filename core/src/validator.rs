@@ -409,7 +409,7 @@ pub struct ValidatorConfig {
     /// Does not apply to this validator's own direct leader broadcast path.
     pub shred_retransmit_receiver_addresses: Arc<ArcSwap<ShredReceiverAddresses>>,
     pub tip_manager_config: TipManagerConfig,
-    pub bam_url: Arc<ArcSwap<Option<String>>>,
+    pub bam_url: Arc<ArcSwap<Option<crate::bam_discovery::BamUrl>>>,
     /// Skips automatic multicast route detection and multicast receiver updates.
     pub disable_multicast_shred_check: bool,
 }
