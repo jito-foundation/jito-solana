@@ -251,9 +251,7 @@ pub(super) mod tests {
             bundle_stage::bundle_storage::{BundleStorage, BundleStorageError},
             packet_bundle::VerifiedPacketBundle,
         },
-        agave_feature_set::{
-            increase_tx_v1_account_lock_limit_96, increase_tx_v1_account_lock_limit_128,
-        },
+        agave_feature_set::increase_tx_v1_account_lock_limit,
         ahash::{HashSet, HashSetExt},
         solana_account::AccountSharedData,
         solana_address_lookup_table_interface::{
@@ -262,10 +260,7 @@ pub(super) mod tests {
         },
         solana_genesis_config::GenesisConfig,
         solana_hash::Hash,
-<<<<<<< HEAD
-=======
         solana_instruction::{AccountMeta, Instruction},
->>>>>>> 936c6fb1c8 (fix(bundle-stage): Check bundle lock limits against the working bank (#1866))
         solana_keypair::Keypair,
         solana_leader_schedule::SlotLeader,
         solana_message::{AddressLoader, AddressLookupTableAccount, VersionedMessage, v0, v1},
@@ -449,7 +444,6 @@ pub(super) mod tests {
         );
     }
 
-<<<<<<< HEAD
     #[test]
     fn test_bundle_vote_only_check_uses_working_bank() {
         let (root_bank, _bank_forks) =
@@ -478,7 +472,8 @@ pub(super) mod tests {
                 0,
             )))
         );
-=======
+    }
+
     #[test_case::test_case(true, 96, true; "raised_on_working_bank_only")]
     #[test_case::test_case(false, 65, false; "not_raised")]
     fn test_v1_lock_limit_follows_working_bank(
@@ -487,11 +482,10 @@ pub(super) mod tests {
         admitted: bool,
     ) {
         let set_v1_limit = |bank: &mut Bank, raised: bool| {
-            bank.deactivate_feature(&increase_tx_v1_account_lock_limit_128::id());
             if raised {
-                bank.activate_feature(&increase_tx_v1_account_lock_limit_96::id());
+                bank.activate_feature(&increase_tx_v1_account_lock_limit::id());
             } else {
-                bank.deactivate_feature(&increase_tx_v1_account_lock_limit_96::id());
+                bank.deactivate_feature(&increase_tx_v1_account_lock_limit::id());
             }
             let expected = if raised { 96 } else { 64 };
             assert_eq!(bank.get_transaction_account_lock_limits().v1, expected);
@@ -546,7 +540,6 @@ pub(super) mod tests {
                 )))
             );
         }
->>>>>>> 936c6fb1c8 (fix(bundle-stage): Check bundle lock limits against the working bank (#1866))
     }
 
     #[test_case::test_case("empty", BundleStorageError::EmptyBatch)]
