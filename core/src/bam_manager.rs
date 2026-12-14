@@ -4,7 +4,6 @@
 /// - Updates TPU config
 /// - Updates block builder fee info
 /// - Coordinates the switch between Block Engine bundle processing and BAM
-/// - Starts BAM discovery process should a registry URL be provided for BAM
 use std::{
     net::{Ipv4Addr, SocketAddr, SocketAddrV4},
     str::FromStr,
@@ -20,7 +19,7 @@ use {
             BamConnection, MAX_DURATION_BETWEEN_NODE_HEARTBEATS, WAIT_TO_RECONNECT_DURATION,
         },
         bam_dependencies::{BamConnectionState, BamDependencies, BamOutboundMessage},
-        bam_discovery::BamDiscovery,
+        bam_discovery::{self, BamDiscovery},
         proxy::{block_engine_stage::BlockBuilderFeeInfo, error_chain},
     },
     arc_swap::ArcSwap,
@@ -176,6 +175,7 @@ impl BamManager {
                 let sharable_banks = dependencies.sharable_banks.clone();
                 discovery = BamDiscovery::new(
                     &latest_bam_url,
+                    bam_discovery::default_registry_url(sharable_banks.working().cluster_type()),
                     dependencies.bam_enabled.clone(),
                     move || {
                         Self::on_leader_schedule(

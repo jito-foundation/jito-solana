@@ -94,7 +94,8 @@ pub fn argument() -> Arg<'static, 'static> {
         .min_values(0)
         .max_values(1)
         .help(
-            "URL of a BAM Node, or of a BAM Registry node list to pick one by discovery; leave \
+            "URL of a BAM Node, or of a BAM Registry node list to pick one by discovery; on \
+             mainnet and testnet an unreachable node falls back to the cluster's registry. Leave \
              empty to disable BAM.",
         )
         .takes_value(true)
