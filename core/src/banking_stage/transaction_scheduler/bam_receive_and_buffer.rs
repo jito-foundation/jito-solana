@@ -343,9 +343,8 @@ impl BamReceiveAndBuffer {
         let alt_resolved_slot = root_bank.slot();
         let sanitized_epoch = root_bank.epoch();
         let transaction_account_lock_limits = working_bank.get_transaction_account_lock_limits();
-<<<<<<< HEAD
         let vote_only = working_bank.vote_only_bank();
-        let mut txns_max_age = SmallVec::with_capacity(verified_batch.len());
+        let mut txns_max_age: ParsedTransactions = SmallVec::with_capacity(verified_batch.len());
 
         if vote_only {
             return (
@@ -359,15 +358,10 @@ impl BamReceiveAndBuffer {
             );
         }
 
-        // Checks mirror `precheck_transaction` in receive_and_buffer.rs.
-=======
-        let mut txns_max_age: ParsedTransactions = SmallVec::with_capacity(verified_batch.len());
-
         // Checks mirror `precheck_transaction` in receive_and_buffer.rs. Checks 0-3 stop at the
         // first failure. Checks 4-6 then run in order on the transactions that passed, with one
         // bank call for the batch, so the earliest failing transaction is still reported.
         let mut failure: Option<(Reason, ReceivingStats)> = None;
->>>>>>> bc59bb6aa7 (perf(bam): cut allocations in BAM parsing and responses (#1869))
         for (index, verified_packet) in verified_batch.iter_mut().enumerate() {
             let Ok((view, is_simple_vote_transaction)) =
                 core::mem::replace(verified_packet, Err(PacketVerificationError::Consumed))
@@ -521,7 +515,11 @@ impl BamReceiveAndBuffer {
             }
         }
 
-<<<<<<< HEAD
+        if let Some((reason, stats)) = failure {
+            return (Err(reason), stats);
+        }
+        drop(txns);
+
         // Batches are all-or-nothing, so derive only once every transaction has passed.
         // Buffered transactions may outlive the working bank; only drop the implicit
         // ProgramData read locks once activation is rooted (mirrors `precheck_transaction`).
@@ -538,12 +536,6 @@ impl BamReceiveAndBuffer {
             metrics.implicit_read_locks_us += duration_us;
         }
 
-=======
-        if let Some((reason, stats)) = failure {
-            return (Err(reason), stats);
-        }
-        drop(txns);
->>>>>>> bc59bb6aa7 (perf(bam): cut allocations in BAM parsing and responses (#1869))
         (Ok(txns_max_age), stats)
     }
 
