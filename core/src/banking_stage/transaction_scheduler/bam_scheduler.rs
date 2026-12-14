@@ -553,14 +553,12 @@ impl<Tx: TransactionWithMeta> BamScheduler<Tx> {
 
     /// Generates a `bundle_result::Result` based on the processed results for 'revert_on_error' batches.
     fn generate_revert_on_error_bundle_result(
-        processed_results: impl IntoIterator<Item = TransactionResult>,
+        processed_results: Vec<TransactionResult>,
     ) -> atomic_txn_batch_result::Result {
         let mut saw_commit_cancelled = false;
-        let processed_results = processed_results.into_iter();
-        let mut transaction_results = Vec::with_capacity(processed_results.size_hint().0);
-        for (i, result) in processed_results.enumerate() {
+        for (i, result) in processed_results.iter().enumerate() {
             match result {
-                TransactionResult::Committed(processed) => transaction_results.push(processed),
+                TransactionResult::Committed(_) => {}
                 // TransactionError::CommitCancelled indicates another transaction in this bundle errored out.
                 TransactionResult::NotCommitted(NotCommittedReason::Error(
                     TransactionError::CommitCancelled,
@@ -568,7 +566,7 @@ impl<Tx: TransactionWithMeta> BamScheduler<Tx> {
                     saw_commit_cancelled = true;
                 }
                 TransactionResult::NotCommitted(reason) => {
-                    return Self::not_committed_result(i, reason);
+                    return Self::not_committed_result(i, reason.clone());
                 }
             }
         }
@@ -577,8 +575,21 @@ impl<Tx: TransactionWithMeta> BamScheduler<Tx> {
             return Self::not_committed_result(0, NotCommittedReason::PohTimeout);
         }
 
+        Self::committed_result(processed_results)
+    }
+
+    /// Collects in place, so the response reuses the worker's allocation.
+    fn committed_result(
+        processed_results: Vec<TransactionResult>,
+    ) -> atomic_txn_batch_result::Result {
         atomic_txn_batch_result::Result::Committed(Committed {
-            transaction_results,
+            transaction_results: processed_results
+                .into_iter()
+                .filter_map(|result| match result {
+                    TransactionResult::Committed(processed) => Some(processed),
+                    TransactionResult::NotCommitted(_) => None,
+                })
+                .collect(),
         })
     }
 
@@ -817,18 +828,14 @@ impl<Tx: TransactionWithMeta> Scheduler<Tx> for BamScheduler<Tx> {
                     .min(HISTOGRAM_MAX_US),
             );
             if let Some(extra_info) = extra_info {
-                let mut processed_results = extra_info.into_iter();
                 let bundle_result = if revert_on_error {
-                    Self::generate_revert_on_error_bundle_result(processed_results)
+                    Self::generate_revert_on_error_bundle_result(extra_info)
                 } else {
-                    match processed_results.next() {
-                        Some(TransactionResult::Committed(result)) => {
-                            atomic_txn_batch_result::Result::Committed(Committed {
-                                transaction_results: vec![result],
-                            })
-                        }
+                    // Batches that don't revert on error hold one transaction.
+                    match extra_info.first() {
+                        Some(TransactionResult::Committed(_)) => Self::committed_result(extra_info),
                         Some(TransactionResult::NotCommitted(reason)) => {
-                            Self::not_committed_result(0, reason)
+                            Self::not_committed_result(0, reason.clone())
                         }
                         None => {
                             warn!("Processed results for batch {batch_id} are missing for index 0");

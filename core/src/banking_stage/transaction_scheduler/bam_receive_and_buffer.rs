@@ -377,9 +377,12 @@ impl BamReceiveAndBuffer {
         let alt_resolved_slot = root_bank.slot();
         let sanitized_epoch = root_bank.epoch();
         let transaction_account_lock_limits = working_bank.get_transaction_account_lock_limits();
-        let mut txns_max_age = SmallVec::with_capacity(verified_batch.len());
+        let mut txns_max_age: ParsedTransactions = SmallVec::with_capacity(verified_batch.len());
 
-        // Checks mirror `precheck_transaction` in receive_and_buffer.rs.
+        // Checks mirror `precheck_transaction` in receive_and_buffer.rs. Checks 0-3 stop at the
+        // first failure. Checks 4-6 then run in order on the transactions that passed, with one
+        // bank call for the batch, so the earliest failing transaction is still reported.
+        let mut failure: Option<(Reason, ReceivingStats)> = None;
         for (index, verified_packet) in verified_batch.iter_mut().enumerate() {
             let Ok((view, is_simple_vote_transaction)) =
                 core::mem::replace(verified_packet, Err(PacketVerificationError::Consumed))
@@ -389,14 +392,17 @@ impl BamReceiveAndBuffer {
 
             // Check 0: Reject vote transactions
             if is_simple_vote_transaction {
-                stats.num_dropped_on_parsing_and_sanitization += 1;
-                return (
-                    Err(deserialization_error(
+                failure = Some((
+                    deserialization_error(
                         index,
                         DeserializationErrorReason::VoteTransactionFailure,
-                    )),
-                    stats,
-                );
+                    ),
+                    ReceivingStats {
+                        num_dropped_on_parsing_and_sanitization: 1,
+                        ..Default::default()
+                    },
+                ));
+                break;
             }
 
             // Checks 1-2: Load runtime metadata and addresses, then validate account locks.
@@ -411,24 +417,24 @@ impl BamReceiveAndBuffer {
                 Ok(translated) => translated,
                 // Duplicate keys fail runtime construction as a sanitize error first.
                 Err(PacketHandlingError::LockValidation) => {
-                    stats.num_dropped_on_lock_validation += 1;
-                    return (
-                        Err(transaction_error(
-                            index,
-                            TransactionErrorReason::TooManyAccountLocks,
-                        )),
-                        stats,
-                    );
+                    failure = Some((
+                        transaction_error(index, TransactionErrorReason::TooManyAccountLocks),
+                        ReceivingStats {
+                            num_dropped_on_lock_validation: 1,
+                            ..Default::default()
+                        },
+                    ));
+                    break;
                 }
                 Err(_) => {
-                    stats.num_dropped_on_parsing_and_sanitization += 1;
-                    return (
-                        Err(deserialization_error(
-                            index,
-                            DeserializationErrorReason::SanitizeError,
-                        )),
-                        stats,
-                    );
+                    failure = Some((
+                        deserialization_error(index, DeserializationErrorReason::SanitizeError),
+                        ReceivingStats {
+                            num_dropped_on_parsing_and_sanitization: 1,
+                            ..Default::default()
+                        },
+                    ));
+                    break;
                 }
             };
 
@@ -437,39 +443,51 @@ impl BamReceiveAndBuffer {
                 measure_us!(view.transaction_configuration(&working_bank.feature_set));
             metrics.fee_budget_extraction_us += duration_us;
             if let Err(err) = result {
-                let reason = convert_txn_error_to_proto(err);
-                stats.num_dropped_on_compute_budget += 1;
-                return (Err(transaction_error(index, reason)), stats);
+                failure = Some((
+                    transaction_error(index, convert_txn_error_to_proto(err)),
+                    ReceivingStats {
+                        num_dropped_on_compute_budget: 1,
+                        ..Default::default()
+                    },
+                ));
+                break;
             }
 
-            // Fork-dependent checks wait for resolution. The scheduler and worker validate
-            // held batches against the resolved bank before execution.
-            if bank_checks_enabled {
-                // Check 4: Ensure valid blockhash and blockhash is not too old
-                let lock_results: [_; 1] = core::array::from_fn(|_| Ok(()));
-                let (result, duration_us) = measure_us!({
-                    let result = working_bank
-                        .check_transactions_external(
-                            std::slice::from_ref(&view),
-                            &lock_results,
-                            MAX_PROCESSING_AGE,
-                            false,
-                            &mut TransactionErrorMetrics::default(),
-                        )
-                        .0
-                        .into_iter()
-                        .next()
-                        .unwrap()
-                        .map(|_| ());
-                    // Prevalidation permits multiple transactions only in an atomic bundle.
-                    recover_dependent_nonce_error(
-                        working_bank,
-                        &view,
-                        txns_max_age.iter().map(|(tx, _)| tx),
-                        result,
+            let max_age = calculate_max_age(sanitized_epoch, deactivation_slot, alt_resolved_slot);
+            txns_max_age.push((view, max_age));
+        }
+
+        // Fork-dependent checks wait for resolution. The scheduler and worker validate
+        // held batches against the resolved bank before execution.
+        let txns: SmallVec<[_; MAX_PACKETS_PER_BUNDLE]> =
+            txns_max_age.iter().map(|(tx, _)| tx).collect();
+        let (check_results, duration_us) =
+            measure_us!(if bank_checks_enabled && !txns.is_empty() {
+                let lock_results =
+                    SmallVec::<[_; MAX_PACKETS_PER_BUNDLE]>::from_elem(Ok(()), txns.len());
+                working_bank
+                    .check_transactions_external::<RuntimeTransaction<_>>(
+                        &txns,
+                        &lock_results,
+                        MAX_PROCESSING_AGE,
+                        false,
+                        &mut TransactionErrorMetrics::default(),
                     )
-                });
-                metrics.check_transactions_us += duration_us;
+                    .0
+            } else {
+                Vec::new()
+            });
+        metrics.check_transactions_us += duration_us;
+        for (index, &view) in txns.iter().enumerate() {
+            if let Some(result) = check_results.get(index) {
+                // Check 4: Ensure valid blockhash and blockhash is not too old
+                // Prevalidation permits multiple transactions only in an atomic bundle.
+                let result = recover_dependent_nonce_error(
+                    working_bank,
+                    view,
+                    txns[..index].iter().copied(),
+                    result.as_ref().map(|_| ()).map_err(Clone::clone),
+                );
                 if let Err(err) = result {
                     let reason = convert_txn_error_to_proto(err);
                     if reason == TransactionErrorReason::AlreadyProcessed {
@@ -479,21 +497,21 @@ impl BamReceiveAndBuffer {
                     }
                     return (Err(transaction_error(index, reason)), stats);
                 }
-            }
 
-            // Check 5: Ensure the seed fee payer has enough to pay for transaction fees.
-            // Downstream fee payers may be funded by earlier transactions in the same bundle.
-            if bank_checks_enabled && index == 0 {
-                let (result, duration_us) = measure_us!(Consumer::check_fee_payer_unlocked(
-                    working_bank,
-                    &view,
-                    &mut TransactionErrorMetrics::default(),
-                ));
-                metrics.fee_payer_check_us += duration_us;
-                if let Err(err) = result {
-                    let reason = convert_txn_error_to_proto(err);
-                    stats.num_dropped_on_fee_payer += 1;
-                    return (Err(transaction_error(index, reason)), stats);
+                // Check 5: Ensure the seed fee payer has enough to pay for transaction fees.
+                // Downstream fee payers may be funded by earlier transactions in the same bundle.
+                if index == 0 {
+                    let (result, duration_us) = measure_us!(Consumer::check_fee_payer_unlocked(
+                        working_bank,
+                        view,
+                        &mut TransactionErrorMetrics::default(),
+                    ));
+                    metrics.fee_payer_check_us += duration_us;
+                    if let Err(err) = result {
+                        let reason = convert_txn_error_to_proto(err);
+                        stats.num_dropped_on_fee_payer += 1;
+                        return (Err(transaction_error(index, reason)), stats);
+                    }
                 }
             }
 
@@ -513,11 +531,12 @@ impl BamReceiveAndBuffer {
                     stats,
                 );
             }
-
-            let max_age = calculate_max_age(sanitized_epoch, deactivation_slot, alt_resolved_slot);
-            txns_max_age.push((view, max_age));
         }
 
+        if let Some((reason, stats)) = failure {
+            return (Err(reason), stats);
+        }
+        drop(txns);
         (Ok(txns_max_age), stats)
     }
 
@@ -983,6 +1002,7 @@ pub(crate) mod tests {
         jito_protos::proto::bam_types::{
             AtomicTxnBatchResult, NotCommitted, atomic_txn_batch_result,
         },
+        solana_compute_budget_interface::ComputeBudgetInstruction,
         solana_hash::Hash,
         solana_instruction::Instruction,
         solana_keypair::Keypair,
@@ -1860,14 +1880,44 @@ pub(crate) mod tests {
 
         let (bank_forks, mint_keypair) = test_bank_forks();
         let bank = bank_forks.read().unwrap().root_bank();
-        let transaction = transfer(&mint_keypair, &keypair.pubkey(), 1, bank.last_blockhash());
-        let batch = batch_with_transaction(&transaction.into());
+        // Runtime translation rejects the second transaction's duplicate budget instruction
+        // before any blacklist check, but the first transaction's failure is reported.
+        let transactions = [
+            transfer(&mint_keypair, &keypair.pubkey(), 1, bank.last_blockhash()),
+            Transaction::new_signed_with_payer(
+                &[
+                    ComputeBudgetInstruction::set_compute_unit_limit(1),
+                    ComputeBudgetInstruction::set_compute_unit_limit(2),
+                ],
+                Some(&mint_keypair.pubkey()),
+                &[&mint_keypair],
+                bank.last_blockhash(),
+            ),
+        ];
+        let batch = AtomicTxnBatch {
+            seq_id: 0,
+            packets: transactions
+                .iter()
+                .map(|transaction| Packet {
+                    data: wincode::serialize(transaction).unwrap().into(),
+                    ..revert_on_error_packet()
+                })
+                .collect(),
+            max_schedule_slot: Slot::MAX,
+        };
 
         let (result, stats) =
             parse_single_batch(batch, (&bank, &bank), &blacklisted_accounts, true);
 
-        assert!(matches!(result, Err(Reason::TransactionError(_))));
+        assert_eq!(
+            result.err(),
+            Some(transaction_error(
+                0,
+                TransactionErrorReason::SanitizeFailure
+            ))
+        );
         assert_eq!(stats.num_dropped_on_filter_key, 1);
+        assert_eq!(stats.num_dropped_on_parsing_and_sanitization, 0);
     }
 
     #[test]
