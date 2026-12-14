@@ -373,6 +373,9 @@ fn start_loop(config: BlockCreationLoopConfig, reward_certs_requestor: CertsRequ
         );
         if !fast_leader_handover_allowed(&bam_enabled) {
             latest_optimistic_parent = None;
+            if latest_parent_ready.is_none() {
+                continue;
+            }
         }
 
         let (info, fast_leader_handover) =
@@ -523,9 +526,10 @@ fn stash_parent_ready(ctx: &mut LeaderContext, info: LeaderWindowInfo) {
 
 /// Whether a window may start on an optimistic parent (fast leader handover). Not while BAM is
 /// connected: BAM's batches wait for ParentReady (an optimistic bank starts with atomic batches
-/// disabled), so an optimistic start only takes ParentReady's delay out of BAM's first slot. And
-/// if that parent is then skipped, BAM has already treated its transactions as landed. Read once
-/// per leader window.
+/// disabled), but when ParentReady names the same parent the first slot's timer keeps running
+/// from the optimistic start, so that start only takes ParentReady's delay out of BAM's first
+/// slot. Checked when a window is chosen, so a connect or disconnect mid-window applies from the
+/// next window.
 fn fast_leader_handover_allowed(bam_enabled: &AtomicU8) -> bool {
     BamConnectionState::from_u8(bam_enabled.load(Ordering::Acquire))
         != BamConnectionState::Connected
