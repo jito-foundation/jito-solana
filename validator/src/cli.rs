@@ -965,6 +965,7 @@ pub fn test_app<'a>(version: &'a str, default_args: &'a DefaultTestArgs) -> App<
         )
         .args(&pub_sub_config::args(/*test_validator:*/ true))
         .arg(commands::bam::argument())
+        .arg(commands::bam::direct_argument())
 }
 
 pub struct DefaultTestArgs {

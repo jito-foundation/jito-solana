@@ -7,6 +7,7 @@ use {
     rand::{Rng, rng, seq::SliceRandom},
     reqwest::Url,
     serde::{Deserialize, Deserializer},
+    solana_cluster_type::ClusterType,
     solana_metrics::{datapoint_info, datapoint_warn},
     std::{
         net::{IpAddr, SocketAddr},
@@ -86,6 +87,31 @@ struct RankedNode {
 
 pub fn is_registry_url(url: &Url) -> bool {
     url.path() != "/"
+}
+
+fn default_registry_url(cluster: ClusterType) -> Option<&'static str> {
+    match cluster {
+        ClusterType::MainnetBeta => Some("https://mainnet.registry.bam.jito.wtf/v1/nodes"),
+        ClusterType::Testnet => Some("https://testnet.registry.bam.jito.wtf/v1/nodes"),
+        ClusterType::Devnet | ClusterType::Development => None,
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct BamUrl {
+    pub url: String,
+    /// Connect to `url` itself instead of the cluster's registry.
+    pub direct: bool,
+}
+
+impl BamUrl {
+    /// A node URL resolves to the cluster's registry unless `direct` is set.
+    pub fn resolve(&self, cluster: ClusterType) -> &str {
+        if self.direct || Url::parse(&self.url).is_ok_and(|url| is_registry_url(&url)) {
+            return &self.url;
+        }
+        default_registry_url(cluster).unwrap_or(&self.url)
+    }
 }
 
 struct RegistryFollower {
@@ -224,7 +250,7 @@ impl BamDiscovery {
         let registry_url = Self::registry_url(configured_url)?;
         info!("BAM discovery following registry {registry_url}");
         // Building the HTTP client loads the native root store; keep that off the runtime.
-        let follower = RegistryFollower::new(registry_url);
+        let mut follower = RegistryFollower::new(registry_url)?;
 
         let selected_url = Arc::new(ArcSwap::from_pointee(None));
         let selection_lock = Arc::new(Mutex::new(()));
@@ -232,9 +258,6 @@ impl BamDiscovery {
             let selected_url = selected_url.clone();
             let selection_lock = selection_lock.clone();
             async move {
-                let Some(mut follower) = follower else {
-                    return;
-                };
                 loop {
                     // Fetching and probing can take seconds, so check the schedule again after.
                     follower.refresh(&bam_enabled, on_leader_schedule()).await;
@@ -675,6 +698,22 @@ mod tests {
     #[test_case("https://203.0.113.1:50056/", false ; "trailing slash is one node")]
     fn test_is_registry_url(url: &str, expected: bool) {
         assert_eq!(is_registry_url(&Url::parse(url).unwrap()), expected);
+    }
+
+    const REGIONAL_NODE: &str = "http://ams.mainnet.bam.jito.wtf:50055";
+
+    #[test_case(REGIONAL_NODE, false, ClusterType::MainnetBeta, "https://mainnet.registry.bam.jito.wtf/v1/nodes" ; "mainnet node becomes the registry")]
+    #[test_case(REGIONAL_NODE, false, ClusterType::Testnet, "https://testnet.registry.bam.jito.wtf/v1/nodes" ; "testnet node becomes the registry")]
+    #[test_case(REGIONAL_NODE, true, ClusterType::MainnetBeta, REGIONAL_NODE ; "direct keeps the node")]
+    #[test_case("https://dev.testnet.registry.bam.jito.wtf/v1/nodes", false, ClusterType::Testnet, "https://dev.testnet.registry.bam.jito.wtf/v1/nodes" ; "given registry is kept")]
+    #[test_case(REGIONAL_NODE, false, ClusterType::Devnet, REGIONAL_NODE ; "devnet has no registry")]
+    #[test_case(REGIONAL_NODE, false, ClusterType::Development, REGIONAL_NODE ; "development has no registry")]
+    fn test_resolve(url: &str, direct: bool, cluster: ClusterType, expected: &str) {
+        let configured = BamUrl {
+            url: url.to_string(),
+            direct,
+        };
+        assert_eq!(configured.resolve(cluster), expected);
     }
 
     #[test_case(Some("https://203.0.113.1:50056"), false ; "direct node")]
