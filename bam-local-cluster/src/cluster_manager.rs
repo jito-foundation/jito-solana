@@ -635,12 +635,11 @@ impl BamLocalCluster {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, target_os = "linux"))]
 mod tests {
     use super::*;
 
     #[test]
-    #[cfg(target_os = "linux")]
     fn dropping_a_validator_kills_its_process() {
         let process = Command::new("sleep").arg("60").spawn().unwrap();
         let pid = process.id();
