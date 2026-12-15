@@ -60,7 +60,7 @@ static SPL_PROGRAMS: &[(Pubkey, Pubkey, &[u8])] = &[
     (
         jito_tip_distribution::ID,
         solana_sdk_ids::bpf_loader::ID,
-        include_bytes!("programs/spl-jito_tip_distribution-0.1.10.so"),
+        include_bytes!("programs/spl-jito_tip_distribution-0.2.0.so"),
     ),
     (
         jito_tip_payment::ID,
