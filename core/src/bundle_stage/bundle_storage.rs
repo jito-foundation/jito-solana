@@ -14,7 +14,6 @@ use {
     ahash::HashSet,
     arrayvec::ArrayVec,
     smallvec::SmallVec,
-    solana_accounts_db::account_locks::TransactionAccountLockLimits,
     solana_clock::Slot,
     solana_pubkey::Pubkey,
     solana_runtime::bank::Bank,
@@ -179,13 +178,9 @@ impl BundleStorage {
         }
 
         let mut container_ids = SmallVec::<[usize; 5]>::new();
-        let working_limits = working_bank.get_transaction_account_lock_limits();
-        let root_limits = root_bank.get_transaction_account_lock_limits();
-        let transaction_account_lock_limits = TransactionAccountLockLimits {
-            legacy: working_limits.legacy.min(root_limits.legacy),
-            v0: working_limits.v0.min(root_limits.v0),
-            v1: working_limits.v1.min(root_limits.v1),
-        };
+        // Use the working bank's limits: a limit raised at an epoch boundary applies there before
+        // the root bank reaches the new epoch. Execution re-checks locks against its own bank.
+        let transaction_account_lock_limits = working_bank.get_transaction_account_lock_limits();
 
         for (idx, packet) in batch.iter().enumerate() {
             match TransactionViewReceiveAndBuffer::try_handle_packet(
@@ -256,6 +251,9 @@ pub(super) mod tests {
             bundle_stage::bundle_storage::{BundleStorage, BundleStorageError},
             packet_bundle::VerifiedPacketBundle,
         },
+        agave_feature_set::{
+            increase_tx_v1_account_lock_limit_96, increase_tx_v1_account_lock_limit_128,
+        },
         ahash::{HashSet, HashSetExt},
         solana_account::AccountSharedData,
         solana_address_lookup_table_interface::{
@@ -263,9 +261,11 @@ pub(super) mod tests {
             state::{AddressLookupTable, LookupTableMeta},
         },
         solana_genesis_config::GenesisConfig,
+        solana_hash::Hash,
+        solana_instruction::{AccountMeta, Instruction},
         solana_keypair::Keypair,
         solana_leader_schedule::SlotLeader,
-        solana_message::{AddressLoader, AddressLookupTableAccount, VersionedMessage, v0},
+        solana_message::{AddressLoader, AddressLookupTableAccount, VersionedMessage, v0, v1},
         solana_perf::{
             packet::{BytesPacket, PacketBatch},
             test_tx::test_tx,
@@ -353,6 +353,75 @@ pub(super) mod tests {
                 0,
             )))
         );
+    }
+
+    #[test_case::test_case(true, 96, true; "raised_on_working_bank_only")]
+    #[test_case::test_case(false, 65, false; "not_raised")]
+    fn test_v1_lock_limit_follows_working_bank(
+        working_raised: bool,
+        num_accounts: usize,
+        admitted: bool,
+    ) {
+        let set_v1_limit = |bank: &mut Bank, raised: bool| {
+            bank.deactivate_feature(&increase_tx_v1_account_lock_limit_128::id());
+            if raised {
+                bank.activate_feature(&increase_tx_v1_account_lock_limit_96::id());
+            } else {
+                bank.deactivate_feature(&increase_tx_v1_account_lock_limit_96::id());
+            }
+            let expected = if raised { 96 } else { 64 };
+            assert_eq!(bank.get_transaction_account_lock_limits().v1, expected);
+        };
+        let mut root_bank = Bank::new_for_tests(&GenesisConfig::default());
+        set_v1_limit(&mut root_bank, false);
+        let (root_bank, _bank_forks) = root_bank.wrap_with_bank_forks_for_tests();
+        let mut working_bank = Bank::new_from_parent(
+            root_bank.clone(),
+            SlotLeader::new_unique(),
+            root_bank.slot() + 1,
+        );
+        set_v1_limit(&mut working_bank, working_raised);
+
+        // The payer, the program and the instruction's accounts.
+        let payer = Keypair::new();
+        let accounts = (2..num_accounts)
+            .map(|_| AccountMeta::new_readonly(Pubkey::new_unique(), false))
+            .collect();
+        let message = v1::Message::try_compile_with_config(
+            &payer.pubkey(),
+            &[Instruction::new_with_bytes(
+                Pubkey::new_unique(),
+                &[],
+                accounts,
+            )],
+            Hash::new_unique(),
+            v1::TransactionConfig {
+                compute_unit_limit: Some(200_000),
+                ..v1::TransactionConfig::empty()
+            },
+        )
+        .unwrap();
+        assert_eq!(message.account_keys.len(), num_accounts);
+        let tx = VersionedTransaction::try_new(VersionedMessage::V1(message), &[&payer]).unwrap();
+        let packet = BytesPacket::from_bytes(None, wincode::serialize(&tx).unwrap());
+
+        let result = BundleStorage::with_capacity(1).insert_bundle(
+            VerifiedPacketBundle::new(PacketBatch::from(vec![packet])),
+            &root_bank,
+            &working_bank,
+            &HashSet::new(),
+        );
+        if admitted {
+            assert_eq!(result, Ok(()));
+        } else {
+            assert_eq!(
+                result,
+                Err(BundleStorageError::PacketFilterError((
+                    PacketHandlingError::LockValidation,
+                    0,
+                )))
+            );
+        }
     }
 
     #[test_case::test_case("empty", BundleStorageError::EmptyBatch)]
