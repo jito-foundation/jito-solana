@@ -17,6 +17,7 @@ use {
     solana_clock::{Epoch, Slot},
     solana_core::{
         admin_rpc_post_init::AdminRpcRequestMetadataPostInit,
+        bam_discovery::BamUrl,
         banking_stage::{
             BankingControlMsg, BankingStage,
             transaction_scheduler::scheduler_controller::SchedulerConfig,
@@ -72,7 +73,7 @@ pub struct AdminRpcRequestMetadata {
     pub post_init: Arc<RwLock<Option<AdminRpcRequestMetadataPostInit>>>,
     pub rpc_to_plugin_manager_sender: Option<Sender<GeyserPluginManagerRequest>>,
     pub enable_scheduler_bindings: bool,
-    pub bam_url: Arc<ArcSwap<Option<String>>>,
+    pub bam_url: Arc<ArcSwap<Option<BamUrl>>>,
 }
 
 impl Metadata for AdminRpcRequestMetadata {}
@@ -348,7 +349,12 @@ pub trait AdminRpc {
     ) -> Result<()>;
 
     #[rpc(meta, name = "setBamUrl")]
-    fn set_bam_url(&self, meta: Self::Metadata, bam_url: Option<String>) -> Result<()>;
+    fn set_bam_url(
+        &self,
+        meta: Self::Metadata,
+        bam_url: Option<String>,
+        direct: Option<bool>,
+    ) -> Result<()>;
 
     #[rpc(meta, name = "setRelayerConfig")]
     fn set_relayer_config(
@@ -700,7 +706,12 @@ impl AdminRpc for AdminRpcImpl {
         })
     }
 
-    fn set_bam_url(&self, meta: Self::Metadata, bam_url: Option<String>) -> Result<()> {
+    fn set_bam_url(
+        &self,
+        meta: Self::Metadata,
+        bam_url: Option<String>,
+        direct: Option<bool>,
+    ) -> Result<()> {
         // Reject a conflicting URL before parsing it.
         if meta.enable_scheduler_bindings
             && bam_url.as_deref().is_some_and(|url| !url.trim().is_empty())
@@ -710,7 +721,11 @@ impl AdminRpc for AdminRpcImpl {
             ));
         }
         let bam_url = crate::commands::bam::parse_bam_url(bam_url.as_deref())
-            .map_err(|err| Error::invalid_params(err.to_string()))?;
+            .map_err(|err| Error::invalid_params(err.to_string()))?
+            .map(|url| BamUrl {
+                url,
+                direct: direct.unwrap_or_default(),
+            });
         meta.bam_url.store(Arc::new(bam_url));
         Ok(())
     }
@@ -1918,15 +1933,36 @@ mod tests {
     #[test]
     fn test_set_bam_url() {
         let mut test_validator = TestValidatorWithAdminRpc::new();
+        let bam_url = |test_validator: &TestValidatorWithAdminRpc| {
+            test_validator.meta.bam_url.load().as_ref().clone()
+        };
+        let registry_node = Some(BamUrl {
+            url: "http://example.com:8080/bam".to_string(),
+            direct: false,
+        });
 
         let set_initial_bam_url_request = r#"{"jsonrpc":"2.0","id":1,"method":"setBamUrl","params":["http://example.com:8080/bam"]}"#;
         let response = test_validator.handle_request(set_initial_bam_url_request);
 
         assert_rpc_response(response, r#"{"id":1,"jsonrpc":"2.0","result":null}"#);
+        assert_eq!(bam_url(&test_validator), registry_node);
+
+        let set_direct_bam_url_request =
+            r#"{"jsonrpc":"2.0","id":1,"method":"setBamUrl","params":["http://203.0.113.1",true]}"#;
+        let response = test_validator.handle_request(set_direct_bam_url_request);
+
+        assert_rpc_response(response, r#"{"id":1,"jsonrpc":"2.0","result":null}"#);
         assert_eq!(
-            test_validator.meta.bam_url.load().as_deref(),
-            Some("http://example.com:8080/bam")
+            bam_url(&test_validator),
+            Some(BamUrl {
+                url: "http://203.0.113.1:50055".to_string(),
+                direct: true,
+            })
         );
+
+        let response = test_validator.handle_request(set_initial_bam_url_request);
+        assert_rpc_response(response, r#"{"id":1,"jsonrpc":"2.0","result":null}"#);
+        assert_eq!(bam_url(&test_validator), registry_node);
 
         let set_bad_string_bam_url_request =
             r#"{"jsonrpc":"2.0","id":1,"method":"setBamUrl","params":["not a url"]}"#;
@@ -1943,10 +1979,7 @@ mod tests {
                 }
             }"#,
         );
-        assert_eq!(
-            test_validator.meta.bam_url.load().as_deref(),
-            Some("http://example.com:8080/bam")
-        );
+        assert_eq!(bam_url(&test_validator), registry_node);
 
         let disable_bam_url_request =
             r#"{"jsonrpc":"2.0","id":1,"method":"setBamUrl","params":[null]}"#;
@@ -1954,11 +1987,11 @@ mod tests {
         let response = test_validator.handle_request(disable_bam_url_request);
 
         assert_rpc_response(response, r#"{"id":1,"jsonrpc":"2.0","result":null}"#);
-        assert_eq!(test_validator.meta.bam_url.load().as_deref(), None);
+        assert_eq!(bam_url(&test_validator), None);
 
         test_validator.meta.enable_scheduler_bindings = true;
         let response = test_validator.handle_request(set_initial_bam_url_request);
         assert!(response.unwrap().contains("\"error\""));
-        assert_eq!(test_validator.meta.bam_url.load().as_deref(), None);
+        assert_eq!(bam_url(&test_validator), None);
     }
 }

@@ -164,7 +164,7 @@ pub struct TestValidatorGenesis {
     pub transaction_account_lock_limit: Option<usize>,
     pub geyser_plugin_manager: Arc<ArcSwap<GeyserPluginHost>>,
     pub admin_rpc_service_post_init: Arc<RwLock<Option<AdminRpcRequestMetadataPostInit>>>,
-    pub bam_url: Arc<ArcSwap<Option<String>>>,
+    pub bam_url: Arc<ArcSwap<Option<solana_core::bam_discovery::BamUrl>>>,
 }
 
 impl Default for TestValidatorGenesis {
@@ -1476,10 +1476,12 @@ mod test {
         genesis.enable_scheduler_bindings = true;
         let (_test_validator, _payer) = genesis.start();
 
-        genesis.bam_url.store(Arc::new(Some(format!(
-            "http://{}",
-            listener.local_addr().unwrap()
-        ))));
+        genesis
+            .bam_url
+            .store(Arc::new(Some(solana_core::bam_discovery::BamUrl {
+                url: format!("http://{}", listener.local_addr().unwrap()),
+                direct: true,
+            })));
 
         let deadline = std::time::Instant::now() + Duration::from_secs(2);
         while std::time::Instant::now() < deadline {
