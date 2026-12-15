@@ -157,6 +157,14 @@ mod tests {
         );
     }
 
+    #[test_case(&["--bam-url", "--bam-direct"] ; "missing value")]
+    #[test_case(&["--bam-url", "", "--bam-direct"] ; "empty value")]
+    #[test_case(&["--bam-url", "  ", "--bam-direct"] ; "whitespace")]
+    fn test_bam_direct_requires_nonempty_url(args: &[&str]) {
+        let matches = command().get_matches_from([&["set-bam-config"], args].concat());
+        assert!(bam_url(&matches).is_err());
+    }
+
     // HTTP URLs
     #[test_case("http://localhost:8080", "http://localhost:8080")]
     #[test_case("http://[::1]", "http://[::1]:50055")]
