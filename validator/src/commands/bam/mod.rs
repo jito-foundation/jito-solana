@@ -1,6 +1,7 @@
 use {
     crate::admin_rpc_service,
     clap::{App, Arg, ArgMatches, SubCommand},
+    jsonrpc_core_client::TypedClient,
     solana_core::bam_discovery::{BamUrl, is_registry_url},
     std::path::Path,
     thiserror::Error,
@@ -10,6 +11,8 @@ use {
 
 #[derive(Error, Debug, PartialEq)]
 pub enum BamUrlError {
+    #[error("--bam-direct needs a non-empty --bam-url")]
+    EmptyDirect,
     #[error("BAM Invalid URL format: {url}: {source}")]
     InvalidUrlFormat { url: String, source: ParseError },
     #[error("BAM URL unsupported scheme '{scheme}', only http and https are allowed")]
@@ -105,12 +108,28 @@ pub fn direct_argument() -> Arg<'static, 'static> {
     Arg::with_name("bam_direct")
         .long("bam-direct")
         .requires("bam_url")
-        .help("Connect to the --bam-url node itself instead of the cluster's BAM registry")
+        .help(
+            "Connect to the node at --bam-url instead of the cluster's BAM registry. Requires a \
+             non-empty --bam-url. Has no effect on registry URLs.",
+        )
+}
+
+pub(crate) fn parse_bam_config(
+    url: Option<&str>,
+    direct: bool,
+) -> Result<Option<BamUrl>, BamUrlError> {
+    match parse_bam_url(url)? {
+        Some(url) => Ok(Some(BamUrl { url, direct })),
+        None if direct => Err(BamUrlError::EmptyDirect),
+        None => Ok(None),
+    }
 }
 
 pub fn bam_url(matches: &ArgMatches) -> Result<Option<BamUrl>, BamUrlError> {
-    let direct = matches.is_present("bam_direct");
-    Ok(parse_bam_url(matches.value_of("bam_url"))?.map(|url| BamUrl { url, direct }))
+    parse_bam_config(
+        matches.value_of("bam_url"),
+        matches.is_present("bam_direct"),
+    )
 }
 
 pub fn command<'a>() -> App<'a, 'a> {
@@ -124,12 +143,21 @@ pub fn execute(subcommand_matches: &ArgMatches, ledger_path: &Path) -> crate::co
     if !subcommand_matches.is_present("bam_url") {
         return Ok(());
     }
-    let bam_url = parse_bam_url(subcommand_matches.value_of("bam_url"))
-        .map_err(|e| -> Box<dyn std::error::Error> { Box::new(e) })?;
-    let direct = subcommand_matches.is_present("bam_direct");
-    let admin_client = admin_rpc_service::connect(ledger_path);
-    admin_rpc_service::runtime()
-        .block_on(async move { admin_client.await?.set_bam_url(bam_url, Some(direct)).await })?;
+    let config = bam_url(subcommand_matches).map_err(Box::<dyn std::error::Error>::from)?;
+    let () = admin_rpc_service::runtime().block_on(async {
+        let client = admin_rpc_service::connect_as::<TypedClient>(ledger_path).await?;
+        // Older validators reject a second argument, even false or null.
+        match config {
+            Some(BamUrl { url, direct: true }) => {
+                client.call_method("setBamUrl", "()", (url, true)).await
+            }
+            other => {
+                client
+                    .call_method("setBamUrl", "()", (other.map(|bam| bam.url),))
+                    .await
+            }
+        }
+    })?;
     Ok(())
 }
 

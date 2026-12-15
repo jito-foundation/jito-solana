@@ -7,7 +7,7 @@ use {
     arc_swap::ArcSwap,
     crossbeam_channel::Sender,
     jsonrpc_core::{BoxFuture, Error, ErrorCode, MetaIoHandler, Metadata, Result},
-    jsonrpc_core_client::{RpcError, transports::ipc},
+    jsonrpc_core_client::{RpcChannel, RpcError, transports::ipc},
     jsonrpc_derive::rpc,
     jsonrpc_ipc_server::{
         RequestContext, ServerBuilder, tokio::sync::oneshot::channel as oneshot_channel,
@@ -720,12 +720,9 @@ impl AdminRpc for AdminRpcImpl {
                 "BAM conflicts with external scheduler bindings",
             ));
         }
-        let bam_url = crate::commands::bam::parse_bam_url(bam_url.as_deref())
-            .map_err(|err| Error::invalid_params(err.to_string()))?
-            .map(|url| BamUrl {
-                url,
-                direct: direct.unwrap_or_default(),
-            });
+        let bam_url =
+            crate::commands::bam::parse_bam_config(bam_url.as_deref(), direct.unwrap_or_default())
+                .map_err(|err| Error::invalid_params(err.to_string()))?;
         meta.bam_url.store(Arc::new(bam_url));
         Ok(())
     }
@@ -1301,6 +1298,12 @@ fn admin_rpc_path(ledger_path: &Path) -> PathBuf {
 
 // Connect to the Admin RPC interface
 pub async fn connect(ledger_path: &Path) -> std::result::Result<gen_client::Client, RpcError> {
+    connect_as(ledger_path).await
+}
+
+pub(crate) async fn connect_as<C: From<RpcChannel>>(
+    ledger_path: &Path,
+) -> std::result::Result<C, RpcError> {
     let admin_rpc_path = admin_rpc_path(ledger_path);
     if !admin_rpc_path.exists() {
         Err(RpcError::Client(format!(
@@ -1308,7 +1311,7 @@ pub async fn connect(ledger_path: &Path) -> std::result::Result<gen_client::Clie
             admin_rpc_path.display()
         )))
     } else {
-        ipc::connect::<_, gen_client::Client>(&format!("{}", admin_rpc_path.display())).await
+        ipc::connect(admin_rpc_path).await
     }
 }
 
