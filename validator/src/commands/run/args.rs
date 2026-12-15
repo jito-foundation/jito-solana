@@ -743,14 +743,11 @@ pub fn add_args<'a>(app: App<'a, 'a>, default_args: &'a DefaultArgs) -> App<'a, 
             .help(DefaultSchedulerPool::cli_message()),
     )
     .arg(bam::argument())
+    .arg(bam::direct_argument())
     .arg(jito_args::block_engine_url())
     .arg(jito_args::relayer_url())
-    .arg(jito_args::relayer_expected_heartbeat_interval_ms(
-        &default_args.relayer_expected_heartbeat_interval_ms,
-    ))
-    .arg(jito_args::relayer_max_failed_heartbeats(
-        &default_args.relayer_max_failed_heartbeats,
-    ))
+    .arg(jito_args::relayer_expected_heartbeat_interval_ms())
+    .arg(jito_args::relayer_max_failed_heartbeats())
     .arg(jito_args::trust_block_engine_packets())
     .arg(
         Arg::with_name("tip_payment_program_pubkey")

@@ -20,15 +20,17 @@ use {
             BamConnection, MAX_DURATION_BETWEEN_NODE_HEARTBEATS, WAIT_TO_RECONNECT_DURATION,
         },
         bam_dependencies::{BamConnectionState, BamDependencies, BamOutboundMessage},
-        bam_discovery::BamDiscovery,
+        bam_discovery::{BamDiscovery, BamUrl},
         proxy::{block_engine_stage::BlockBuilderFeeInfo, error_chain},
     },
     arc_swap::ArcSwap,
+    itertools::Itertools,
     jito_protos::proto::{
         bam_api::ConfigResponse,
         bam_types::{LeaderState, Socket},
     },
     solana_clock::Epoch,
+    solana_cluster_type::ClusterType,
     solana_gossip::cluster_info::ClusterInfo,
     solana_ledger::leader_schedule_cache::LeaderScheduleCache,
     solana_poh::poh_recorder::PohRecorder,
@@ -71,14 +73,15 @@ impl ConnectFailures {
 }
 
 pub struct BamConnectionIdentityUpdater {
-    bam_url: Arc<ArcSwap<Option<String>>>,
+    bam_url: Arc<ArcSwap<Option<BamUrl>>>,
     new_identity: Arc<ArcSwap<Option<Pubkey>>>,
     identity_changed_force_reconnect: Arc<AtomicBool>,
 }
 
 impl NotifyKeyUpdate for BamConnectionIdentityUpdater {
     fn update_key(&self, key: &solana_keypair::Keypair) -> Result<(), Box<dyn core::error::Error>> {
-        if let Some(disconnect_url) = self.bam_url.load().as_deref() {
+        if let Some(configured) = self.bam_url.load().as_ref() {
+            let disconnect_url = configured.url.as_str();
             datapoint_warn!(
                 "bam-manager_identity-changed",
                 ("count", 1, i64),
@@ -105,7 +108,7 @@ pub struct BamManager {
 impl BamManager {
     pub fn new(
         exit: Arc<AtomicBool>,
-        bam_url: Arc<ArcSwap<Option<String>>>,
+        bam_url: Arc<ArcSwap<Option<BamUrl>>>,
         dependencies: BamDependencies,
         outbound_receiver: mpsc::Receiver<BamOutboundMessage>,
         poh_recorder: Arc<RwLock<PohRecorder>>,
@@ -143,7 +146,7 @@ impl BamManager {
 
     fn run(
         exit: Arc<AtomicBool>,
-        bam_url: Arc<ArcSwap<Option<String>>>,
+        bam_url: Arc<ArcSwap<Option<BamUrl>>>,
         dependencies: BamDependencies,
         outbound_receiver: mpsc::Receiver<BamOutboundMessage>,
         poh_recorder: Arc<RwLock<PohRecorder>>,
@@ -158,10 +161,9 @@ impl BamManager {
 
         let mut current_connection = None;
         let mut outbound_receiver = Some(outbound_receiver);
-        let mut builder_config_version = 0;
         let mut configured_bam_url = Arc::new(None);
+        let mut direct_url = Arc::new(None);
         let mut discovery = None;
-        let mut discovery_runtime = None;
         let mut last_observed_bam_url = Arc::new(None);
         let shared_leader_state = poh_recorder.read().unwrap().shared_leader_state();
 
@@ -175,8 +177,11 @@ impl BamManager {
                 let cluster_info = dependencies.cluster_info.clone();
                 let leader_schedule_cache = dependencies.leader_schedule_cache.clone();
                 let sharable_banks = dependencies.sharable_banks.clone();
+                let follow_url = latest_bam_url.as_ref().as_ref().map(|configured| {
+                    Self::resolve_bam_url(configured, sharable_banks.working().cluster_type())
+                });
                 discovery = BamDiscovery::new(
-                    &latest_bam_url,
+                    &follow_url,
                     dependencies.bam_enabled.clone(),
                     move || {
                         Self::on_leader_schedule(
@@ -185,12 +190,13 @@ impl BamManager {
                             &cluster_info.id(),
                         )
                     },
-                    || {
-                        discovery_runtime
-                            .get_or_insert_with(Self::build_discovery_runtime)
-                            .handle()
-                            .clone()
-                    },
+                    runtime.handle(),
+                );
+                direct_url = Arc::new(
+                    latest_bam_url
+                        .as_ref()
+                        .as_ref()
+                        .map(|configured| configured.url.clone()),
                 );
                 configured_bam_url = latest_bam_url;
             }
@@ -199,7 +205,7 @@ impl BamManager {
             // is dynamically chosen from the discovery process.
             let connect_url = discovery
                 .as_ref()
-                .map_or_else(|| configured_bam_url.clone(), BamDiscovery::selected_url);
+                .map_or_else(|| direct_url.clone(), BamDiscovery::selected_url);
             if connect_url != last_observed_bam_url {
                 match connect_url.as_deref() {
                     Some(new_url) => info!("BAM URL changed, connecting to new URL: {new_url}"),
@@ -208,7 +214,7 @@ impl BamManager {
                 last_observed_bam_url = connect_url.clone();
             }
 
-            let connection = match current_connection.take() {
+            let mut connection = match current_connection.take() {
                 // Connected: keep processing and disconnect fast on identity/url/health changes.
                 Some(connection) => connection,
                 None => {
@@ -247,7 +253,6 @@ impl BamManager {
                     dependencies
                         .bam_enabled
                         .store(BamConnectionState::Connecting as u8, Ordering::Release);
-                    builder_config_version = 0;
                     let result = runtime.block_on(async {
                         tokio::select! {
                             result = BamConnection::try_init(
@@ -371,8 +376,7 @@ impl BamManager {
             if matches!(
                 bam_state,
                 BamConnectionState::BlockEngineDrained | BamConnectionState::Connected
-            ) && let Some(builder_config) =
-                connection.get_latest_config_if_changed(&mut builder_config_version)
+            ) && let Some(builder_config) = connection.get_latest_config_if_changed()
             {
                 if !Self::apply_builder_config(&builder_config, &dependencies)
                     && bam_state == BamConnectionState::BlockEngineDrained
@@ -423,9 +427,25 @@ impl BamManager {
 
         drop(current_connection);
         runtime.shutdown_timeout(RUNTIME_SHUTDOWN_TIMEOUT);
-        if let Some(discovery_runtime) = discovery_runtime {
-            discovery_runtime.shutdown_timeout(RUNTIME_SHUTDOWN_TIMEOUT);
+    }
+
+    fn resolve_bam_url(configured: &BamUrl, cluster: ClusterType) -> String {
+        let resolved = configured.resolve(cluster);
+        if resolved != configured.url {
+            warn!(
+                "BAM url {url} is overridden by the BAM registry {resolved}, which picks the \
+                 nearest healthy BAM node. Recommended: set --bam-url {resolved} to use the \
+                 registry without this warning. To connect to {url} itself instead, add \
+                 --bam-direct at startup or to set-bam-config.",
+                url = configured.url
+            );
+            datapoint_info!(
+                "bam_manager-registry_override",
+                ("configured_url", configured.url.as_str(), String),
+                ("registry_url", resolved, String),
+            );
         }
+        resolved.to_string()
     }
 
     // Matches the check BAM nodes run when a validator authenticates.
@@ -438,15 +458,6 @@ impl BamManager {
                     .next()
                     .is_some()
             })
-    }
-
-    fn build_discovery_runtime() -> tokio::runtime::Runtime {
-        tokio::runtime::Builder::new_multi_thread()
-            .worker_threads(2)
-            .thread_name("solBamDisc")
-            .enable_all()
-            .build()
-            .unwrap()
     }
 
     fn handle_identity_change(
@@ -569,29 +580,17 @@ impl BamManager {
             return;
         };
 
-        let mut shred_receiver_addresses = ShredReceiverAddresses::new();
-        let mut processed = 0;
-        let mut invalid = 0;
-        for socket in &bam_config.shred_socks {
-            processed += 1;
-            let Some(addr) = Self::get_sockaddr(socket) else {
-                invalid += 1;
-                continue;
-            };
-            if !shred_receiver_addresses.contains(&addr) {
-                shred_receiver_addresses.push(addr);
-                if shred_receiver_addresses.len() == MAX_SHRED_RECEIVER_ADDRESSES {
-                    break;
-                }
-            }
-        }
+        let shred_receiver_addresses: ShredReceiverAddresses = bam_config
+            .shred_socks
+            .iter()
+            .filter_map(Self::get_sockaddr)
+            .unique()
+            .take(MAX_SHRED_RECEIVER_ADDRESSES)
+            .collect();
         let ignored = bam_config.shred_socks.len() - shred_receiver_addresses.len();
         if ignored != 0 {
-            let duplicate = processed - invalid - shred_receiver_addresses.len();
-            let unprocessed = bam_config.shred_socks.len() - processed;
             warn!(
-                "Ignoring {ignored} BAM shred receiver socket(s): {invalid} invalid, {duplicate} \
-                 duplicate, {unprocessed} unprocessed after \
+                "Ignoring {ignored} BAM shred receiver socket(s): invalid, duplicate or past the \
                  {MAX_SHRED_RECEIVER_ADDRESSES}-address limit"
             );
         }
@@ -623,22 +622,10 @@ impl BamManager {
             .filter(|pubkey| *pubkey != Pubkey::default())
         else {
             let raw_pubkey = &builder_info.builder_pubkey;
-            let pubkey_sample =
-                &raw_pubkey[..raw_pubkey.floor_char_boundary(raw_pubkey.len().min(64))];
-            let safe_pubkey_sample = pubkey_sample
-                .bytes()
-                .all(|byte| byte.is_ascii_alphanumeric())
-                .then_some(pubkey_sample);
+            let pubkey_sample = Self::report_pubkey_error("builder_pubkey", raw_pubkey, None);
             error!(
                 "Invalid block builder pubkey: {pubkey_sample:?} ({} bytes)",
                 raw_pubkey.len()
-            );
-            datapoint_warn!(
-                "bam_manager-pubkey_error",
-                ("count", 1, i64),
-                ("field", "builder_pubkey", String),
-                ("pubkey", safe_pubkey_sample, Option<String>),
-                ("pubkey_len", raw_pubkey.len(), i64),
             );
             return false;
         };
@@ -653,35 +640,38 @@ impl BamManager {
     fn update_bam_recipient_and_commission(
         config: &ConfigResponse,
         prio_fee_recipient_pubkey: &Arc<ArcSwap<Pubkey>>,
-    ) -> bool {
+    ) {
         let Some(bam_info) = config.bam_config.as_ref() else {
-            return false;
+            return;
         };
-
-        let pubkey = match Pubkey::from_str(&bam_info.prio_fee_recipient_pubkey) {
-            Ok(pubkey) => pubkey,
+        match Pubkey::from_str(&bam_info.prio_fee_recipient_pubkey) {
+            Ok(pubkey) => prio_fee_recipient_pubkey.store(Arc::new(pubkey)),
             Err(error) => {
-                let raw_pubkey = &bam_info.prio_fee_recipient_pubkey;
-                let pubkey_sample =
-                    &raw_pubkey[..raw_pubkey.floor_char_boundary(raw_pubkey.len().min(64))];
-                let safe_pubkey_sample = pubkey_sample
-                    .bytes()
-                    .all(|byte| byte.is_ascii_alphanumeric())
-                    .then_some(pubkey_sample);
-                datapoint_warn!(
-                    "bam_manager-pubkey_error",
-                    ("count", 1, i64),
-                    ("field", "prio_fee_recipient_pubkey", String),
-                    ("pubkey", safe_pubkey_sample, Option<String>),
-                    ("pubkey_len", raw_pubkey.len(), i64),
-                    ("error", error.to_string(), String),
+                Self::report_pubkey_error(
+                    "prio_fee_recipient_pubkey",
+                    &bam_info.prio_fee_recipient_pubkey,
+                    Some(error.to_string()),
                 );
-                return false;
             }
-        };
+        }
+    }
 
-        prio_fee_recipient_pubkey.store(Arc::new(pubkey));
-        true
+    /// Returns at most the first 64 bytes of the pubkey, for the caller's log.
+    fn report_pubkey_error<'a>(field: &str, raw_pubkey: &'a str, error: Option<String>) -> &'a str {
+        let pubkey_sample = &raw_pubkey[..raw_pubkey.floor_char_boundary(raw_pubkey.len().min(64))];
+        let safe_pubkey_sample = pubkey_sample
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric())
+            .then_some(pubkey_sample);
+        datapoint_warn!(
+            "bam_manager-pubkey_error",
+            ("count", 1, i64),
+            ("field", field, String),
+            ("pubkey", safe_pubkey_sample, Option<String>),
+            ("pubkey_len", raw_pubkey.len(), i64),
+            ("error", error, Option<String>),
+        );
+        pubkey_sample
     }
 
     fn wait_for_identity_in_cluster_info(

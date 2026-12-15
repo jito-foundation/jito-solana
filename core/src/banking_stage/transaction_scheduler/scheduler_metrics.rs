@@ -10,17 +10,15 @@ use {
 
 #[derive(Default)]
 pub struct SchedulerCountMetrics {
-    id: String,
     interval: IntervalSchedulerCountMetrics,
     slot: SlotSchedulerCountMetrics,
 }
 
 impl SchedulerCountMetrics {
     pub fn new(id: u32) -> Self {
-        Self {
-            id: id.to_string(),
-            ..Self::default()
-        }
+        let mut metrics = Self::default();
+        metrics.update(|metrics| metrics.id = id.to_string());
+        metrics
     }
 
     pub fn update(&mut self, update: impl Fn(&mut SchedulerCountMetricsInner)) {
@@ -29,12 +27,11 @@ impl SchedulerCountMetrics {
     }
 
     pub fn maybe_report_and_reset_slot(&mut self, slot: Option<Slot>) {
-        self.slot.maybe_report_and_reset(slot, &self.id);
+        self.slot.maybe_report_and_reset(slot);
     }
 
     pub fn maybe_report_and_reset_interval(&mut self, should_report: bool) {
-        self.interval
-            .maybe_report_and_reset(should_report, &self.id);
+        self.interval.maybe_report_and_reset(should_report);
     }
 
     pub fn interval_has_data(&self) -> bool {
@@ -56,6 +53,7 @@ struct SlotSchedulerCountMetrics {
 
 #[derive(Default)]
 pub struct SchedulerCountMetricsInner {
+    id: String,
     /// Number of packets received.
     pub num_received: Saturating<usize>,
     /// Number of packets buffered.
@@ -66,8 +64,7 @@ pub struct SchedulerCountMetricsInner {
     pub num_unschedulable_conflicts: Saturating<usize>,
     /// Number of transactions that were unschedulable due to thread capacity.
     pub num_unschedulable_threads: Saturating<usize>,
-    /// Number of transactions dropped due to account key filtering (includes former
-    /// blacklisted-account drops).
+    /// Number of transactions dropped due to account key filtering.
     pub num_dropped_on_filter_key: Saturating<usize>,
     /// Number of completed transactions received from workers.
     pub num_finished: Saturating<usize>,
@@ -106,12 +103,11 @@ pub struct SchedulerCountMetricsInner {
 }
 
 impl IntervalSchedulerCountMetrics {
-    fn maybe_report_and_reset(&mut self, should_report: bool, id: &str) {
+    fn maybe_report_and_reset(&mut self, should_report: bool) {
         const REPORT_INTERVAL_MS: u64 = 1000;
         if self.interval.should_update(REPORT_INTERVAL_MS) {
             if should_report {
-                self.metrics
-                    .report("banking_stage_scheduler_counts", None, id);
+                self.metrics.report("banking_stage_scheduler_counts", None);
             }
             self.metrics.reset();
         }
@@ -119,12 +115,12 @@ impl IntervalSchedulerCountMetrics {
 }
 
 impl SlotSchedulerCountMetrics {
-    fn maybe_report_and_reset(&mut self, slot: Option<Slot>, id: &str) {
+    fn maybe_report_and_reset(&mut self, slot: Option<Slot>) {
         if self.slot != slot {
             // Only report if there was an assigned slot.
             if self.slot.is_some() {
                 self.metrics
-                    .report("banking_stage_scheduler_slot_counts", self.slot, id);
+                    .report("banking_stage_scheduler_slot_counts", self.slot);
             }
             self.metrics.reset();
             self.slot = slot;
@@ -133,8 +129,9 @@ impl SlotSchedulerCountMetrics {
 }
 
 impl SchedulerCountMetricsInner {
-    fn report(&self, name: &'static str, slot: Option<Slot>, id: &str) {
+    fn report(&self, name: &'static str, slot: Option<Slot>) {
         let &Self {
+            ref id,
             num_received: Saturating(num_received),
             num_buffered: Saturating(num_buffered),
             num_scheduled: Saturating(num_scheduled),
@@ -285,17 +282,15 @@ impl SchedulerCountMetricsInner {
 
 #[derive(Default)]
 pub struct SchedulerTimingMetrics {
-    id: String,
     interval: IntervalSchedulerTimingMetrics,
     slot: SlotSchedulerTimingMetrics,
 }
 
 impl SchedulerTimingMetrics {
     pub fn new(id: u32) -> Self {
-        Self {
-            id: id.to_string(),
-            ..Self::default()
-        }
+        let mut metrics = Self::default();
+        metrics.update(|metrics| metrics.id = id.to_string());
+        metrics
     }
 
     pub fn update(&mut self, update: impl Fn(&mut SchedulerTimingMetricsInner)) {
@@ -304,12 +299,11 @@ impl SchedulerTimingMetrics {
     }
 
     pub fn maybe_report_and_reset_slot(&mut self, slot: Option<Slot>) {
-        self.slot.maybe_report_and_reset(slot, &self.id);
+        self.slot.maybe_report_and_reset(slot);
     }
 
     pub fn maybe_report_and_reset_interval(&mut self, should_report: bool) {
-        self.interval
-            .maybe_report_and_reset(should_report, &self.id);
+        self.interval.maybe_report_and_reset(should_report);
     }
 }
 
@@ -327,6 +321,7 @@ struct SlotSchedulerTimingMetrics {
 
 #[derive(Default)]
 pub struct SchedulerTimingMetricsInner {
+    id: String,
     /// Time spent making processing decisions.
     pub decision_time_us: Saturating<u64>,
     /// Time spent receiving packets.
@@ -346,12 +341,11 @@ pub struct SchedulerTimingMetricsInner {
 }
 
 impl IntervalSchedulerTimingMetrics {
-    fn maybe_report_and_reset(&mut self, should_report: bool, id: &str) {
+    fn maybe_report_and_reset(&mut self, should_report: bool) {
         const REPORT_INTERVAL_MS: u64 = 1000;
         if self.interval.should_update(REPORT_INTERVAL_MS) {
             if should_report {
-                self.metrics
-                    .report("banking_stage_scheduler_timing", None, id);
+                self.metrics.report("banking_stage_scheduler_timing", None);
             }
             self.metrics.reset();
         }
@@ -359,12 +353,12 @@ impl IntervalSchedulerTimingMetrics {
 }
 
 impl SlotSchedulerTimingMetrics {
-    fn maybe_report_and_reset(&mut self, slot: Option<Slot>, id: &str) {
+    fn maybe_report_and_reset(&mut self, slot: Option<Slot>) {
         if self.slot != slot {
             // Only report if there was an assigned slot.
             if self.slot.is_some() {
                 self.metrics
-                    .report("banking_stage_scheduler_slot_timing", self.slot, id);
+                    .report("banking_stage_scheduler_slot_timing", self.slot);
             }
             self.metrics.reset();
             self.slot = slot;
@@ -373,8 +367,9 @@ impl SlotSchedulerTimingMetrics {
 }
 
 impl SchedulerTimingMetricsInner {
-    fn report(&self, name: &'static str, slot: Option<Slot>, id: &str) {
+    fn report(&self, name: &'static str, slot: Option<Slot>) {
         let &Self {
+            ref id,
             decision_time_us: Saturating(decision_time_us),
             receive_time_us: Saturating(receive_time_us),
             buffer_time_us: Saturating(buffer_time_us),

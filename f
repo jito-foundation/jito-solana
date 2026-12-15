@@ -13,20 +13,6 @@
 #   solana                   RPC CLI
 #   solana-keygen            keypair tooling
 #
-# Output (default ./dist/):
-#   <basename>-<tag>[-<profile-suffix>]_<target>.tar.bz2   release tarball
-#   <basename>-<tag>[-<profile-suffix>]_<target>.yml       version manifest
-# Profiles other than release also record the profile in the manifest.
-#
-# The <target> triple is derived inside the container from the platform the
-# build actually runs as, so it always matches the binaries. It is joined
-# to the basename/tag with '_' (e.g. ..._<sha>_x86_64-unknown-linux-gnu).
-# Use --platform to build for a non-native platform (needs emulation or a
-# builder node for that platform).
-#
-# Back-compat output (always at the repo root, regardless of --output):
-#   docker-output/<bin>             loose binaries, old pipeline layout
-#
 # Examples:
 #   ./f                                          # local: v<version>_<sha>
 #                                                # [-dirty]
@@ -126,9 +112,6 @@ Options:
 
 Environment overrides:
   CI_COMMIT               passed through as a build arg (defaults to git HEAD)
-
-Note: this is a breaking change from the old `./f true` debug invocation.
-      Use `./f --profile debug` instead.
 EOF
   exit "${exit_code}"
 }

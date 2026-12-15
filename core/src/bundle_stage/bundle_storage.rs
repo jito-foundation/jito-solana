@@ -13,9 +13,7 @@ use {
     },
     ahash::HashSet,
     arrayvec::ArrayVec,
-    bytes::Bytes,
     smallvec::SmallVec,
-    solana_accounts_db::account_locks::TransactionAccountLockLimits,
     solana_clock::Slot,
     solana_pubkey::Pubkey,
     solana_runtime::bank::Bank,
@@ -33,10 +31,6 @@ pub enum BundleStorageError {
     DuplicateTransaction,
 }
 
-struct BundleTransactionId {
-    container_ids: SmallVec<[usize; 5]>,
-}
-
 pub struct BundleStorageEntry {
     pub container_ids: SmallVec<[usize; 5]>,
     pub transactions: SmallVec<[RuntimeTransactionView; 5]>,
@@ -49,10 +43,17 @@ pub struct BundleStorage {
     last_slot: Slot,
     transaction_capacity: usize,
     transaction_view_state_container: TransactionViewStateContainer,
-    unprocessed_bundles: VecDeque<BundleTransactionId>,
+    // Each bundle is its transactions' container ids.
+    unprocessed_bundles: VecDeque<SmallVec<[usize; 5]>>,
     // Storage for bundles that exceeded the cost model for the slot they were last attempted
     // execution on
-    cost_model_buffered_bundles: VecDeque<BundleTransactionId>,
+    cost_model_buffered_bundles: VecDeque<SmallVec<[usize; 5]>>,
+}
+
+fn remove_ids(container: &mut TransactionViewStateContainer, container_ids: &[usize]) {
+    for container_id in container_ids {
+        container.remove_by_id(*container_id);
+    }
 }
 
 impl BundleStorage {
@@ -92,19 +93,17 @@ impl BundleStorage {
                 .retry_transaction(transaction);
         }
         self.cost_model_buffered_bundles
-            .push_back(BundleTransactionId {
-                container_ids: bundle.container_ids,
-            });
+            .push_back(bundle.container_ids);
     }
 
     /// Destroys a bundle by removing the transactions from the transaction_view_state_container.
     /// It's important that transactions in the BundleStorageEntry are not used after this call
     /// as it will lead to panic inside the TransactionViewStateContainer.
     pub fn destroy_bundle(&mut self, bundle: BundleStorageEntry) {
-        for container_id in bundle.container_ids.into_iter() {
-            self.transaction_view_state_container
-                .remove_by_id(container_id);
-        }
+        remove_ids(
+            &mut self.transaction_view_state_container,
+            &bundle.container_ids,
+        );
     }
 
     /// Pops a bundle from the unprocessed_bundles queue and returns it as a BundleStorageEntry.
@@ -123,12 +122,11 @@ impl BundleStorage {
         }
 
         // only want to pop from the unprocessed bundles queue and wait for slot boundary to refresh from cost_model_buffered_bundles
-        let bundle = self.unprocessed_bundles.pop_front()?;
+        let container_ids = self.unprocessed_bundles.pop_front()?;
         let (bundle_transactions, bundle_max_ages): (
             SmallVec<[RuntimeTransactionView; 5]>,
             SmallVec<[MaxAge; 5]>,
-        ) = bundle
-            .container_ids
+        ) = container_ids
             .iter()
             .map(|id| {
                 self.transaction_view_state_container
@@ -139,7 +137,7 @@ impl BundleStorage {
             .unzip();
 
         Some(BundleStorageEntry {
-            container_ids: bundle.container_ids,
+            container_ids,
             transactions: bundle_transactions,
             max_ages: bundle_max_ages,
         })
@@ -180,20 +178,13 @@ impl BundleStorage {
         }
 
         let mut container_ids = SmallVec::<[usize; 5]>::new();
-        let working_limits = working_bank.get_transaction_account_lock_limits();
-        let root_limits = root_bank.get_transaction_account_lock_limits();
-        let transaction_account_lock_limits = TransactionAccountLockLimits {
-            legacy: working_limits.legacy.min(root_limits.legacy),
-            v0: working_limits.v0.min(root_limits.v0),
-            v1: working_limits.v1.min(root_limits.v1),
-        };
+        // Use the working bank's limits: a limit raised at an epoch boundary applies there before
+        // the root bank reaches the new epoch. Execution re-checks locks against its own bank.
+        let transaction_account_lock_limits = working_bank.get_transaction_account_lock_limits();
 
         for (idx, packet) in batch.iter().enumerate() {
-            // bundles shall contain all valid packets; checked above
-            let packet_data = packet.data(..).unwrap();
-
             match TransactionViewReceiveAndBuffer::try_handle_packet(
-                Bytes::copy_from_slice(packet_data),
+                packet.buffer().clone(),
                 root_bank,
                 working_bank,
                 transaction_account_lock_limits,
@@ -207,26 +198,18 @@ impl BundleStorage {
                 ),
                 Err(e) => {
                     // any error shall rollback any transactions added to the container
-                    for container_id in container_ids.iter() {
-                        self.transaction_view_state_container
-                            .remove_by_id(*container_id);
-                    }
+                    remove_ids(&mut self.transaction_view_state_container, &container_ids);
                     return Err(BundleStorageError::PacketFilterError((e, idx)));
                 }
             }
         }
 
-        let is_duplicate_hashes = self.does_contain_duplicate_hashes(&container_ids);
-        if is_duplicate_hashes {
-            for container_id in container_ids.iter() {
-                self.transaction_view_state_container
-                    .remove_by_id(*container_id);
-            }
+        if self.does_contain_duplicate_hashes(&container_ids) {
+            remove_ids(&mut self.transaction_view_state_container, &container_ids);
             return Err(BundleStorageError::DuplicateTransaction);
         }
 
-        self.unprocessed_bundles
-            .push_back(BundleTransactionId { container_ids });
+        self.unprocessed_bundles.push_back(container_ids);
 
         Ok(())
     }
@@ -249,30 +232,27 @@ impl BundleStorage {
 
     pub fn clear(&mut self) -> usize {
         let num_bundles = self.unprocessed_bundles.len() + self.cost_model_buffered_bundles.len();
-        for bundle in self.unprocessed_bundles.drain(..) {
-            for id in bundle.container_ids.iter() {
-                self.transaction_view_state_container.remove_by_id(*id);
-            }
-        }
-        for bundle in self.cost_model_buffered_bundles.drain(..) {
-            for id in bundle.container_ids.iter() {
-                self.transaction_view_state_container.remove_by_id(*id);
-            }
+        for container_ids in self
+            .unprocessed_bundles
+            .drain(..)
+            .chain(self.cost_model_buffered_bundles.drain(..))
+        {
+            remove_ids(&mut self.transaction_view_state_container, &container_ids);
         }
         num_bundles
     }
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use {
         crate::{
-            banking_stage::transaction_scheduler::{
-                receive_and_buffer::PacketHandlingError,
-                transaction_state_container::StateContainer,
-            },
+            banking_stage::transaction_scheduler::receive_and_buffer::PacketHandlingError,
             bundle_stage::bundle_storage::{BundleStorage, BundleStorageError},
             packet_bundle::VerifiedPacketBundle,
+        },
+        agave_feature_set::{
+            increase_tx_v1_account_lock_limit_96, increase_tx_v1_account_lock_limit_128,
         },
         ahash::{HashSet, HashSetExt},
         solana_account::AccountSharedData,
@@ -281,9 +261,11 @@ mod tests {
             state::{AddressLookupTable, LookupTableMeta},
         },
         solana_genesis_config::GenesisConfig,
+        solana_hash::Hash,
+        solana_instruction::{AccountMeta, Instruction},
         solana_keypair::Keypair,
         solana_leader_schedule::SlotLeader,
-        solana_message::{AddressLoader, AddressLookupTableAccount, VersionedMessage, v0},
+        solana_message::{AddressLoader, AddressLookupTableAccount, VersionedMessage, v0, v1},
         solana_perf::{
             packet::{BytesPacket, PacketBatch},
             test_tx::test_tx,
@@ -296,13 +278,18 @@ mod tests {
         std::borrow::Cow,
     };
 
-    fn insert_tx(bundle_storage: &mut BundleStorage, bank: &Bank, tx: &Transaction) {
+    pub(crate) fn insert_tx(
+        bundle_storage: &mut BundleStorage,
+        root_bank: &Bank,
+        working_bank: &Bank,
+        tx: &Transaction,
+    ) {
         let packet = BytesPacket::from_data(tx).unwrap();
         bundle_storage
             .insert_bundle(
                 VerifiedPacketBundle::new(PacketBatch::from(vec![packet])),
-                bank,
-                bank,
+                root_bank,
+                working_bank,
                 &HashSet::new(),
             )
             .unwrap();
@@ -368,6 +355,75 @@ mod tests {
         );
     }
 
+    #[test_case::test_case(true, 96, true; "raised_on_working_bank_only")]
+    #[test_case::test_case(false, 65, false; "not_raised")]
+    fn test_v1_lock_limit_follows_working_bank(
+        working_raised: bool,
+        num_accounts: usize,
+        admitted: bool,
+    ) {
+        let set_v1_limit = |bank: &mut Bank, raised: bool| {
+            bank.deactivate_feature(&increase_tx_v1_account_lock_limit_128::id());
+            if raised {
+                bank.activate_feature(&increase_tx_v1_account_lock_limit_96::id());
+            } else {
+                bank.deactivate_feature(&increase_tx_v1_account_lock_limit_96::id());
+            }
+            let expected = if raised { 96 } else { 64 };
+            assert_eq!(bank.get_transaction_account_lock_limits().v1, expected);
+        };
+        let mut root_bank = Bank::new_for_tests(&GenesisConfig::default());
+        set_v1_limit(&mut root_bank, false);
+        let (root_bank, _bank_forks) = root_bank.wrap_with_bank_forks_for_tests();
+        let mut working_bank = Bank::new_from_parent(
+            root_bank.clone(),
+            SlotLeader::new_unique(),
+            root_bank.slot() + 1,
+        );
+        set_v1_limit(&mut working_bank, working_raised);
+
+        // The payer, the program and the instruction's accounts.
+        let payer = Keypair::new();
+        let accounts = (2..num_accounts)
+            .map(|_| AccountMeta::new_readonly(Pubkey::new_unique(), false))
+            .collect();
+        let message = v1::Message::try_compile_with_config(
+            &payer.pubkey(),
+            &[Instruction::new_with_bytes(
+                Pubkey::new_unique(),
+                &[],
+                accounts,
+            )],
+            Hash::new_unique(),
+            v1::TransactionConfig {
+                compute_unit_limit: Some(200_000),
+                ..v1::TransactionConfig::empty()
+            },
+        )
+        .unwrap();
+        assert_eq!(message.account_keys.len(), num_accounts);
+        let tx = VersionedTransaction::try_new(VersionedMessage::V1(message), &[&payer]).unwrap();
+        let packet = BytesPacket::from_bytes(None, wincode::serialize(&tx).unwrap());
+
+        let result = BundleStorage::with_capacity(1).insert_bundle(
+            VerifiedPacketBundle::new(PacketBatch::from(vec![packet])),
+            &root_bank,
+            &working_bank,
+            &HashSet::new(),
+        );
+        if admitted {
+            assert_eq!(result, Ok(()));
+        } else {
+            assert_eq!(
+                result,
+                Err(BundleStorageError::PacketFilterError((
+                    PacketHandlingError::LockValidation,
+                    0,
+                )))
+            );
+        }
+    }
+
     #[test_case::test_case("empty", BundleStorageError::EmptyBatch)]
     #[test_case::test_case("too_large", BundleStorageError::BundleTooLarge)]
     #[test_case::test_case("discard", BundleStorageError::PacketMarkedDiscard(1))]
@@ -415,18 +471,9 @@ mod tests {
         let bank = Bank::new_for_tests(&GenesisConfig::default());
 
         for i in 0..10 {
-            let packet = BytesPacket::from_data(test_tx()).unwrap();
-            let bundle = VerifiedPacketBundle::new(PacketBatch::from(vec![packet]));
-            bundle_storage
-                .insert_bundle(bundle, &bank, &bank, &HashSet::new())
-                .unwrap();
+            insert_tx(&mut bundle_storage, &bank, &bank, &test_tx());
             assert_eq!(bundle_storage.unprocessed_bundles.len(), i + 1);
-            assert_eq!(
-                bundle_storage
-                    .transaction_view_state_container
-                    .buffer_size(),
-                i + 1
-            );
+            assert_eq!(bundle_storage.num_packets_buffered(), i + 1);
         }
 
         let packet = BytesPacket::from_data(test_tx()).unwrap();
@@ -435,12 +482,7 @@ mod tests {
         let result = bundle_storage.insert_bundle(bundle, &bank, &bank, &HashSet::new());
         assert_eq!(result, Err(BundleStorageError::ContainerFull));
         assert_eq!(bundle_storage.unprocessed_bundles.len(), 10);
-        assert_eq!(
-            bundle_storage
-                .transaction_view_state_container
-                .buffer_size(),
-            10
-        );
+        assert_eq!(bundle_storage.num_packets_buffered(), 10);
     }
 
     #[test]
@@ -460,12 +502,7 @@ mod tests {
         assert!(bundle_storage.pop_bundle(bank.slot()).is_none());
         assert!(bundle_storage.unprocessed_bundles.is_empty());
         assert_eq!(bundle_storage.cost_model_buffered_bundles.len(), 1);
-        assert_eq!(
-            bundle_storage
-                .transaction_view_state_container
-                .buffer_size(),
-            2
-        );
+        assert_eq!(bundle_storage.num_packets_buffered(), 2);
 
         let bundle = bundle_storage.pop_bundle(bank.slot() + 1).unwrap();
         bundle_storage.destroy_bundle(bundle);
@@ -483,7 +520,7 @@ mod tests {
         let tx_4 = test_tx();
 
         for tx in [&tx_1, &tx_2, &tx_3, &tx_4] {
-            insert_tx(&mut bundle_storage, &bank, tx);
+            insert_tx(&mut bundle_storage, &bank, &bank, tx);
         }
 
         let bundle_storage_entry_1 = bundle_storage.pop_bundle(bank.slot()).unwrap();
@@ -500,20 +537,12 @@ mod tests {
         bundle_storage.retry_bundle(bundle_storage_entry_1);
         bundle_storage.destroy_bundle(bundle_storage_entry_2);
 
-        let bundle_storage_entry_1 = bundle_storage.pop_bundle(bank.slot() + 1).unwrap();
-        assert_eq!(
-            bundle_storage_entry_1.transactions[0].signatures()[0],
-            tx_1.signatures[0]
-        );
-        let bundle_storage_entry_3 = bundle_storage.pop_bundle(bank.slot() + 1).unwrap();
-        assert_eq!(
-            bundle_storage_entry_3.transactions[0].signatures()[0],
-            tx_3.signatures[0]
-        );
-        let bundle_storage_entry_4 = bundle_storage.pop_bundle(bank.slot() + 1).unwrap();
-        assert_eq!(
-            bundle_storage_entry_4.transactions[0].signatures()[0],
-            tx_4.signatures[0]
-        );
+        for tx in [&tx_1, &tx_3, &tx_4] {
+            let bundle_storage_entry = bundle_storage.pop_bundle(bank.slot() + 1).unwrap();
+            assert_eq!(
+                bundle_storage_entry.transactions[0].signatures()[0],
+                tx.signatures[0]
+            );
+        }
     }
 }

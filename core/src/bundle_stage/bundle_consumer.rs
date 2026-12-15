@@ -1,6 +1,6 @@
 use {
     crate::banking_stage::{
-        committer::{CommitTransactionDetails, Committer},
+        committer::CommitTransactionDetails,
         consumer::{
             Consumer, ExecuteAndCommitTransactionsOutput, ExecutionFlags,
             LeaderProcessedTransactionCounts, ProcessTransactionBatchOutput,
@@ -12,7 +12,6 @@ use {
     },
     smallvec::SmallVec,
     solana_measure::measure_us,
-    solana_poh::transaction_recorder::TransactionRecorder,
     solana_runtime::bank::Bank,
     solana_runtime_transaction::transaction_with_meta::TransactionWithMeta,
     solana_svm::transaction_error_metrics::TransactionErrorMetrics,
@@ -24,145 +23,128 @@ use {
     },
 };
 
-pub struct BundleConsumer {
-    consumer: Consumer,
-}
+// A bundle is a series of transactions to be executed sequentially, atomically, and all-or-nothing.
+// Sequentially:
+//  - Transactions are executed in order
+// Atomically:
+//  - All transactions in a bundle get recoded to PoH and committed to the bank in the same slot. Account locks
+//  for all accounts in all transactions in a bundle are held during the entire execution to remove POH record race conditions
+//  with transactions in BankingStage.
+// All-or-nothing:
+//  - All transactions are committed or none. Modified state for the entire bundle isn't recorded to PoH and committed to the
+//  bank until all transactions in the bundle have executed.
+//
+// Some corner cases to be aware of when working with BundleStage:
+// A bundle is not allowed to call the Tip Payment program in a bundle (or BankingStage).
+// This is to avoid stealing of tips by malicious parties with bundles that crank the tip
+// payment program and set the tip receiver to themself.
+pub fn process_and_record_bundle(
+    consumer: &Consumer,
+    bank: &Bank,
+    txs: &[impl TransactionWithMeta],
+    max_ages: &[MaxAge],
+    max_bundle_duration: Duration,
+) -> ProcessTransactionBatchOutput {
+    // Need to filter out transactions since they were sanitized earlier.
+    // This means that the transaction may cross and epoch boundary (not allowed),
+    //  or account lookup tables may have been closed.
+    let pre_results: SmallVec<[_; 5]> = txs
+        .iter()
+        .zip(max_ages)
+        .map(|(tx, max_age)| {
+            bank.resanitize_transaction_minimally(
+                tx,
+                max_age.sanitized_epoch,
+                max_age.alt_invalidation_slot,
+            )
+        })
+        .collect();
 
-impl BundleConsumer {
-    pub fn new(
-        committer: Committer,
-        transaction_recorder: TransactionRecorder,
-        log_messages_bytes_limit: Option<usize>,
-    ) -> Self {
-        Self {
-            consumer: Consumer::new(committer, transaction_recorder, log_messages_bytes_limit),
-        }
+    let mut error_counters = TransactionErrorMetrics::default();
+    let (check_results, _) = bank.check_transactions_external(
+        txs,
+        &pre_results,
+        bank.max_processing_age(),
+        false,
+        &mut error_counters,
+    );
+    // A durable-nonce transaction may rely on an authority change made earlier in the bundle.
+    let failure = check_results
+        .into_iter()
+        .enumerate()
+        .find_map(|(index, result)| {
+            let result = result.map(|_| ());
+            let result =
+                recover_dependent_nonce_error(bank, &txs[index], txs[..index].iter(), result);
+            result.err().map(|err| (index, err))
+        });
+    if let Some((index, err)) = failure {
+        let mut commit_transactions_result =
+            vec![
+                CommitTransactionDetails::NotCommitted(TransactionError::CommitCancelled);
+                txs.len()
+            ];
+        commit_transactions_result[index] = CommitTransactionDetails::NotCommitted(err);
+
+        return ProcessTransactionBatchOutput {
+            cost_model_throttled_transactions_count: 0,
+            cost_model_us: 0,
+            execute_and_commit_transactions_output: ExecuteAndCommitTransactionsOutput {
+                execute_and_commit_timings: LeaderExecuteAndCommitTimings::default(),
+                error_counters,
+                transaction_counts: LeaderProcessedTransactionCounts::default(),
+                retryable_transaction_indexes: vec![],
+                commit_transactions_result: Ok(commit_transactions_result),
+            },
+        };
     }
 
-    // A bundle is a series of transactions to be executed sequentially, atomically, and all-or-nothing.
-    // Sequentially:
-    //  - Transactions are executed in order
-    // Atomically:
-    //  - All transactions in a bundle get recoded to PoH and committed to the bank in the same slot. Account locks
-    //  for all accounts in all transactions in a bundle are held during the entire execution to remove POH record race conditions
-    //  with transactions in BankingStage.
-    // All-or-nothing:
-    //  - All transactions are committed or none. Modified state for the entire bundle isn't recorded to PoH and committed to the
-    //  bank until all transactions in the bundle have executed.
-    //
-    // Some corner cases to be aware of when working with BundleStage:
-    // A bundle is not allowed to call the Tip Payment program in a bundle (or BankingStage).
-    // This is to avoid stealing of tips by malicious parties with bundles that crank the tip
-    // payment program and set the tip receiver to themself.
-    pub fn process_and_record_aged_transactions(
-        &self,
-        bank: &Bank,
-        txs: &[impl TransactionWithMeta],
-        max_ages: &[MaxAge],
-        max_bundle_duration: Duration,
-    ) -> ProcessTransactionBatchOutput {
-        // Need to filter out transactions since they were sanitized earlier.
-        // This means that the transaction may cross and epoch boundary (not allowed),
-        //  or account lookup tables may have been closed.
-        let pre_results: SmallVec<[_; 5]> = txs
+    // Reserve block space first and hold it while waiting for account locks. The caller holds
+    // this bundle in the bundle account locker, which keeps new BankingStage batches off its
+    // accounts, so wait only for the batches already holding them.
+    let ((costs, throttled), reserve_us) = measure_us!(
+        QosService::select_and_accumulate_transaction_costs(bank, txs, repeat(Ok(())))
+    );
+    let start = Instant::now();
+    while throttled == 0
+        && start.elapsed() < max_bundle_duration
+        && bank
+            .prepare_sanitized_batch(txs)
+            .lock_results()
             .iter()
-            .zip(max_ages)
-            .map(|(tx, max_age)| {
-                bank.resanitize_transaction_minimally(
-                    tx,
-                    max_age.sanitized_epoch,
-                    max_age.alt_invalidation_slot,
-                )
-            })
-            .collect();
-
-        let mut error_counters = TransactionErrorMetrics::default();
-        let (check_results, _) = bank.check_transactions_external(
-            txs,
-            &pre_results,
-            bank.max_processing_age(),
-            false,
-            &mut error_counters,
-        );
-        // A durable-nonce transaction may rely on an authority change made earlier in the bundle.
-        let failure = check_results
-            .into_iter()
-            .enumerate()
-            .find_map(|(index, result)| {
-                let result = result.map(|_| ());
-                let result =
-                    recover_dependent_nonce_error(bank, &txs[index], txs[..index].iter(), result);
-                result.err().map(|err| (index, err))
-            });
-        if let Some((index, err)) = failure {
-            let mut commit_transactions_result =
-                vec![
-                    CommitTransactionDetails::NotCommitted(TransactionError::CommitCancelled);
-                    txs.len()
-                ];
-            commit_transactions_result[index] = CommitTransactionDetails::NotCommitted(err);
-
-            return ProcessTransactionBatchOutput {
-                cost_model_throttled_transactions_count: 0,
-                cost_model_us: 0,
-                execute_and_commit_transactions_output: ExecuteAndCommitTransactionsOutput {
-                    execute_and_commit_timings: LeaderExecuteAndCommitTimings::default(),
-                    error_counters,
-                    transaction_counts: LeaderProcessedTransactionCounts::default(),
-                    retryable_transaction_indexes: vec![],
-                    commit_transactions_result: Ok(commit_transactions_result),
-                },
-            };
-        }
-
-        // Reserve block space first and hold it while waiting for account locks. The caller holds
-        // this bundle in the bundle account locker, which keeps new BankingStage batches off its
-        // accounts, so wait only for the batches already holding them.
-        let ((costs, throttled), reserve_us) = measure_us!(
-            QosService::select_and_accumulate_transaction_costs(bank, txs, repeat(Ok(())))
-        );
-        let start = Instant::now();
-        while throttled == 0
-            && start.elapsed() < max_bundle_duration
-            && bank
-                .prepare_sanitized_batch(txs)
-                .lock_results()
-                .iter()
-                .find_map(|result| result.as_ref().err())
-                == Some(&TransactionError::AccountInUse)
-        {
-            sleep(Duration::from_millis(1));
-        }
-        // Consumer settles the reservation and reports throttled transactions.
-        let mut output = self
-            .consumer
-            .process_and_record_transactions_with_pre_results(
-                bank,
-                txs,
-                costs.into_iter().map(|cost| cost.map(|_| ())),
-                Some(max_ages),
-                &ExecutionFlags {
-                    simulate: false,
-                    drop_on_failure: true,
-                    all_or_nothing: true,
-                },
-                None,
-                true,
-            );
-        // The reservation is cost-model work too; the consumer times only its recompute.
-        output.cost_model_us += reserve_us;
-        output
+            .find_map(|result| result.as_ref().err())
+            == Some(&TransactionError::AccountInUse)
+    {
+        sleep(Duration::from_millis(1));
     }
+    // Consumer settles the reservation and reports throttled transactions.
+    let mut output = consumer.process_and_record_transactions_with_pre_results(
+        bank,
+        txs,
+        costs.into_iter().map(|cost| cost.map(|_| ())),
+        Some(max_ages),
+        &ExecutionFlags {
+            simulate: false,
+            drop_on_failure: true,
+            all_or_nothing: true,
+        },
+        None,
+        true,
+    );
+    // The reservation is cost-model work too; the consumer times only its recompute.
+    output.cost_model_us += reserve_us;
+    output
 }
 
 #[cfg(test)]
 mod tests {
     use {
+        super::process_and_record_bundle,
         crate::{
             banking_stage::{
                 committer::{CommitTransactionDetails, Committer},
                 consumer::{
-                    ExecuteAndCommitTransactionsOutput, LeaderProcessedTransactionCounts,
+                    Consumer, ExecuteAndCommitTransactionsOutput, LeaderProcessedTransactionCounts,
                     ProcessTransactionBatchOutput,
                 },
                 scheduler_messages::MaxAge,
@@ -170,7 +152,7 @@ mod tests {
                     NoncePrecheckCase, NonceRotationFixture,
                 },
             },
-            bundle_stage::{BundleExecutionError, BundleStage, bundle_consumer::BundleConsumer},
+            bundle_stage::{BundleExecutionError, BundleStage},
         },
         solana_cost_model::cost_model::CostModel,
         solana_entry::entry::Entry,
@@ -207,6 +189,8 @@ mod tests {
     };
 
     const TEST_BUNDLE_LEN: usize = 5;
+    const CANCELLED: CommitTransactionDetails =
+        CommitTransactionDetails::NotCommitted(TransactionError::CommitCancelled);
 
     fn sanitize_transactions(
         txs: Vec<Transaction>,
@@ -216,12 +200,11 @@ mod tests {
             .collect()
     }
 
-    fn new_test_consumer(bank: &Bank) -> (BundleConsumer, RecordReceiver) {
+    fn new_test_consumer(bank: &Bank) -> (Consumer, RecordReceiver) {
         let (record_sender, mut record_receiver) = record_channels(false);
         record_receiver.restart(bank.bank_id());
         let committer = Committer::new(None, Some(Arc::new(PrioritizationFeeCache::new(0u64))));
-        let consumer =
-            BundleConsumer::new(committer, TransactionRecorder::new(record_sender), None);
+        let consumer = Consumer::new(committer, TransactionRecorder::new(record_sender), None);
         (consumer, record_receiver)
     }
 
@@ -239,28 +222,25 @@ mod tests {
         (genesis_config, mint_keypair, bank, bank_forks)
     }
 
+    /// Returns the commit results, which must be `Ok`, and the throttled transaction count.
     fn process_bundle(
-        consumer: &BundleConsumer,
+        consumer: &Consumer,
         bank: &Bank,
         transactions: &[RuntimeTransaction<SanitizedTransaction>],
-    ) -> (Result<Vec<CommitTransactionDetails>, PohRecorderError>, u64) {
-        let ProcessTransactionBatchOutput {
-            execute_and_commit_transactions_output:
-                ExecuteAndCommitTransactionsOutput {
-                    commit_transactions_result,
-                    ..
-                },
-            cost_model_throttled_transactions_count,
-            ..
-        } = consumer.process_and_record_aged_transactions(
+    ) -> (Vec<CommitTransactionDetails>, u64) {
+        let output = process_and_record_bundle(
+            consumer,
             bank,
             transactions,
             &vec![MaxAge::MAX; transactions.len()],
             Duration::from_millis(20),
         );
         (
-            commit_transactions_result,
-            cost_model_throttled_transactions_count,
+            output
+                .execute_and_commit_transactions_output
+                .commit_transactions_result
+                .unwrap(),
+            output.cost_model_throttled_transactions_count,
         )
     }
 
@@ -281,16 +261,16 @@ mod tests {
         let batch = bank.prepare_sanitized_batch(&held);
 
         let start = Instant::now();
-        let (commit_transactions_result, cost_model_throttled_transactions_count) =
-            process_bundle(&consumer, &bank, &bundle);
+        let result = process_bundle(&consumer, &bank, &bundle);
         assert!(start.elapsed() >= Duration::from_millis(20));
-        assert_eq!(cost_model_throttled_transactions_count, 0);
-        assert!(commit_transactions_result.is_ok());
-        let commit_transactions_result = commit_transactions_result.unwrap();
-        assert_eq!(commit_transactions_result.len(), 1);
-        assert_matches!(
-            commit_transactions_result[0],
-            CommitTransactionDetails::NotCommitted(TransactionError::AccountInUse)
+        assert_eq!(
+            result,
+            (
+                vec![CommitTransactionDetails::NotCommitted(
+                    TransactionError::AccountInUse
+                )],
+                0
+            )
         );
         // The bundle's QoS reservation is rolled back.
         assert_eq!(bank.read_cost_tracker().unwrap().block_cost(), 0);
@@ -303,7 +283,8 @@ mod tests {
                 assert!(waiting_bank.read_cost_tracker().unwrap().block_cost() > 0);
                 drop(batch);
             });
-            let output = consumer.process_and_record_aged_transactions(
+            let output = process_and_record_bundle(
+                &consumer,
                 &bank,
                 &bundle,
                 &[MaxAge::MAX],
@@ -328,7 +309,8 @@ mod tests {
         let (consumer, record_receiver) = new_test_consumer(&bank);
 
         bank.quiesce_transaction_execution();
-        let output = consumer.process_and_record_aged_transactions(
+        let output = process_and_record_bundle(
+            &consumer,
             &bank,
             &transactions,
             &[MaxAge::MAX; 2],
@@ -397,27 +379,17 @@ mod tests {
 
         let (consumer, _record_receiver) = new_test_consumer(&bank);
 
-        let (commit_transactions_result, cost_model_throttled_transactions_count) =
-            process_bundle(&consumer, &bank, &transactions);
-        assert_eq!(cost_model_throttled_transactions_count, 0);
-        assert!(commit_transactions_result.is_ok());
-        let commit_transactions_result = commit_transactions_result.unwrap();
-        assert_eq!(commit_transactions_result.len(), 4);
-        assert_matches!(
-            commit_transactions_result[0],
-            CommitTransactionDetails::NotCommitted(TransactionError::CommitCancelled)
-        );
-        assert_matches!(
-            commit_transactions_result[1],
-            CommitTransactionDetails::NotCommitted(TransactionError::CommitCancelled)
-        );
-        assert_matches!(
-            commit_transactions_result[2],
-            CommitTransactionDetails::NotCommitted(TransactionError::CommitCancelled)
-        );
         assert_eq!(
-            commit_transactions_result[3],
-            CommitTransactionDetails::NotCommitted(expected_err)
+            process_bundle(&consumer, &bank, &transactions),
+            (
+                vec![
+                    CANCELLED,
+                    CANCELLED,
+                    CANCELLED,
+                    CommitTransactionDetails::NotCommitted(expected_err)
+                ],
+                0
+            )
         );
         assert_eq!(bank.read_cost_tracker().unwrap().block_cost(), 0);
     }
@@ -440,20 +412,13 @@ mod tests {
         let (commit_transactions_result, cost_model_throttled_transactions_count) =
             process_bundle(&consumer, &bank, &transactions);
         assert_eq!(cost_model_throttled_transactions_count, 0);
-        assert!(commit_transactions_result.is_ok());
-        let commit_transactions_result = commit_transactions_result.unwrap();
-        assert_eq!(commit_transactions_result.len(), 3);
         assert_matches!(
-            commit_transactions_result[0],
-            CommitTransactionDetails::Committed { result: Ok(_), .. }
-        );
-        assert_matches!(
-            commit_transactions_result[1],
-            CommitTransactionDetails::Committed { result: Ok(_), .. }
-        );
-        assert_matches!(
-            commit_transactions_result[2],
-            CommitTransactionDetails::Committed { result: Ok(_), .. }
+            commit_transactions_result.as_slice(),
+            [
+                CommitTransactionDetails::Committed { result: Ok(_), .. },
+                CommitTransactionDetails::Committed { result: Ok(_), .. },
+                CommitTransactionDetails::Committed { result: Ok(_), .. },
+            ]
         );
     }
 
@@ -504,7 +469,8 @@ mod tests {
                 },
             cost_model_throttled_transactions_count,
             ..
-        } = consumer.process_and_record_aged_transactions(
+        } = process_and_record_bundle(
+            &consumer,
             &bank,
             &transactions,
             &max_ages,
@@ -590,23 +556,18 @@ mod tests {
 
         let (consumer, _record_receiver) = new_test_consumer(&bank);
 
-        let (commit_transactions_result, cost_model_throttled_transactions_count) =
-            process_bundle(&consumer, &bank, &transactions);
-        assert_eq!(cost_model_throttled_transactions_count, 1);
-        assert!(commit_transactions_result.is_ok());
-        let commit_transactions_result = commit_transactions_result.unwrap();
-        assert_eq!(commit_transactions_result.len(), 3);
-        assert_matches!(
-            commit_transactions_result[0],
-            CommitTransactionDetails::NotCommitted(TransactionError::CommitCancelled)
-        );
-        assert_matches!(
-            commit_transactions_result[1],
-            CommitTransactionDetails::NotCommitted(TransactionError::CommitCancelled)
-        );
-        assert_matches!(
-            commit_transactions_result[2],
-            CommitTransactionDetails::NotCommitted(TransactionError::WouldExceedMaxBlockCostLimit)
+        assert_eq!(
+            process_bundle(&consumer, &bank, &transactions),
+            (
+                vec![
+                    CANCELLED,
+                    CANCELLED,
+                    CommitTransactionDetails::NotCommitted(
+                        TransactionError::WouldExceedMaxBlockCostLimit
+                    )
+                ],
+                1
+            )
         );
         assert_eq!(bank.read_cost_tracker().unwrap().block_cost(), 0);
 
@@ -619,7 +580,8 @@ mod tests {
         )]);
         let _batch = bank.prepare_sanitized_batch(&held);
         let start = Instant::now();
-        let output = consumer.process_and_record_aged_transactions(
+        let output = process_and_record_bundle(
+            &consumer,
             &bank,
             &transactions,
             &[MaxAge::MAX; 3],
@@ -642,9 +604,7 @@ mod tests {
         let fixture = NonceRotationFixture::new(&bank);
         let transactions = fixture.transactions(&bank, NoncePrecheckCase::Rotation);
 
-        let results = process_bundle(&consumer, &bank, &sanitize_transactions(transactions))
-            .0
-            .unwrap();
+        let results = process_bundle(&consumer, &bank, &sanitize_transactions(transactions)).0;
         assert!(
             results.iter().all(|result| matches!(
                 result,
@@ -672,23 +632,19 @@ mod tests {
         let (commit_transactions_result, cost_model_throttled_transactions_count) =
             process_bundle(&consumer, &bank, &transactions);
         assert_eq!(cost_model_throttled_transactions_count, 0);
-        assert!(commit_transactions_result.is_ok());
-        let commit_transactions_result = commit_transactions_result.unwrap();
-        assert_eq!(commit_transactions_result.len(), 1);
         assert_matches!(
-            commit_transactions_result[0],
-            CommitTransactionDetails::Committed { result: Ok(_), .. }
+            commit_transactions_result.as_slice(),
+            [CommitTransactionDetails::Committed { result: Ok(_), .. }]
         );
 
-        let (commit_transactions_result, cost_model_throttled_transactions_count) =
-            process_bundle(&consumer, &bank, &transactions);
-        assert_eq!(cost_model_throttled_transactions_count, 0);
-        assert!(commit_transactions_result.is_ok());
-        let commit_transactions_result = commit_transactions_result.unwrap();
-        assert_eq!(commit_transactions_result.len(), 1);
-        assert_matches!(
-            commit_transactions_result[0],
-            CommitTransactionDetails::NotCommitted(TransactionError::AlreadyProcessed)
+        assert_eq!(
+            process_bundle(&consumer, &bank, &transactions),
+            (
+                vec![CommitTransactionDetails::NotCommitted(
+                    TransactionError::AlreadyProcessed
+                )],
+                0
+            )
         );
     }
 
@@ -706,22 +662,18 @@ mod tests {
 
         let (consumer, _record_receiver) = new_test_consumer(&bank);
 
-        let (commit_transactions_result, cost_model_throttled_transactions_count) =
-            process_bundle(&consumer, &bank, &transactions);
-        assert_eq!(cost_model_throttled_transactions_count, 0);
-        assert!(commit_transactions_result.is_ok());
-        let commit_transactions_result = commit_transactions_result.unwrap();
-        assert_eq!(commit_transactions_result.len(), 2);
-        assert_matches!(
-            commit_transactions_result[0],
-            CommitTransactionDetails::NotCommitted(TransactionError::CommitCancelled)
-        );
-        assert_matches!(
-            commit_transactions_result[1],
-            CommitTransactionDetails::NotCommitted(TransactionError::InstructionError(
-                0,
-                InstructionError::Custom(1)
-            ))
+        assert_eq!(
+            process_bundle(&consumer, &bank, &transactions),
+            (
+                vec![
+                    CANCELLED,
+                    CommitTransactionDetails::NotCommitted(TransactionError::InstructionError(
+                        0,
+                        InstructionError::Custom(1)
+                    ))
+                ],
+                0
+            )
         );
     }
 }

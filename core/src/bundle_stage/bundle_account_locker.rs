@@ -48,6 +48,11 @@ impl BundleAccountLocks {
         &self.write_locks
     }
 
+    /// Whether a transaction's lock on `key` conflicts with the bundle locks.
+    pub fn conflicts(&self, key: &Pubkey, writable: bool) -> bool {
+        self.write_locks.contains_key(key) || (writable && self.read_locks.contains_key(key))
+    }
+
     pub fn lock_accounts<'a, T: Iterator<Item = (&'a Pubkey, bool)>, I: IntoIterator<Item = T>>(
         &mut self,
         transaction_locks: I,
@@ -187,7 +192,7 @@ mod tests {
         let tx = VersionedTransaction::from(transfer(from, to, 1, genesis_config.hash()));
         let packet = BytesPacket::from_data(&tx).unwrap();
         let mut tx = TransactionViewReceiveAndBuffer::try_handle_packet(
-            bytes::Bytes::copy_from_slice(packet.data(..).unwrap()),
+            packet.buffer().clone(),
             bank,
             bank,
             bank.get_transaction_account_lock_limits(),
@@ -247,17 +252,8 @@ mod tests {
 
         bundle_account_locker.unlock_bundle(&tx1, &bank).unwrap();
 
-        assert!(
-            bundle_account_locker
-                .account_locks()
-                .write_locks()
-                .is_empty()
-        );
-        assert!(
-            bundle_account_locker
-                .account_locks()
-                .read_locks()
-                .is_empty()
-        );
+        let locks = bundle_account_locker.account_locks();
+        assert!(locks.write_locks().is_empty());
+        assert!(locks.read_locks().is_empty());
     }
 }

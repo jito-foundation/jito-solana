@@ -114,13 +114,15 @@ impl<Tx: TransactionWithMeta> ConsumeWorker<Tx> {
         &self,
         mut work: ConsumeWork<Tx>,
     ) -> Result<ProcessingStatus<Tx>, ConsumeWorkerError<Tx>> {
-        let leader_state = self.shared_leader_state.load();
-        let Some(bank) = leader_state
-            .working_bank()
-            .filter(|bank| !bank.is_complete() && bank.slot() == work.target_slot)
-        else {
+        let Some(leader_state) = active_leader_state(&self.shared_leader_state) else {
             return Ok(ProcessingStatus::CouldNotProcess(work));
         };
+        let bank = leader_state
+            .working_bank()
+            .expect("active_leader_state should only return an active bank");
+        if bank.slot() != work.target_slot {
+            return Ok(ProcessingStatus::CouldNotProcess(work));
+        }
 
         // The scheduler already reserved cost on this exact bank, in scheduling order. Taking
         // the admission out of the work marks the reservation as settled by this worker; work
@@ -136,29 +138,28 @@ impl<Tx: TransactionWithMeta> ConsumeWorker<Tx> {
             .count_metrics
             .num_messages_processed
             .fetch_add(1, Ordering::Relaxed);
+        // Only BAM work carries an admission, and BAM needs per-transaction results.
+        let respond_with_extra_info = work.admission.is_some();
         let admission_results = work.admission.take().map(|(_, results)| results);
-        let output = self
-            .consumer
-            .process_and_record_aged_transactions_with_policy(
-                bank,
-                &work.transactions,
-                &work.max_ages,
-                &ExecutionFlags {
-                    simulate: false,
-                    drop_on_failure: work.revert_on_error,
-                    all_or_nothing: work.revert_on_error,
-                },
-                // Greedy checks bundle locks while scheduling. Queued BAM work can overlap
-                // BundleStage after disconnect; Bank account locks prevent conflicting execution.
-                None,
-                work.revert_on_error,
-                admission_results,
-            );
+        let output = self.consumer.process_and_record_aged_transactions(
+            bank,
+            &work.transactions,
+            &work.max_ages,
+            &ExecutionFlags {
+                simulate: false,
+                drop_on_failure: work.revert_on_error,
+                all_or_nothing: work.revert_on_error,
+            },
+            // Greedy checks bundle locks while scheduling. Queued BAM work can overlap
+            // BundleStage after disconnect; Bank account locks prevent conflicting execution.
+            None,
+            work.revert_on_error,
+            admission_results,
+        );
         self.metrics.update_for_consume(&output);
         self.metrics.has_data.store(true, Ordering::Relaxed);
 
-        let extra_info = work
-            .respond_with_extra_info
+        let extra_info = respond_with_extra_info
             .then(|| build_finished_consume_work_extra_info(&output, work.transactions.len()));
 
         self.consumed_sender.send(FinishedConsumeWork {
@@ -200,7 +201,7 @@ impl<Tx: TransactionWithMeta> ConsumeWorker<Tx> {
             .retryable_expired_bank_count
             .fetch_add(num_retryable, Ordering::Relaxed);
         self.metrics.has_data.store(true, Ordering::Relaxed);
-        let extra_info = work.respond_with_extra_info.then(|| {
+        let extra_info = work.admission.is_some().then(|| {
             vec![
                 TransactionResult::NotCommitted(NotCommittedReason::PohTimeout);
                 work.transactions.len()
@@ -456,7 +457,7 @@ pub(crate) mod external {
             }
             let output = self
                 .transaction_consumer
-                .process_and_record_aged_transactions_with_policy(
+                .process_and_record_aged_transactions(
                     bank,
                     &transactions,
                     &max_ages,
@@ -1928,7 +1929,7 @@ fn backoff(idle_duration: Duration, sleep_duration: &Duration) -> Duration {
 /// These are atomic, and intended to be reported by the scheduling thread
 /// since the consume worker thread is sleeping unless there is work to be
 /// done.
-pub struct ConsumeWorkerMetrics {
+pub(crate) struct ConsumeWorkerMetrics {
     interval: AtomicInterval,
     has_data: AtomicBool,
 
@@ -2609,6 +2610,22 @@ mod tests {
         (tracker.block_cost(), tracker.in_flight_transaction_count())
     }
 
+    impl TipProcessingDependencies {
+        fn process(
+            &self,
+            consumer: &Consumer,
+            bank: &Arc<Bank>,
+            last_error: &mut Option<(Slot, TipProgramsError)>,
+        ) -> bool {
+            self.process_tip_programs(
+                consumer,
+                bank,
+                &self.block_builder_fee_info.load(),
+                last_error,
+            )
+        }
+    }
+
     impl TestFrame {
         fn activate_bank(&mut self) {
             self.shared_leader_state.store(Arc::new(LeaderState::new(
@@ -2668,7 +2685,6 @@ mod tests {
             transactions,
             max_ages: vec![max_age],
             revert_on_error: false,
-            respond_with_extra_info: complete_bank,
             admission,
         };
         consume_sender.send(work).unwrap();
@@ -2728,7 +2744,6 @@ mod tests {
                         alt_invalidation_slot: bank.slot(),
                     }],
                     revert_on_error: false,
-                    respond_with_extra_info: false,
                     admission: None,
                 })
                 .unwrap();
@@ -2790,7 +2805,6 @@ mod tests {
                     alt_invalidation_slot: bank.slot(),
                 }],
                 revert_on_error: false,
-                respond_with_extra_info: false,
                 admission: None,
             })
             .unwrap();
@@ -2856,7 +2870,6 @@ mod tests {
             transactions,
             max_ages: vec![max_age],
             revert_on_error: false,
-            respond_with_extra_info: false,
             admission: None,
         };
         consume_sender.send(work).unwrap();
@@ -2915,7 +2928,6 @@ mod tests {
                 transactions: txs,
                 max_ages: vec![max_age, max_age],
                 revert_on_error: false,
-                respond_with_extra_info: false,
                 admission: None,
             })
             .unwrap();
@@ -2985,7 +2997,6 @@ mod tests {
                 transactions: txs1,
                 max_ages: vec![max_age],
                 revert_on_error: false,
-                respond_with_extra_info: false,
                 admission: None,
             })
             .unwrap();
@@ -2998,7 +3009,6 @@ mod tests {
                 transactions: txs2,
                 max_ages: vec![max_age],
                 revert_on_error: false,
-                respond_with_extra_info: false,
                 admission: None,
             })
             .unwrap();
@@ -3143,7 +3153,6 @@ mod tests {
                     },
                 ],
                 revert_on_error: false,
-                respond_with_extra_info: false,
                 admission: None,
             })
             .unwrap();
@@ -3210,12 +3219,7 @@ mod tests {
         let (mut frame, worker) = setup_test_frame(true);
         frame.activate_bank();
         let tips = frame.tip_processing_dependencies.take().unwrap();
-        assert!(tips.process_tip_programs(
-            &worker.consumer,
-            &frame.bank,
-            &tips.block_builder_fee_info.load(),
-            &mut None,
-        ));
+        assert!(tips.process(&worker.consumer, &frame.bank, &mut None));
         frame.record_receiver.drain().for_each(drop);
         let parent = frame.bank.clone();
         frame.bank = Arc::new(Bank::new_from_parent(
@@ -3340,7 +3344,7 @@ mod tests {
         assert_eq!(config(&bank).block_builder(), tips.cluster_info.id());
         assert_eq!(
             config(&bank).tip_receiver(),
-            tips.tip_manager.get_my_tip_distribution_pda(bank.epoch())
+            tips.tip_manager.tip_distribution_account(bank.epoch()).0
         );
         let records: Vec<_> = frame.record_receiver.drain().collect();
         assert_eq!(records.len(), 1);
@@ -3684,12 +3688,7 @@ mod tests {
         let tips = frame.tip_processing_dependencies.take().unwrap();
         // A funded identity creating this epoch's tip distribution account is not a failure.
         let mut last_error = None;
-        assert!(tips.process_tip_programs(
-            &worker.consumer,
-            &frame.bank,
-            &tips.block_builder_fee_info.load(),
-            &mut last_error,
-        ));
+        assert!(tips.process(&worker.consumer, &frame.bank, &mut last_error));
         assert_eq!(last_error, None);
         frame.record_receiver.drain().for_each(drop);
         // Earlier success must not mask metadata or account changes on this same Bank.
@@ -3725,7 +3724,7 @@ mod tests {
                 .set_limits(CostTrackerLimits::new(u64::MAX, cost, u64::MAX)),
             "underfunded" | "rotated" => {
                 // A new blockhash lets this epoch's tip distribution account be created again.
-                let tda = tips.tip_manager.get_my_tip_distribution_pda(bank.epoch());
+                let tda = tips.tip_manager.tip_distribution_account(bank.epoch()).0;
                 bank.store_account(&tda, &AccountSharedData::default());
                 bank.register_unique_recent_blockhash_for_test();
                 if failure == "rotated" {
@@ -3742,12 +3741,7 @@ mod tests {
             _ => {}
         }
         let payer_balance = bank.get_balance(&tips.cluster_info.id());
-        assert!(!tips.process_tip_programs(
-            &worker.consumer,
-            bank,
-            &tips.block_builder_fee_info.load(),
-            &mut last_error,
-        ));
+        assert!(!tips.process(&worker.consumer, bank, &mut last_error));
         assert_eq!(last_error, error.map(|error| (bank.slot(), error)));
         if failure != "construction" {
             assert_eq!(bank.get_account(&config_key).unwrap(), original);
@@ -3773,19 +3767,9 @@ mod tests {
                 block_builder: tips.cluster_info.id(),
                 block_builder_commission: 0,
             }));
-        assert!(tips.process_tip_programs(
-            &worker.consumer,
-            bank,
-            &tips.block_builder_fee_info.load(),
-            &mut last_error,
-        ));
+        assert!(tips.process(&worker.consumer, bank, &mut last_error));
         assert_eq!(frame.record_receiver.drain().count(), 1);
-        assert!(tips.process_tip_programs(
-            &worker.consumer,
-            bank,
-            &tips.block_builder_fee_info.load(),
-            &mut last_error,
-        ));
+        assert!(tips.process(&worker.consumer, bank, &mut last_error));
         assert!(frame.record_receiver.try_recv().is_err());
     }
 
@@ -3795,12 +3779,7 @@ mod tests {
         frame.genesis_config.rent = Rent::free();
         let bank = Arc::new(Bank::new_for_tests(&frame.genesis_config));
         let tips = frame.tip_processing_dependencies.take().unwrap();
-        assert!(tips.process_tip_programs(
-            &worker.consumer,
-            &bank,
-            &tips.block_builder_fee_info.load(),
-            &mut None,
-        ));
+        assert!(tips.process(&worker.consumer, &bank, &mut None));
         assert_eq!(block_costs(&bank), (0, 0));
         assert!(frame.record_receiver.try_recv().is_err());
     }

@@ -9,10 +9,7 @@ use {
         tip_manager::{TipManager, TipManagerError},
     },
     arc_swap::ArcSwap,
-    jito_protos::proto::{
-        bam_api::{SchedulerMessage, SchedulerMessageV0, scheduler_message::VersionedMsg},
-        bam_types,
-    },
+    jito_protos::proto::bam_types,
     smallvec::SmallVec,
     solana_clock::Slot,
     solana_gossip::cluster_info::ClusterInfo,
@@ -159,19 +156,10 @@ impl TipProcessingDependencies {
             };
             fail(error.into())
         };
+        let tip_manager = &self.tip_manager;
         // Crank construction reads the accounts created by initialization; keep it lazy.
-        process(
-            self.tip_manager
-                .get_initialize_tip_programs_bundle(bank, &keypair),
-        ) && process(
-            self.tip_manager
-                .get_tip_programs_crank_bundle(bank, &keypair, builder),
-        )
-    }
-}
-
-pub fn v0_to_versioned_proto(v0: SchedulerMessageV0) -> SchedulerMessage {
-    SchedulerMessage {
-        versioned_msg: Some(VersionedMsg::V0(v0)),
+        process(Ok(
+            tip_manager.get_initialize_tip_programs_bundle(bank, &keypair)
+        )) && process(tip_manager.get_tip_programs_crank_bundle(bank, &keypair, builder))
     }
 }

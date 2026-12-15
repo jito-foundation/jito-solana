@@ -5,7 +5,7 @@ use {
         broadcast_utils::{self, BroadcastItem, ReceiveResults},
         *,
     },
-    crate::{ShredReceiverAddresses, cluster_nodes::ClusterNodesCache},
+    crate::cluster_nodes::ClusterNodesCache,
     agave_votor::event::VotorEventSender,
     agave_votor_messages::consensus_message::{Block, BlockId},
     solana_cost_model::shred_limit::{
@@ -21,7 +21,7 @@ use {
     solana_runtime::bank::{Bank, BankId},
     solana_sha256_hasher::hashv,
     solana_time_utils::AtomicInterval,
-    std::{collections::VecDeque, net::SocketAddr, sync::RwLock},
+    std::{collections::VecDeque, sync::RwLock},
 };
 
 // Expect blacklist events to be extremely rare, so we can tightly bound the
@@ -337,10 +337,7 @@ impl StandardBroadcastRun {
             cluster_info,
             BroadcastSocket::Udp(sock),
             bank_forks,
-            &ArcSwap::default(),
-            &ArcSwap::default(),
-            &ArcSwap::default(),
-            &ArcSwap::default(),
+            &ShredReceivers::default(),
             &shred_receiver_socket,
         );
         let _ = self.record(&brecv, blockstore, &mut pinnable_slice, &mut write_batch);
@@ -363,14 +360,14 @@ impl StandardBroadcastRun {
             bank,
             last_tick_height,
         } = receive_results;
-        let slot = bank.slot();
-        if self.is_broadcast_blacklisted(slot) {
-            return Ok(());
-        }
         let component = match item {
             BroadcastItem::SlotStart => None,
             BroadcastItem::Component(component) => Some(component),
         };
+
+        if self.is_broadcast_blacklisted(bank.slot()) {
+            return Ok(());
+        }
 
         if self.is_broadcast_blacklisted(bank.parent_slot()) {
             self.blacklist_broadcast_slot(bank.slot());
@@ -684,17 +681,13 @@ impl StandardBroadcastRun {
         )
     }
 
-    #[allow(clippy::too_many_arguments)]
     pub(super) fn transmit(
         &mut self,
         receiver: &TransmitReceiver,
         cluster_info: &ClusterInfo,
         sock: BroadcastSocket,
         bank_forks: &RwLock<BankForks>,
-        shredstream_receiver_address: &ArcSwap<Option<SocketAddr>>,
-        shred_receiver_addresses: &ArcSwap<ShredReceiverAddresses>,
-        bam_shred_receiver_addresses: &ArcSwap<ShredReceiverAddresses>,
-        multicast_receiver_address: &ArcSwap<Option<SocketAddr>>,
+        shred_receivers: &ShredReceivers,
         shred_receiver_socket: &UdpSocket,
     ) -> Result<()> {
         let (shreds, batch_info) = receiver.recv()?;
@@ -705,10 +698,10 @@ impl StandardBroadcastRun {
             shreds,
             batch_info,
             bank_forks,
-            &shredstream_receiver_address.load(),
-            &shred_receiver_addresses.load(),
-            &bam_shred_receiver_addresses.load(),
-            &multicast_receiver_address.load(),
+            &shred_receivers.shredstream.load(),
+            &shred_receivers.configured.load(),
+            &shred_receivers.bam.load(),
+            &shred_receivers.multicast.load(),
         )
     }
 

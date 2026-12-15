@@ -7,6 +7,7 @@ use {
     rand::{Rng, rng, seq::SliceRandom},
     reqwest::Url,
     serde::{Deserialize, Deserializer},
+    solana_cluster_type::ClusterType,
     solana_metrics::{datapoint_info, datapoint_warn},
     std::{
         net::{IpAddr, SocketAddr},
@@ -86,6 +87,31 @@ struct RankedNode {
 
 pub fn is_registry_url(url: &Url) -> bool {
     url.path() != "/"
+}
+
+fn default_registry_url(cluster: ClusterType) -> Option<&'static str> {
+    match cluster {
+        ClusterType::MainnetBeta => Some("https://mainnet.registry.bam.jito.wtf/v1/nodes"),
+        ClusterType::Testnet => Some("https://testnet.registry.bam.jito.wtf/v1/nodes"),
+        ClusterType::Devnet | ClusterType::Development => None,
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct BamUrl {
+    pub url: String,
+    /// Connect to `url` itself instead of the cluster's registry.
+    pub direct: bool,
+}
+
+impl BamUrl {
+    /// A node URL resolves to the cluster's registry unless `direct` is set.
+    pub fn resolve(&self, cluster: ClusterType) -> &str {
+        if self.direct || Url::parse(&self.url).is_ok_and(|url| is_registry_url(&url)) {
+            return &self.url;
+        }
+        default_registry_url(cluster).unwrap_or(&self.url)
+    }
 }
 
 struct RegistryFollower {
@@ -219,20 +245,19 @@ impl BamDiscovery {
         configured_url: &Option<String>,
         bam_enabled: Arc<AtomicU8>,
         on_leader_schedule: impl Fn() -> bool + Send + 'static,
-        runtime: impl FnOnce() -> runtime::Handle,
+        runtime: &runtime::Handle,
     ) -> Option<Self> {
         let registry_url = Self::registry_url(configured_url)?;
         info!("BAM discovery following registry {registry_url}");
+        // Building the HTTP client loads the native root store; keep that off the runtime.
+        let mut follower = RegistryFollower::new(registry_url)?;
 
         let selected_url = Arc::new(ArcSwap::from_pointee(None));
         let selection_lock = Arc::new(Mutex::new(()));
-        let task = runtime().spawn({
+        let task = runtime.spawn({
             let selected_url = selected_url.clone();
             let selection_lock = selection_lock.clone();
             async move {
-                let Some(mut follower) = RegistryFollower::new(registry_url) else {
-                    return;
-                };
                 loop {
                     // Fetching and probing can take seconds, so check the schedule again after.
                     follower.refresh(&bam_enabled, on_leader_schedule()).await;
@@ -486,7 +511,15 @@ impl BamDiscovery {
     // Reuse one channel so the RTT samples exclude the TLS handshake.
     async fn probe(node: &ServedNode) -> Option<RankedNode> {
         let url = node.url();
-        let endpoint = endpoint_from_url(&url).ok()?.timeout(PROBE_REQUEST_TIMEOUT);
+        // A TLS endpoint reads the native root store; keep that off the BAM runtime's workers.
+        let endpoint = tokio::task::spawn_blocking({
+            let url = url.clone();
+            move || endpoint_from_url(&url)
+        })
+        .await
+        .ok()?
+        .ok()?
+        .timeout(PROBE_REQUEST_TIMEOUT);
         let channel = timeout(PROBE_CONNECT_TIMEOUT, endpoint.connect())
             .await
             .ok()?
@@ -523,19 +556,6 @@ mod tests {
     const GOLDEN_NODE: &str = r#"{"ip":"203.0.113.1","grpc_port":50056,"region":"fra"}"#;
 
     #[test]
-    fn test_deserialize_golden_node() {
-        let node: ServedNode = serde_json::from_str(GOLDEN_NODE).unwrap();
-        assert_eq!(
-            node,
-            ServedNode {
-                ip: "203.0.113.1".parse().unwrap(),
-                grpc_port: 50056,
-                region: "fra".to_string(),
-            },
-        );
-    }
-
-    #[test]
     fn test_deserialize_ignores_unknown_fields() {
         let json = r#"{"ip":"203.0.113.1","grpc_port":50056,"region":"fra","added_later":true}"#;
         let node: ServedNode = serde_json::from_str(json).unwrap();
@@ -550,7 +570,7 @@ mod tests {
             served.generated_at,
             Some("2026-09-09T12:34:56Z".parse::<DateTime<Utc>>().unwrap()),
         );
-        assert_eq!(served.nodes.len(), 1);
+        assert_eq!(served.nodes, [served_node("203.0.113.1")]);
     }
 
     #[test_case(r#""generated_at":"not-a-timestamp","# ; "malformed")]
@@ -581,16 +601,6 @@ mod tests {
     }
 
     #[test]
-    fn test_unique_nodes_ignores_order() {
-        let a = served_node("203.0.113.1");
-        let b = served_node("203.0.113.2");
-        assert_eq!(
-            BamDiscovery::unique_nodes(vec![b.clone(), a.clone()]),
-            BamDiscovery::unique_nodes(vec![a, b])
-        );
-    }
-
-    #[test]
     fn test_unique_nodes_drops_duplicate_endpoints() {
         let a = served_node("203.0.113.1");
         let b = served_node("203.0.113.2");
@@ -600,7 +610,11 @@ mod tests {
         };
         assert_eq!(
             BamDiscovery::unique_nodes(vec![a.clone(), b.clone(), relabeled_a, a.clone()]),
-            vec![a, b]
+            vec![a.clone(), b.clone()]
+        );
+        assert_eq!(
+            BamDiscovery::unique_nodes(vec![b.clone(), a.clone()]),
+            BamDiscovery::unique_nodes(vec![a, b])
         );
     }
 
@@ -686,25 +700,37 @@ mod tests {
         assert_eq!(is_registry_url(&Url::parse(url).unwrap()), expected);
     }
 
+    const REGIONAL_NODE: &str = "http://ams.mainnet.bam.jito.wtf:50055";
+
+    #[test_case(REGIONAL_NODE, false, ClusterType::MainnetBeta, "https://mainnet.registry.bam.jito.wtf/v1/nodes" ; "mainnet node becomes the registry")]
+    #[test_case(REGIONAL_NODE, false, ClusterType::Testnet, "https://testnet.registry.bam.jito.wtf/v1/nodes" ; "testnet node becomes the registry")]
+    #[test_case(REGIONAL_NODE, true, ClusterType::MainnetBeta, REGIONAL_NODE ; "direct keeps the node")]
+    #[test_case("https://dev.testnet.registry.bam.jito.wtf/v1/nodes", false, ClusterType::Testnet, "https://dev.testnet.registry.bam.jito.wtf/v1/nodes" ; "given registry is kept")]
+    #[test_case(REGIONAL_NODE, false, ClusterType::Devnet, REGIONAL_NODE ; "devnet has no registry")]
+    #[test_case(REGIONAL_NODE, false, ClusterType::Development, REGIONAL_NODE ; "development has no registry")]
+    fn test_resolve(url: &str, direct: bool, cluster: ClusterType, expected: &str) {
+        let configured = BamUrl {
+            url: url.to_string(),
+            direct,
+        };
+        assert_eq!(configured.resolve(cluster), expected);
+    }
+
     #[test_case(Some("https://203.0.113.1:50056"), false ; "direct node")]
     #[test_case(None, false ; "no url")]
     #[test_case(Some("not a url"), false ; "unparseable url")]
     #[test_case(Some("http://127.0.0.1:1/nodes"), true ; "registry")]
     fn test_discovery_only_runs_for_a_registry(configured: Option<&str>, runs: bool) {
         let runtime = runtime::Runtime::new().unwrap();
-        let mut runtime_requested = false;
         let discovery = BamDiscovery::new(
             &configured.map(str::to_owned),
             Arc::new(AtomicU8::new(BamConnectionState::Disconnected as u8)),
             || true,
-            || {
-                runtime_requested = true;
-                runtime.handle().clone()
-            },
+            runtime.handle(),
         );
 
         assert_eq!(discovery.is_some(), runs);
-        assert_eq!(runtime_requested, runs);
+        assert_eq!(runtime.metrics().num_alive_tasks() > 0, runs);
     }
 
     #[test]
@@ -714,7 +740,7 @@ mod tests {
             &Some("http://127.0.0.1:1/nodes".to_string()),
             Arc::new(AtomicU8::new(BamConnectionState::Disconnected as u8)),
             || true,
-            || runtime.handle().clone(),
+            runtime.handle(),
         )
         .unwrap();
         let selected_url = discovery.selected_url.clone();
@@ -794,44 +820,22 @@ mod tests {
     const SECOND: &str = "https://203.0.113.2:50056";
 
     #[test]
-    fn test_unscheduled_validator_waits_for_the_best_node() {
+    fn test_selection_follows_the_leader_schedule() {
         let mut follower = ranked_follower(&["203.0.113.1", "203.0.113.2", "203.0.113.3"]);
         let bam_url = ArcSwap::from_pointee(None);
+        let mut select =
+            |scheduled| select_after_failed_connect(&mut follower, &bam_url, scheduled);
 
+        // An unscheduled validator publishes nothing and stays on the best node.
         for _ in 0..5 {
-            assert_eq!(
-                select_after_failed_connect(&mut follower, &bam_url, false),
-                None
-            );
+            assert_eq!(select(false), None);
         }
-        assert_eq!(
-            select_after_failed_connect(&mut follower, &bam_url, true).as_deref(),
-            Some(BEST)
-        );
-        assert_eq!(
-            select_after_failed_connect(&mut follower, &bam_url, true).as_deref(),
-            Some(SECOND)
-        );
-    }
+        assert_eq!(select(true).as_deref(), Some(BEST));
+        assert_eq!(select(true).as_deref(), Some(SECOND));
 
-    #[test]
-    fn test_leaving_the_schedule_drops_the_pick_and_rewinds_to_the_best_node() {
-        let mut follower = ranked_follower(&["203.0.113.1", "203.0.113.2", "203.0.113.3"]);
-        let bam_url = ArcSwap::from_pointee(None);
-        select_after_failed_connect(&mut follower, &bam_url, true);
-        assert_eq!(
-            select_after_failed_connect(&mut follower, &bam_url, true).as_deref(),
-            Some(SECOND)
-        );
-
-        assert_eq!(
-            select_after_failed_connect(&mut follower, &bam_url, false),
-            None
-        );
-        assert_eq!(
-            select_after_failed_connect(&mut follower, &bam_url, true).as_deref(),
-            Some(BEST)
-        );
+        // Leaving the schedule drops the pick and rewinds to the best node.
+        assert_eq!(select(false), None);
+        assert_eq!(select(true).as_deref(), Some(BEST));
     }
 
     #[tokio::test]

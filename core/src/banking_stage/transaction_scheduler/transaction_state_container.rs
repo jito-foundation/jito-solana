@@ -7,7 +7,6 @@ use {
     agave_transaction_view::resolved_transaction_view::ResolvedTransactionView,
     slab::{Slab, VacantEntry},
     smallvec::SmallVec,
-    solana_nohash_hasher::IntMap,
     solana_perf::packet::bytes::Bytes,
     solana_pubkey::{Pubkey, PubkeyHasherBuilder},
     solana_runtime_transaction::{
@@ -15,7 +14,6 @@ use {
     },
     std::{
         collections::{BTreeSet, HashMap, hash_map::Entry},
-        hash::BuildHasherDefault,
         iter::Rev,
         ops::Bound,
     },
@@ -53,9 +51,6 @@ pub(crate) struct TransactionStateContainer<Tx: StaticTransactionWithMeta> {
     next_arrival_order: u64,
     held_transactions: Vec<TransactionPriorityId>,
     nonces_in_use: HashMap<Pubkey, TransactionPriorityId, PubkeyHasherBuilder>,
-    // `BamReceiveAndBuffer::prevalidate_batches` rejects `AtomicTxnBatch`es with
-    // `packets.len() > MAX_PACKETS_PER_BUNDLE` before calling `insert_new_batch`.
-    batch_id_to_transaction_ids: IntMap<usize, SmallVec<[TransactionId; MAX_PACKETS_PER_BUNDLE]>>,
 }
 
 struct BatchInfo {
@@ -64,12 +59,19 @@ struct BatchInfo {
     revert_on_error: bool,
     max_schedule_slot: u64,
     seq_id: u32,
+    transaction_ids: SmallVec<[TransactionId; MAX_PACKETS_PER_BUNDLE]>,
 }
 
 enum BatchIdOrTransactionState<Tx: StaticTransactionWithMeta> {
     Batch(BatchInfo),
     TransactionState(TransactionState<Tx>),
 }
+
+// Batches must not grow the slab entry.
+const _: () = assert!(
+    size_of::<BatchIdOrTransactionState<RuntimeTransactionView>>()
+        <= size_of::<TransactionState<RuntimeTransactionView>>()
+);
 
 pub(crate) trait StateContainer<Tx: StaticTransactionWithMeta> {
     /// Create a new `TransactionStateContainer` with the given capacity.
@@ -186,10 +188,6 @@ impl<Tx: StaticTransactionWithMeta> StateContainer<Tx> for TransactionStateConta
             next_arrival_order: 0,
             held_transactions: Vec::with_capacity(capacity),
             nonces_in_use: HashMap::with_hasher(PubkeyHasherBuilder::default()),
-            batch_id_to_transaction_ids: IntMap::with_capacity_and_hasher(
-                capacity + EXTRA_CAPACITY,
-                BuildHasherDefault::default(),
-            ),
         }
     }
 
@@ -228,8 +226,6 @@ impl<Tx: StaticTransactionWithMeta> StateContainer<Tx> for TransactionStateConta
         }
     }
 
-    // BamReceiveAndBuffer::prevalidate_batches drops `AtomicTxnBatch`es with >
-    // MAX_PACKETS_PER_BUNDLE packets.
     fn get_batch(
         &self,
         id: TransactionId,
@@ -245,7 +241,7 @@ impl<Tx: StaticTransactionWithMeta> StateContainer<Tx> for TransactionStateConta
             return None;
         };
         Some((
-            self.batch_id_to_transaction_ids.get(&id)?,
+            &batch_info.transaction_ids,
             batch_info.revert_on_error,
             batch_info.max_schedule_slot,
             batch_info.seq_id,
@@ -384,17 +380,7 @@ impl<Tx: StaticTransactionWithMeta> TransactionStateContainer<Tx> {
 
         let arrival_order = self.next_arrival_order;
         self.next_arrival_order = self.next_arrival_order.wrapping_add(1);
-        let entry = self.get_vacant_map_entry();
-        let batch_id = entry.key();
-        entry.insert(BatchIdOrTransactionState::Batch(BatchInfo {
-            priority,
-            arrival_order,
-            revert_on_error,
-            max_schedule_slot,
-            seq_id,
-        }));
-
-        let transaction_ids: SmallVec<[TransactionId; MAX_PACKETS_PER_BUNDLE]> = txns_max_age
+        let transaction_ids = txns_max_age
             .into_iter()
             .map(|(txn, max_age)| {
                 let entry = self.get_vacant_map_entry();
@@ -405,9 +391,16 @@ impl<Tx: StaticTransactionWithMeta> TransactionStateContainer<Tx> {
                 transaction_id
             })
             .collect();
-
-        self.batch_id_to_transaction_ids
-            .insert(batch_id, transaction_ids);
+        let entry = self.get_vacant_map_entry();
+        let batch_id = entry.key();
+        entry.insert(BatchIdOrTransactionState::Batch(BatchInfo {
+            priority,
+            arrival_order,
+            revert_on_error,
+            max_schedule_slot,
+            seq_id,
+            transaction_ids,
+        }));
 
         self.priority_queue.insert(TransactionPriorityId::new(
             priority,
@@ -457,11 +450,9 @@ impl<Tx: StaticTransactionWithMeta> TransactionStateContainer<Tx> {
             BatchIdOrTransactionState::Batch(batch_info) => {
                 let priority_id =
                     TransactionPriorityId::new(batch_info.priority, batch_info.arrival_order, id);
-                if let Some(batch) = self.batch_id_to_transaction_ids.remove(&id) {
-                    for transaction_id in batch {
-                        if self.id_to_transaction_state.contains(transaction_id) {
-                            self.remove_state(transaction_id);
-                        }
+                for transaction_id in batch_info.transaction_ids {
+                    if self.id_to_transaction_state.contains(transaction_id) {
+                        self.remove_state(transaction_id);
                     }
                 }
                 priority_id
@@ -781,7 +772,6 @@ mod tests {
         assert!(batch_id.is_some());
         assert_eq!(container.priority_queue.len(), 1);
         assert_eq!(container.id_to_transaction_state.len(), 6);
-        assert_eq!(container.batch_id_to_transaction_ids.len(), 1);
 
         // Get the batch id and revert_on_error flag.
         let batch_id = batch_id.unwrap();
@@ -796,7 +786,6 @@ mod tests {
         container.remove_by_id(batch_id.id);
         assert_eq!(container.priority_queue.len(), 0);
         assert_eq!(container.id_to_transaction_state.len(), 0);
-        assert!(container.batch_id_to_transaction_ids.is_empty());
     }
 
     fn insert_dummy_batch_entries<Tx: StaticTransactionWithMeta>(
@@ -805,17 +794,14 @@ mod tests {
     ) {
         while container.id_to_transaction_state.len() < target_len {
             let entry = container.get_vacant_map_entry();
-            let batch_id = entry.key();
             entry.insert(BatchIdOrTransactionState::Batch(BatchInfo {
                 priority: 0,
                 arrival_order: 0,
                 revert_on_error: false,
                 max_schedule_slot: 0,
                 seq_id: 0,
+                transaction_ids: SmallVec::new(),
             }));
-            container
-                .batch_id_to_transaction_ids
-                .insert(batch_id, SmallVec::new());
         }
     }
 
@@ -826,7 +812,6 @@ mod tests {
         let map_capacity = container.id_to_transaction_state.capacity();
         let target_len = map_capacity - free_entries;
         insert_dummy_batch_entries(&mut container, target_len);
-        let initial_batch_map_len = container.batch_id_to_transaction_ids.len();
 
         let (transaction, max_age, _, _) = test_transaction(10);
         let mut txns_max_age = SmallVec::new();
@@ -837,10 +822,6 @@ mod tests {
         assert_eq!(
             container.id_to_transaction_state.len(),
             if fits { map_capacity } else { target_len }
-        );
-        assert_eq!(
-            container.batch_id_to_transaction_ids.len(),
-            initial_batch_map_len + usize::from(fits)
         );
         assert_eq!(container.priority_queue.is_empty(), !fits);
     }
