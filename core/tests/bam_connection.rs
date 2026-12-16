@@ -522,6 +522,7 @@ mod bam_manager_tests {
         solana_core::{
             admin_rpc_post_init::{KeyUpdaterType, KeyUpdaters},
             bam_dependencies::{BamConnectionState, BamDependencies},
+            bam_discovery::BamUrl,
             bam_manager::BamManager,
             proxy::block_engine_stage::BlockBuilderFeeInfo,
         },
@@ -622,7 +623,7 @@ mod bam_manager_tests {
 
     struct TestManager {
         exit: Arc<AtomicBool>,
-        bam_url: Arc<ArcSwap<Option<String>>>,
+        bam_url: Arc<ArcSwap<Option<BamUrl>>>,
         bam_enabled: Arc<AtomicU8>,
         cluster_info: Arc<ClusterInfo>,
         identity_notifiers: Arc<RwLock<KeyUpdaters>>,
@@ -640,7 +641,10 @@ mod bam_manager_tests {
                 create_test_bam_dependencies(cluster_info.clone(), &bank_forks);
             let bam_enabled = dependencies.bam_enabled.clone();
             let block_builder_fee_info = dependencies.block_builder_fee_info.clone();
-            let bam_url = Arc::new(ArcSwap::from_pointee(Some(format!("http://{server_addr}"))));
+            let bam_url = Arc::new(ArcSwap::from_pointee(Some(BamUrl {
+                url: format!("http://{server_addr}"),
+                direct: true,
+            })));
             let identity_notifiers = Arc::new(RwLock::new(KeyUpdaters::default()));
             let manager = BamManager::new(
                 exit.clone(),
@@ -700,9 +704,10 @@ mod bam_manager_tests {
 
         wait_for_bam_connection(&manager.bam_enabled).await;
 
-        manager
-            .bam_url
-            .store(Arc::new(Some(format!("http://{}", server2.addr))));
+        manager.bam_url.store(Arc::new(Some(BamUrl {
+            url: format!("http://{}", server2.addr),
+            direct: true,
+        })));
 
         assert!(
             wait_for(Duration::from_secs(15), || {

@@ -1,7 +1,8 @@
 use {
     crate::admin_rpc_service,
     clap::{App, Arg, ArgMatches, SubCommand},
-    solana_core::bam_discovery::is_registry_url,
+    jsonrpc_core_client::TypedClient,
+    solana_core::bam_discovery::{BamUrl, is_registry_url},
     std::path::Path,
     thiserror::Error,
     tonic::transport::Endpoint,
@@ -10,6 +11,8 @@ use {
 
 #[derive(Error, Debug, PartialEq)]
 pub enum BamUrlError {
+    #[error("--bam-direct needs a non-empty --bam-url")]
+    EmptyDirect,
     #[error("BAM Invalid URL format: {url}: {source}")]
     InvalidUrlFormat { url: String, source: ParseError },
     #[error("BAM URL unsupported scheme '{scheme}', only http and https are allowed")]
@@ -94,27 +97,67 @@ pub fn argument() -> Arg<'static, 'static> {
         .min_values(0)
         .max_values(1)
         .help(
-            "URL of a BAM Node, or of a BAM Registry node list to pick one by discovery; leave \
-             empty to disable BAM.",
+            "URL of a BAM Node, or of a BAM Registry node list to pick one by discovery. On \
+             mainnet and testnet a node URL is replaced by the cluster's registry unless \
+             --bam-direct is set. Leave empty to disable BAM.",
         )
         .takes_value(true)
+}
+
+pub fn direct_argument() -> Arg<'static, 'static> {
+    Arg::with_name("bam_direct")
+        .long("bam-direct")
+        .requires("bam_url")
+        .help(
+            "Connect to the node at --bam-url instead of the cluster's BAM registry. Requires a \
+             non-empty --bam-url. Has no effect on registry URLs.",
+        )
+}
+
+pub(crate) fn parse_bam_config(
+    url: Option<&str>,
+    direct: bool,
+) -> Result<Option<BamUrl>, BamUrlError> {
+    match parse_bam_url(url)? {
+        Some(url) => Ok(Some(BamUrl { url, direct })),
+        None if direct => Err(BamUrlError::EmptyDirect),
+        None => Ok(None),
+    }
+}
+
+pub fn bam_url(matches: &ArgMatches) -> Result<Option<BamUrl>, BamUrlError> {
+    parse_bam_config(
+        matches.value_of("bam_url"),
+        matches.is_present("bam_direct"),
+    )
 }
 
 pub fn command<'a>() -> App<'a, 'a> {
     SubCommand::with_name("set-bam-config")
         .about("Set configuration for connection to a BAM node")
         .arg(argument())
+        .arg(direct_argument())
 }
 
 pub fn execute(subcommand_matches: &ArgMatches, ledger_path: &Path) -> crate::commands::Result<()> {
     if !subcommand_matches.is_present("bam_url") {
         return Ok(());
     }
-    let bam_url = parse_bam_url(subcommand_matches.value_of("bam_url"))
-        .map_err(|e| -> Box<dyn std::error::Error> { Box::new(e) })?;
-    let admin_client = admin_rpc_service::connect(ledger_path);
-    admin_rpc_service::runtime()
-        .block_on(async move { admin_client.await?.set_bam_url(bam_url).await })?;
+    let config = bam_url(subcommand_matches).map_err(Box::<dyn std::error::Error>::from)?;
+    let () = admin_rpc_service::runtime().block_on(async {
+        let client = admin_rpc_service::connect_as::<TypedClient>(ledger_path).await?;
+        // Older validators reject a second argument, even false or null.
+        match config {
+            Some(BamUrl { url, direct: true }) => {
+                client.call_method("setBamUrl", "()", (url, true)).await
+            }
+            other => {
+                client
+                    .call_method("setBamUrl", "()", (other.map(|bam| bam.url),))
+                    .await
+            }
+        }
+    })?;
     Ok(())
 }
 
@@ -126,6 +169,28 @@ mod tests {
         let app = clap::App::new("test-app").arg(argument());
         let args = bam_url.map_or(vec!["test-app"], |url| vec!["test-app", "--bam-url", url]);
         app.get_matches_from(args)
+    }
+
+    #[test_case(&["--bam-url", "ams.mainnet.bam.jito.wtf"], Some(false) ; "registry by default")]
+    #[test_case(&["--bam-url", "ams.mainnet.bam.jito.wtf", "--bam-direct"], Some(true) ; "direct when asked")]
+    #[test_case(&["--bam-url", ""], None ; "empty disables BAM")]
+    fn test_bam_url_direct(args: &[&str], direct: Option<bool>) {
+        let app = clap::App::new("test-app")
+            .arg(argument())
+            .arg(direct_argument());
+        let matches = app.get_matches_from([&["test-app"], args].concat());
+        assert_eq!(
+            bam_url(&matches).unwrap().map(|bam_url| bam_url.direct),
+            direct
+        );
+    }
+
+    #[test_case(&["--bam-url", "--bam-direct"] ; "missing value")]
+    #[test_case(&["--bam-url", "", "--bam-direct"] ; "empty value")]
+    #[test_case(&["--bam-url", "  ", "--bam-direct"] ; "whitespace")]
+    fn test_bam_direct_requires_nonempty_url(args: &[&str]) {
+        let matches = command().get_matches_from([&["set-bam-config"], args].concat());
+        assert!(bam_url(&matches).is_err());
     }
 
     // HTTP URLs

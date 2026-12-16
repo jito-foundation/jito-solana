@@ -505,8 +505,8 @@ pub fn execute(
         trust_packets: matches.is_present("trust_block_engine_packets"),
     }));
 
-    let bam_url = Arc::new(ArcSwap::from_pointee(crate::commands::bam::parse_bam_url(
-        matches.value_of("bam_url"),
+    let bam_url = Arc::new(ArcSwap::from_pointee(crate::commands::bam::bam_url(
+        matches,
     )?));
 
     // Defaults are set in cli definition, safe to use unwrap() here
