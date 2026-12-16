@@ -7,7 +7,7 @@ use {
     arc_swap::ArcSwap,
     crossbeam_channel::Sender,
     jsonrpc_core::{BoxFuture, Error, ErrorCode, MetaIoHandler, Metadata, Result},
-    jsonrpc_core_client::{RpcError, transports::ipc},
+    jsonrpc_core_client::{RpcChannel, RpcError, transports::ipc},
     jsonrpc_derive::rpc,
     jsonrpc_ipc_server::{
         RequestContext, ServerBuilder, tokio::sync::oneshot::channel as oneshot_channel,
@@ -17,6 +17,7 @@ use {
     solana_clock::{Epoch, Slot},
     solana_core::{
         admin_rpc_post_init::AdminRpcRequestMetadataPostInit,
+        bam_discovery::BamUrl,
         banking_stage::{
             BankingControlMsg, BankingStage,
             transaction_scheduler::scheduler_controller::SchedulerConfig,
@@ -72,7 +73,7 @@ pub struct AdminRpcRequestMetadata {
     pub post_init: Arc<RwLock<Option<AdminRpcRequestMetadataPostInit>>>,
     pub rpc_to_plugin_manager_sender: Option<Sender<GeyserPluginManagerRequest>>,
     pub enable_scheduler_bindings: bool,
-    pub bam_url: Arc<ArcSwap<Option<String>>>,
+    pub bam_url: Arc<ArcSwap<Option<BamUrl>>>,
 }
 
 impl Metadata for AdminRpcRequestMetadata {}
@@ -341,7 +342,12 @@ pub trait AdminRpc {
     ) -> Result<()>;
 
     #[rpc(meta, name = "setBamUrl")]
-    fn set_bam_url(&self, meta: Self::Metadata, bam_url: Option<String>) -> Result<()>;
+    fn set_bam_url(
+        &self,
+        meta: Self::Metadata,
+        bam_url: Option<String>,
+        direct: Option<bool>,
+    ) -> Result<()>;
 
     #[rpc(meta, name = "setRelayerConfig")]
     fn set_relayer_config(
@@ -678,7 +684,12 @@ impl AdminRpc for AdminRpcImpl {
         })
     }
 
-    fn set_bam_url(&self, meta: Self::Metadata, bam_url: Option<String>) -> Result<()> {
+    fn set_bam_url(
+        &self,
+        meta: Self::Metadata,
+        bam_url: Option<String>,
+        direct: Option<bool>,
+    ) -> Result<()> {
         // Reject a conflicting URL before parsing it.
         if meta.enable_scheduler_bindings
             && bam_url.as_deref().is_some_and(|url| !url.trim().is_empty())
@@ -687,8 +698,9 @@ impl AdminRpc for AdminRpcImpl {
                 "BAM conflicts with external scheduler bindings",
             ));
         }
-        let bam_url = crate::commands::bam::parse_bam_url(bam_url.as_deref())
-            .map_err(|err| Error::invalid_params(err.to_string()))?;
+        let bam_url =
+            crate::commands::bam::parse_bam_config(bam_url.as_deref(), direct.unwrap_or_default())
+                .map_err(|err| Error::invalid_params(err.to_string()))?;
         meta.bam_url.store(Arc::new(bam_url));
         Ok(())
     }
@@ -1282,6 +1294,12 @@ fn admin_rpc_path(ledger_path: &Path) -> PathBuf {
 
 // Connect to the Admin RPC interface
 pub async fn connect(ledger_path: &Path) -> std::result::Result<gen_client::Client, RpcError> {
+    connect_as(ledger_path).await
+}
+
+pub(crate) async fn connect_as<C: From<RpcChannel>>(
+    ledger_path: &Path,
+) -> std::result::Result<C, RpcError> {
     let admin_rpc_path = admin_rpc_path(ledger_path);
     if !admin_rpc_path.exists() {
         Err(RpcError::Client(format!(
@@ -1289,7 +1307,7 @@ pub async fn connect(ledger_path: &Path) -> std::result::Result<gen_client::Clie
             admin_rpc_path.display()
         )))
     } else {
-        ipc::connect::<_, gen_client::Client>(&format!("{}", admin_rpc_path.display())).await
+        ipc::connect(admin_rpc_path).await
     }
 }
 
@@ -1881,19 +1899,76 @@ mod tests {
         assert_eq!(actual, expected);
     }
 
+    #[test]
+    fn test_set_bam_config_wire_params() {
+        use {crate::commands::bam, serde_json::json};
+
+        let ledger = tempfile::tempdir().unwrap();
+        let (tx, rx) = crossbeam_channel::unbounded();
+        let mut io = jsonrpc_core::IoHandler::default();
+        io.add_sync_method("setBamUrl", move |params| {
+            tx.send(json!(params)).unwrap();
+            Ok(Value::Null)
+        });
+        let server = ServerBuilder::new(io)
+            .start(admin_rpc_path(ledger.path()).to_str().unwrap())
+            .unwrap();
+
+        for (args, expected) in [
+            (&["node"][..], json!(["http://node:50055"])),
+            (&[""], json!([null])),
+            (
+                &["node", "--bam-direct"],
+                json!(["http://node:50055", true]),
+            ),
+        ] {
+            let matches =
+                bam::command().get_matches_from([&["set-bam-config", "--bam-url"], args].concat());
+            bam::execute(&matches, ledger.path()).unwrap();
+            assert_eq!(rx.try_recv().unwrap(), expected);
+        }
+        server.close();
+    }
+
     // This test checks that `setBamUrl` call works as expected when setting and clearing the BAM URL.
     #[test]
     fn test_set_bam_url() {
         let mut test_validator = TestValidatorWithAdminRpc::new();
+        let bam_url = |test_validator: &TestValidatorWithAdminRpc| {
+            test_validator.meta.bam_url.load().as_ref().clone()
+        };
+        let registry_node = Some(BamUrl {
+            url: "http://example.com:8080/bam".to_string(),
+            direct: false,
+        });
 
         let set_initial_bam_url_request = r#"{"jsonrpc":"2.0","id":1,"method":"setBamUrl","params":["http://example.com:8080/bam"]}"#;
         let response = test_validator.handle_request(set_initial_bam_url_request);
 
         assert_rpc_response(response, r#"{"id":1,"jsonrpc":"2.0","result":null}"#);
-        assert_eq!(
-            test_validator.meta.bam_url.load().as_deref(),
-            Some("http://example.com:8080/bam")
+        assert_eq!(bam_url(&test_validator), registry_node);
+
+        let set_direct_bam_url_request =
+            r#"{"jsonrpc":"2.0","id":1,"method":"setBamUrl","params":["http://203.0.113.1",true]}"#;
+        let response = test_validator.handle_request(set_direct_bam_url_request);
+
+        assert_rpc_response(response, r#"{"id":1,"jsonrpc":"2.0","result":null}"#);
+        let pinned_node = Some(BamUrl {
+            url: "http://203.0.113.1:50055".to_string(),
+            direct: true,
+        });
+        assert_eq!(bam_url(&test_validator), pinned_node);
+
+        let response = test_validator.handle_request(
+            r#"{"jsonrpc":"2.0","id":1,"method":"setBamUrl","params":[null,true]}"#,
         );
+        let response: Value = serde_json::from_str(&response.unwrap()).unwrap();
+        assert_eq!(response["error"]["code"], -32602);
+        assert_eq!(bam_url(&test_validator), pinned_node);
+
+        let response = test_validator.handle_request(set_initial_bam_url_request);
+        assert_rpc_response(response, r#"{"id":1,"jsonrpc":"2.0","result":null}"#);
+        assert_eq!(bam_url(&test_validator), registry_node);
 
         let set_bad_string_bam_url_request =
             r#"{"jsonrpc":"2.0","id":1,"method":"setBamUrl","params":["not a url"]}"#;
@@ -1910,10 +1985,7 @@ mod tests {
                 }
             }"#,
         );
-        assert_eq!(
-            test_validator.meta.bam_url.load().as_deref(),
-            Some("http://example.com:8080/bam")
-        );
+        assert_eq!(bam_url(&test_validator), registry_node);
 
         let disable_bam_url_request =
             r#"{"jsonrpc":"2.0","id":1,"method":"setBamUrl","params":[null]}"#;
@@ -1921,11 +1993,11 @@ mod tests {
         let response = test_validator.handle_request(disable_bam_url_request);
 
         assert_rpc_response(response, r#"{"id":1,"jsonrpc":"2.0","result":null}"#);
-        assert_eq!(test_validator.meta.bam_url.load().as_deref(), None);
+        assert_eq!(bam_url(&test_validator), None);
 
         test_validator.meta.enable_scheduler_bindings = true;
         let response = test_validator.handle_request(set_initial_bam_url_request);
         assert!(response.unwrap().contains("\"error\""));
-        assert_eq!(test_validator.meta.bam_url.load().as_deref(), None);
+        assert_eq!(bam_url(&test_validator), None);
     }
 }
