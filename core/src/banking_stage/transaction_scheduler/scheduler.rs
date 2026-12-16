@@ -3,6 +3,7 @@ use {
         scheduler_common::SchedulingCommon, scheduler_error::SchedulerError,
         transaction_state_container::StateContainer,
     },
+    crate::banking_stage::decision_maker::BufferedPacketsDecision,
     solana_clock::Slot,
     solana_runtime_transaction::transaction_with_meta::TransactionWithMeta,
     std::num::Saturating,
@@ -23,11 +24,17 @@ pub(crate) trait Scheduler<Tx: TransactionWithMeta> {
     /// by the consume workers.
     fn has_in_flight_transactions(&self) -> bool;
 
+    /// Takes the counts of work this scheduler dropped itself, as (cleared, cleaned).
+    fn take_dropped_counts(&mut self) -> (usize, usize) {
+        (0, 0)
+    }
+
     /// Receive completed batches of transactions without blocking.
     /// Returns (num_transactions, num_retryable_transactions) on success.
     fn receive_completed(
         &mut self,
         container: &mut impl StateContainer<Tx>,
+        _decision: &BufferedPacketsDecision,
     ) -> Result<(usize, usize), SchedulerError> {
         let mut total_num_transactions = Saturating::<usize>(0);
         let mut total_num_retryable = Saturating::<usize>(0);

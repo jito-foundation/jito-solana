@@ -74,7 +74,7 @@ pub(crate) fn set_root(
             .dependency_tracker
             .as_ref()
             .map(|s| s.get_current_declared_work());
-        if let Err(chanel_name) = nonblocking_send(
+        if let Err(chanel_name) = nonblocking_broadcast(
             my_pubkey,
             &config.sender,
             (
@@ -166,7 +166,7 @@ pub fn check_and_handle_new_root<CB>(
             .dependency_tracker
             .as_ref()
             .map(|s| s.get_current_declared_work());
-        if let Err(channel_name) = nonblocking_send(
+        if let Err(channel_name) = nonblocking_broadcast(
             my_pubkey,
             &sender.sender,
             (BankNotification::NewRootBank(root_bank), dependency_work),
@@ -179,7 +179,7 @@ pub fn check_and_handle_new_root<CB>(
                 .dependency_tracker
                 .as_ref()
                 .map(|s| s.get_current_declared_work());
-            if let Err(channel_name) = nonblocking_send(
+            if let Err(channel_name) = nonblocking_broadcast(
                 my_pubkey,
                 &sender.sender,
                 (
@@ -271,4 +271,15 @@ pub fn set_bank_forks_root<CB>(
     }
     let r_bank_forks = bank_forks.read().unwrap();
     callback(&r_bank_forks);
+}
+
+/// `nonblocking_send` for the bank-notification broadcaster, whose unbounded
+/// channels fail only on disconnect.
+fn nonblocking_broadcast(
+    _my_pubkey: &Pubkey,
+    sender: &solana_rpc::optimistically_confirmed_bank_tracker::BankNotificationBroadcaster,
+    msg: solana_rpc::optimistically_confirmed_bank_tracker::BankNotificationWithDependencyWork,
+    channel_name: &'static str,
+) -> Result<(), &'static str> {
+    sender.send(msg).map_err(|_| channel_name)
 }

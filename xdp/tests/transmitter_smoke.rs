@@ -415,6 +415,10 @@ fn transmitter_resolves_neighbors() {
     // both veth endpoints are local, configure the peer to accept ARP from a local source address.
     fs::write("/proc/sys/net/ipv4/conf/axdp1/accept_local", "1")
         .expect("enable accept_local on veth peer");
+    // strict reverse path filtering still drops that ARP, and some hosts (GKE) create interfaces
+    // with rp_filter=1. The kernel uses the max of this and conf/all, so loose (2) always wins.
+    fs::write("/proc/sys/net/ipv4/conf/axdp1/rp_filter", "2")
+        .expect("set loose rp_filter on veth peer");
 
     let neighbor_intervals = NeighborIntervals {
         use_interval: Duration::from_millis(100),
