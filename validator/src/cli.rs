@@ -76,7 +76,14 @@ pub fn app<'a>(version: &'a str, default_args: &'a DefaultArgs) -> App<'a, 'a> {
         .subcommand(commands::wait_for_restart_window::command())
         .subcommand(commands::set_public_address::command())
         .subcommand(commands::manage_block_production::command(default_args))
-        .subcommand(commands::blockstore::command());
+        .subcommand(commands::blockstore::command())
+        // bam subcommands
+        .subcommand(commands::bam::command())
+        // jito subcommands
+        .subcommand(commands::block_engine::command())
+        .subcommand(commands::relayer::command())
+        .subcommand(commands::shred::shred_receiver_command())
+        .subcommand(commands::shred::shred_retransmit_receiver_command());
 
     commands::run::add_args(app, default_args)
         .args(&thread_args(&default_args.thread_args))
@@ -252,6 +259,7 @@ fn deprecated_arguments() -> Vec<DeprecatedArg> {
                         --tpu-max-connections-per-staked-peer, but will be removed in a future \
                         release. Set both of those instead.",
     );
+    add_arg!(Arg::with_name("trust_relayer_packets").long("trust-relayer-packets"));
     add_arg!(
         // deprecated in v4.5.0
         Arg::with_name("vote_use_quic")
@@ -956,6 +964,8 @@ pub fn test_app<'a>(version: &'a str, default_args: &'a DefaultTestArgs) -> App<
                 ),
         )
         .args(&pub_sub_config::args(/*test_validator:*/ true))
+        .arg(commands::bam::argument())
+        .arg(commands::bam::direct_argument())
 }
 
 pub struct DefaultTestArgs {

@@ -110,6 +110,7 @@ impl BroadcastRun for BroadcastDuplicatesRun {
             receiver,
             &mut self.carryover_message,
             &mut stats,
+            None,
         )?;
         let bank = receive_results.bank.clone();
         let last_tick_height = receive_results.last_tick_height;
@@ -347,6 +348,8 @@ impl BroadcastRun for BroadcastDuplicatesRun {
         cluster_info: &ClusterInfo,
         sock: BroadcastSocket,
         bank_forks: &RwLock<BankForks>,
+        _shred_receivers: &ShredReceivers,
+        _shred_receiver_socket: &UdpSocket,
     ) -> Result<()> {
         let (shreds, _) = receiver.recv()?;
         if shreds.is_empty() {
