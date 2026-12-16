@@ -51,6 +51,6 @@ add_spl_program_to_fetch associated-token-account 1.1.2 ATokenGPvbdGVxr1b2hvZbsi
 add_spl_program_to_fetch feature-proposal 1.0.0 Feat1YXHhH6t1juaWF74WLcfv4XoNocjXA6sPWHNgAse BPFLoader2111111111111111111111111111111111
 # jito programs
 add_spl_program_to_fetch jito_tip_payment 0.1.10 T1pyyaTNZsKv2WcRAB8oVnk93mLJw2XzjtVYqCsaHqt BPFLoaderUpgradeab1e11111111111111111111111 "" https://github.com/jito-foundation/jito-programs/releases/download/v0.1.10 jito_tip_payment.so
-add_spl_program_to_fetch jito_tip_distribution 0.2.0 4R3gSG8BpU4t19KYj8CfnbtRpnT8gtk4dvTHxVRwc2r7 BPFLoaderUpgradeab1e11111111111111111111111 "" https://github.com/jito-foundation/jito-programs/releases/download/v0.2.0 jito_tip_distribution.so
+add_spl_program_to_fetch jito_tip_distribution 0.1.10 4R3gSG8BpU4t19KYj8CfnbtRpnT8gtk4dvTHxVRwc2r7 BPFLoaderUpgradeab1e11111111111111111111111 "" https://github.com/jito-foundation/jito-programs/releases/download/v0.1.10 jito_tip_distribution.so
 
 fetch_programs "$PREFIX" "${programs[@]}"
