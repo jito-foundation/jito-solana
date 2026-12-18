@@ -11,6 +11,7 @@
 // state for {A, B, C}, A and B would be incorrect and the entries containing the bundle would be
 // replayed improperly and that leader would have produced an invalid block.
 use {
+    super::execution_account_locks::ExecutionAccountLocks,
     ahash::HashMap,
     solana_accounts_db::{
         account_locks::validate_account_locks, accounts::TransactionAccountLocksIterator,
@@ -97,9 +98,16 @@ impl BundleAccountLocks {
 #[derive(Clone, Default)]
 pub struct BundleAccountLocker {
     account_locks: Arc<Mutex<BundleAccountLocks>>,
+    /// Shared by every `Consumer` on the leader, so that executors fed by different schedulers
+    /// never run conflicting batches at the same time.
+    execution_account_locks: ExecutionAccountLocks,
 }
 
 impl BundleAccountLocker {
+    pub fn execution_account_locks(&self) -> &ExecutionAccountLocks {
+        &self.execution_account_locks
+    }
+
     /// used in BankingStage during TransactionBatch construction to ensure that BankingStage
     /// doesn't lock anything currently locked in the BundleAccountLocker
     pub fn account_locks(&self) -> MutexGuard<'_, BundleAccountLocks> {
