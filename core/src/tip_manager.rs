@@ -31,6 +31,9 @@ const INITIALIZE_TIP_DISTRIBUTION_ACCOUNT_DISCRIMINATOR: [u8; 8] =
 const CHANGE_TIP_RECEIVER_DISCRIMINATOR: [u8; 8] = [69, 99, 22, 71, 11, 231, 86, 143];
 const CHANGE_BLOCK_BUILDER_DISCRIMINATOR: [u8; 8] = [134, 80, 38, 137, 165, 21, 114, 123];
 
+/// Seed of the tip-distribution program's `ValidatorPayoutConfig` PDA.
+const VALIDATOR_PAYOUT_CONFIG_SEED: &[u8] = b"VALIDATOR_PAYOUT_CONFIG";
+
 #[derive(Debug, Clone, PartialEq, Error)]
 pub enum TipManagerError {
     #[error("Account missing")]
@@ -58,6 +61,22 @@ struct TipDistributionProgramInfo {
 
     /// Singleton [Config] PDA and bump tuple.
     config_pda_and_bump: (Pubkey, u8),
+
+    /// This validator's `ValidatorPayoutConfig` PDA. When it exists, the program copies the payout
+    /// terms from it into each epoch's `TipDistributionAccount`.
+    validator_payout_config_pda: Pubkey,
+}
+
+impl TipDistributionProgramInfo {
+    /// Derives the `ValidatorPayoutConfig` PDA for `vote_account`. Seeded by the vote account so
+    /// another validator's config cannot be substituted.
+    fn find_validator_payout_config_address(program_id: &Pubkey, vote_account: &Pubkey) -> Pubkey {
+        Pubkey::find_program_address(
+            &[VALIDATOR_PAYOUT_CONFIG_SEED, vote_account.as_ref()],
+            program_id,
+        )
+        .0
+    }
 }
 
 /// This config is used on each invocation to the `initialize_tip_distribution_account` instruction.
@@ -126,6 +145,12 @@ impl TipManager {
         let tip_distribution_config_pubkey_bump =
             JitoTipPaymentConfig::find_program_address(&tip_distribution_program_id);
 
+        let validator_payout_config_pda =
+            TipDistributionProgramInfo::find_validator_payout_config_address(
+                &tip_distribution_program_id,
+                &tip_distribution_account_config.vote_account,
+            );
+
         let tip_accounts = HashSet::from_iter(tip_payment_account_pdas.iter().map(|pda| pda.0));
 
         TipManager {
@@ -137,6 +162,7 @@ impl TipManager {
             tip_distribution_program_info: TipDistributionProgramInfo {
                 program_id: tip_distribution_program_id,
                 config_pda_and_bump: tip_distribution_config_pubkey_bump,
+                validator_payout_config_pda,
             },
             tip_distribution_account_config,
             tip_accounts,
@@ -295,6 +321,19 @@ impl TipManager {
         (tip_distribution_account, bump): (Pubkey, u8),
     ) -> RuntimeTransaction<SanitizedTransaction> {
         let config = &self.tip_distribution_account_config;
+        let program_id = self.tip_distribution_program_info.program_id;
+
+        let validator_payout_config = {
+            let pda = self
+                .tip_distribution_program_info
+                .validator_payout_config_pda;
+            if Self::needs_init(bank, &pda, &program_id) {
+                program_id
+            } else {
+                pda
+            }
+        };
+
         let ix = Instruction {
             program_id: self.tip_distribution_program_info.program_id,
             data: [
@@ -313,6 +352,7 @@ impl TipManager {
                 AccountMeta::new_readonly(config.vote_account, false),
                 AccountMeta::new(kp.pubkey(), true),
                 AccountMeta::new_readonly(system_program::id(), false),
+                AccountMeta::new_readonly(validator_payout_config, false),
             ],
         };
 
