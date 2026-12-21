@@ -62,8 +62,7 @@ struct TipDistributionProgramInfo {
     /// Singleton [Config] PDA and bump tuple.
     config_pda_and_bump: (Pubkey, u8),
 
-    /// This validator's `ValidatorPayoutConfig` PDA. When it exists, the program copies the payout
-    /// terms from it into each epoch's `TipDistributionAccount`.
+    /// This validator's `ValidatorPayoutConfig` PDA, which supplies each epoch's payout terms.
     validator_payout_config_pda: Pubkey,
 }
 
