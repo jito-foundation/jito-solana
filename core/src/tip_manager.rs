@@ -31,9 +31,6 @@ const INITIALIZE_TIP_DISTRIBUTION_ACCOUNT_DISCRIMINATOR: [u8; 8] =
 const CHANGE_TIP_RECEIVER_DISCRIMINATOR: [u8; 8] = [69, 99, 22, 71, 11, 231, 86, 143];
 const CHANGE_BLOCK_BUILDER_DISCRIMINATOR: [u8; 8] = [134, 80, 38, 137, 165, 21, 114, 123];
 
-/// Seed of the tip-distribution program's `ValidatorPayoutConfig` PDA.
-const VALIDATOR_PAYOUT_CONFIG_SEED: &[u8] = b"VALIDATOR_PAYOUT_CONFIG";
-
 #[derive(Debug, Clone, PartialEq, Error)]
 pub enum TipManagerError {
     #[error("Account missing")]
@@ -64,18 +61,6 @@ struct TipDistributionProgramInfo {
 
     /// This validator's `ValidatorPayoutConfig` PDA, which supplies each epoch's payout terms.
     validator_payout_config_pda: Pubkey,
-}
-
-impl TipDistributionProgramInfo {
-    /// Derives the `ValidatorPayoutConfig` PDA for `vote_account`. Seeded by the vote account so
-    /// another validator's config cannot be substituted.
-    fn find_validator_payout_config_address(program_id: &Pubkey, vote_account: &Pubkey) -> Pubkey {
-        Pubkey::find_program_address(
-            &[VALIDATOR_PAYOUT_CONFIG_SEED, vote_account.as_ref()],
-            program_id,
-        )
-        .0
-    }
 }
 
 /// This config is used on each invocation to the `initialize_tip_distribution_account` instruction.
@@ -144,11 +129,15 @@ impl TipManager {
         let tip_distribution_config_pubkey_bump =
             JitoTipPaymentConfig::find_program_address(&tip_distribution_program_id);
 
-        let validator_payout_config_pda =
-            TipDistributionProgramInfo::find_validator_payout_config_address(
-                &tip_distribution_program_id,
-                &tip_distribution_account_config.vote_account,
-            );
+        // Seeded by the vote account so another validator's config cannot be substituted.
+        let validator_payout_config_pda = Pubkey::find_program_address(
+            &[
+                b"VALIDATOR_PAYOUT_CONFIG",
+                tip_distribution_account_config.vote_account.as_ref(),
+            ],
+            &tip_distribution_program_id,
+        )
+        .0;
 
         let tip_accounts = HashSet::from_iter(tip_payment_account_pdas.iter().map(|pda| pda.0));
 
@@ -492,6 +481,8 @@ mod tests {
         _bank_forks: Arc<std::sync::RwLock<solana_runtime::bank_forks::BankForks>>,
         tip_manager: TipManager,
         identity: Keypair,
+        vote_account: Pubkey,
+        merkle_root_upload_authority: Pubkey,
         tip_distribution_account: Pubkey,
     }
 
@@ -519,6 +510,8 @@ mod tests {
                 _bank_forks: bank_forks,
                 tip_manager,
                 identity,
+                vote_account,
+                merkle_root_upload_authority,
                 tip_distribution_account: Pubkey::new_unique(),
             }
         }
@@ -570,6 +563,18 @@ mod tests {
                 })
                 .collect()
         }
+
+        /// The instruction data of the init-TDA instruction.
+        fn init_tda_data(&self) -> Vec<u8> {
+            let tx = self.tip_manager.initialize_tip_distribution_account_tx(
+                &self.bank,
+                &self.identity,
+                (self.tip_distribution_account, BUMP),
+            );
+            let message = tx.message();
+            let (_, instruction) = message.program_instructions_iter().next().unwrap();
+            instruction.data.to_vec()
+        }
     }
 
     /// The program requires `validator_payout_config` and reads this validator's payout terms
@@ -583,6 +588,8 @@ mod tests {
         let expected = (fixture.payout_config_pda(), false, false);
         assert_ne!(fixture.payout_config_pda(), fixture.program_id());
 
+        // The account need not exist yet: a missing config must still be passed, so the program
+        // fails with `AccountNotInitialized` instead of silently using the instruction arguments.
         assert!(
             fixture
                 .bank
@@ -596,5 +603,69 @@ mod tests {
             fixture.store_payout_config_pda(&owner, 0);
             assert_eq!(fixture.init_tda_accounts()[PAYOUT_CONFIG_INDEX], expected);
         }
+    }
+
+    /// The required accounts keep their order, signer and writable flags, and the instruction
+    /// data is unchanged: the payout config travels only as an account.
+    #[test]
+    fn test_init_tda_payout_config_does_not_disturb_the_instruction() {
+        let fixture = Fixture::new();
+        let accounts = fixture.init_tda_accounts();
+
+        assert_eq!(accounts.len(), PAYOUT_CONFIG_INDEX + 1);
+        assert_eq!(
+            accounts[..PAYOUT_CONFIG_INDEX],
+            [
+                (
+                    fixture
+                        .tip_manager
+                        .tip_distribution_program_info
+                        .config_pda_and_bump
+                        .0,
+                    false,
+                    false
+                ),
+                // The TDA being created, and the fee-paying signer, are the only writable accounts.
+                (fixture.tip_distribution_account, false, true),
+                (fixture.vote_account, false, false),
+                (fixture.identity.pubkey(), true, true),
+                (system_program::id(), false, false),
+            ]
+        );
+
+        assert_eq!(
+            fixture.init_tda_data(),
+            [
+                &INITIALIZE_TIP_DISTRIBUTION_ACCOUNT_DISCRIMINATOR[..],
+                fixture.merkle_root_upload_authority.as_ref(),
+                &COMMISSION_BPS.to_le_bytes(),
+                &[BUMP],
+            ]
+            .concat()
+        );
+    }
+
+    /// The PDA is seeded by this validator's vote account, so another validator's config can
+    /// never be substituted.
+    #[test]
+    fn test_payout_config_pda_is_seeded_by_vote_account() {
+        let fixture = Fixture::new();
+
+        assert_eq!(
+            fixture.payout_config_pda(),
+            Pubkey::find_program_address(
+                &[b"VALIDATOR_PAYOUT_CONFIG", fixture.vote_account.as_ref()],
+                &fixture.program_id(),
+            )
+            .0
+        );
+
+        // A different vote account yields a different config.
+        let other = Pubkey::find_program_address(
+            &[b"VALIDATOR_PAYOUT_CONFIG", Pubkey::new_unique().as_ref()],
+            &fixture.program_id(),
+        )
+        .0;
+        assert_ne!(fixture.payout_config_pda(), other);
     }
 }
