@@ -58,6 +58,9 @@ struct TipDistributionProgramInfo {
 
     /// Singleton [Config] PDA and bump tuple.
     config_pda_and_bump: (Pubkey, u8),
+
+    /// This validator's `ValidatorPayoutConfig` PDA, which supplies each epoch's payout terms.
+    validator_payout_config_pda: Pubkey,
 }
 
 /// This config is used on each invocation to the `initialize_tip_distribution_account` instruction.
@@ -126,6 +129,16 @@ impl TipManager {
         let tip_distribution_config_pubkey_bump =
             JitoTipPaymentConfig::find_program_address(&tip_distribution_program_id);
 
+        // Seeded by the vote account so another validator's config cannot be substituted.
+        let validator_payout_config_pda = Pubkey::find_program_address(
+            &[
+                b"VALIDATOR_PAYOUT_CONFIG",
+                tip_distribution_account_config.vote_account.as_ref(),
+            ],
+            &tip_distribution_program_id,
+        )
+        .0;
+
         let tip_accounts = HashSet::from_iter(tip_payment_account_pdas.iter().map(|pda| pda.0));
 
         TipManager {
@@ -137,6 +150,7 @@ impl TipManager {
             tip_distribution_program_info: TipDistributionProgramInfo {
                 program_id: tip_distribution_program_id,
                 config_pda_and_bump: tip_distribution_config_pubkey_bump,
+                validator_payout_config_pda,
             },
             tip_distribution_account_config,
             tip_accounts,
@@ -313,6 +327,11 @@ impl TipManager {
                 AccountMeta::new_readonly(config.vote_account, false),
                 AccountMeta::new(kp.pubkey(), true),
                 AccountMeta::new_readonly(system_program::id(), false),
+                AccountMeta::new_readonly(
+                    self.tip_distribution_program_info
+                        .validator_payout_config_pda,
+                    false,
+                ),
             ],
         };
 
@@ -436,5 +455,217 @@ impl TipManager {
         }
 
         Ok(transactions)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use {
+        super::*,
+        solana_account::AccountSharedData,
+        solana_native_token::LAMPORTS_PER_SOL,
+        solana_program_binaries::{jito_tip_distribution, jito_tip_payment},
+        solana_runtime::genesis_utils::create_genesis_config,
+        std::sync::Arc,
+    };
+
+    const COMMISSION_BPS: u16 = 11;
+    const BUMP: u8 = 254;
+
+    /// Index of `validator_payout_config`. It is last so that program versions predating the
+    /// account simply ignore the trailing meta.
+    const PAYOUT_CONFIG_INDEX: usize = 5;
+
+    struct Fixture {
+        bank: Arc<Bank>,
+        _bank_forks: Arc<std::sync::RwLock<solana_runtime::bank_forks::BankForks>>,
+        tip_manager: TipManager,
+        identity: Keypair,
+        vote_account: Pubkey,
+        merkle_root_upload_authority: Pubkey,
+        tip_distribution_account: Pubkey,
+    }
+
+    impl Fixture {
+        fn new() -> Self {
+            let genesis_config_info = create_genesis_config(1_000 * LAMPORTS_PER_SOL);
+            let (bank, bank_forks) =
+                Bank::new_with_bank_forks_for_tests(&genesis_config_info.genesis_config);
+
+            let identity = Keypair::new();
+            let vote_account = Pubkey::new_unique();
+            let merkle_root_upload_authority = Pubkey::new_unique();
+            let tip_manager = TipManager::new(TipManagerConfig {
+                tip_payment_program_id: Pubkey::from(jito_tip_payment::id().to_bytes()),
+                tip_distribution_program_id: Pubkey::from(jito_tip_distribution::id().to_bytes()),
+                tip_distribution_account_config: TipDistributionAccountConfig {
+                    merkle_root_upload_authority,
+                    vote_account,
+                    commission_bps: COMMISSION_BPS,
+                },
+            });
+
+            Self {
+                bank,
+                _bank_forks: bank_forks,
+                tip_manager,
+                identity,
+                vote_account,
+                merkle_root_upload_authority,
+                tip_distribution_account: Pubkey::new_unique(),
+            }
+        }
+
+        fn program_id(&self) -> Pubkey {
+            self.tip_manager.tip_distribution_program_info.program_id
+        }
+
+        fn payout_config_pda(&self) -> Pubkey {
+            self.tip_manager
+                .tip_distribution_program_info
+                .validator_payout_config_pda
+        }
+
+        /// Writes an account at the payout config PDA with the given owner.
+        fn store_payout_config_pda(&self, owner: &Pubkey, data_len: usize) {
+            let lamports = self
+                .bank
+                .rent_collector()
+                .rent
+                .minimum_balance(data_len)
+                .max(1);
+            self.bank.store_account(
+                &self.payout_config_pda(),
+                &AccountSharedData::new_with_data(lamports, vec![0u8; data_len], owner),
+            );
+        }
+
+        /// The `(pubkey, is_signer, is_writable)` triples of the init-TDA instruction, in order.
+        fn init_tda_accounts(&self) -> Vec<(Pubkey, bool, bool)> {
+            let tx = self.tip_manager.initialize_tip_distribution_account_tx(
+                &self.bank,
+                &self.identity,
+                (self.tip_distribution_account, BUMP),
+            );
+            let message = tx.message();
+            let keys = message.account_keys();
+            let (_, instruction) = message.program_instructions_iter().next().unwrap();
+            instruction
+                .accounts
+                .iter()
+                .map(|i| {
+                    let index = usize::from(*i);
+                    (
+                        *keys.get(index).unwrap(),
+                        message.is_signer(index),
+                        message.is_writable(index),
+                    )
+                })
+                .collect()
+        }
+
+        /// The instruction data of the init-TDA instruction.
+        fn init_tda_data(&self) -> Vec<u8> {
+            let tx = self.tip_manager.initialize_tip_distribution_account_tx(
+                &self.bank,
+                &self.identity,
+                (self.tip_distribution_account, BUMP),
+            );
+            let message = tx.message();
+            let (_, instruction) = message.program_instructions_iter().next().unwrap();
+            instruction.data.to_vec()
+        }
+    }
+
+    /// The program requires `validator_payout_config` and reads this validator's payout terms
+    /// from it, so the derived PDA is always passed, read-only and non-signer. Substituting a
+    /// placeholder would make the program fall back to arguments the signer controls.
+    #[test]
+    fn test_init_tda_always_passes_the_payout_config_pda() {
+        let fixture = Fixture::new();
+
+        // (pubkey, is_signer, is_writable)
+        let expected = (fixture.payout_config_pda(), false, false);
+        assert_ne!(fixture.payout_config_pda(), fixture.program_id());
+
+        // The account need not exist yet: a missing config must still be passed, so the program
+        // fails with `AccountNotInitialized` instead of silently using the instruction arguments.
+        assert!(
+            fixture
+                .bank
+                .get_account(&fixture.payout_config_pda())
+                .is_none()
+        );
+        assert_eq!(fixture.init_tda_accounts()[PAYOUT_CONFIG_INDEX], expected);
+
+        // Nothing about on-chain state changes which account is selected.
+        for owner in [fixture.program_id(), system_program::id()] {
+            fixture.store_payout_config_pda(&owner, 0);
+            assert_eq!(fixture.init_tda_accounts()[PAYOUT_CONFIG_INDEX], expected);
+        }
+    }
+
+    /// The required accounts keep their order, signer and writable flags, and the instruction
+    /// data is unchanged: the payout config travels only as an account.
+    #[test]
+    fn test_init_tda_payout_config_does_not_disturb_the_instruction() {
+        let fixture = Fixture::new();
+        let accounts = fixture.init_tda_accounts();
+
+        assert_eq!(accounts.len(), PAYOUT_CONFIG_INDEX + 1);
+        assert_eq!(
+            accounts[..PAYOUT_CONFIG_INDEX],
+            [
+                (
+                    fixture
+                        .tip_manager
+                        .tip_distribution_program_info
+                        .config_pda_and_bump
+                        .0,
+                    false,
+                    false
+                ),
+                // The TDA being created, and the fee-paying signer, are the only writable accounts.
+                (fixture.tip_distribution_account, false, true),
+                (fixture.vote_account, false, false),
+                (fixture.identity.pubkey(), true, true),
+                (system_program::id(), false, false),
+            ]
+        );
+
+        assert_eq!(
+            fixture.init_tda_data(),
+            [
+                &INITIALIZE_TIP_DISTRIBUTION_ACCOUNT_DISCRIMINATOR[..],
+                fixture.merkle_root_upload_authority.as_ref(),
+                &COMMISSION_BPS.to_le_bytes(),
+                &[BUMP],
+            ]
+            .concat()
+        );
+    }
+
+    /// The PDA is seeded by this validator's vote account, so another validator's config can
+    /// never be substituted.
+    #[test]
+    fn test_payout_config_pda_is_seeded_by_vote_account() {
+        let fixture = Fixture::new();
+
+        assert_eq!(
+            fixture.payout_config_pda(),
+            Pubkey::find_program_address(
+                &[b"VALIDATOR_PAYOUT_CONFIG", fixture.vote_account.as_ref()],
+                &fixture.program_id(),
+            )
+            .0
+        );
+
+        // A different vote account yields a different config.
+        let other = Pubkey::find_program_address(
+            &[b"VALIDATOR_PAYOUT_CONFIG", Pubkey::new_unique().as_ref()],
+            &fixture.program_id(),
+        )
+        .0;
+        assert_ne!(fixture.payout_config_pda(), other);
     }
 }
