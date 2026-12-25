@@ -3577,7 +3577,7 @@ mod tests {
         let settled = block_costs(&bank);
         tips.bundle_account_locker
             .account_locks()
-            .lock_accounts([std::iter::once((&config_key, true))]);
+            .lock(std::iter::once((&config_key, true)));
         assert_eq!(schedule(&mut scheduler, &mut container), 0);
         assert!(worker.consume_receiver.try_recv().is_err());
         assert!(frame.record_receiver.try_recv().is_err());
@@ -3585,7 +3585,7 @@ mod tests {
         assert_eq!(config(), prior);
         tips.bundle_account_locker
             .account_locks()
-            .unlock_accounts([std::iter::once((&config_key, true))]);
+            .unlock(std::iter::once((&config_key, true)));
         let deadline = Instant::now() + Duration::from_secs(5);
         while schedule(&mut scheduler, &mut container) == 0 {
             assert!(
@@ -3704,7 +3704,7 @@ mod tests {
             "account_lock" => tips
                 .bundle_account_locker
                 .account_locks()
-                .lock_accounts([std::iter::once((&config_key, true))]),
+                .lock(std::iter::once((&config_key, true))),
             "cost" => bank
                 .write_cost_tracker()
                 .unwrap()
@@ -3740,7 +3740,7 @@ mod tests {
         if failure == "account_lock" {
             tips.bundle_account_locker
                 .account_locks()
-                .unlock_accounts([std::iter::once((&config_key, true))]);
+                .unlock(std::iter::once((&config_key, true)));
         }
         bank.store_account(&config_key, &original);
         bank.store_account(&keypair.pubkey(), &funded);

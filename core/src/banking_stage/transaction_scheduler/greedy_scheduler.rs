@@ -316,15 +316,12 @@ fn try_schedule_transaction<Tx: TransactionWithMeta>(
         .map(|(index, key)| (key, transaction.is_writable(index)));
 
     // Check bundle account locks doesn't have it yet
-    let l_account_locks = bundle_account_locker.account_locks();
-    if transaction_account_locks
-        .clone()
-        .any(|(lock, writable)| l_account_locks.conflicts(lock, writable))
+    if !bundle_account_locker
+        .account_locks()
+        .can_lock(transaction_account_locks.clone())
     {
         return Err(TransactionSchedulingError::UnschedulableConflicts);
     }
-    // The scheduler's own account locks below are never read by the bundle stage.
-    drop(l_account_locks);
 
     let thread_id = match account_locks.try_lock_accounts(
         transaction_account_locks,
