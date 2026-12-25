@@ -294,12 +294,10 @@ impl Consumer {
                                     max_age.alt_invalidation_slot,
                                 )?;
                             }
-                            let Some(l_bundle_account_locker) = &l_bundle_account_locker else {
-                                return Ok(());
-                            };
-                            if account_locks(tx).any(|(acc, writable)| {
-                                l_bundle_account_locker.conflicts(acc, writable)
-                            }) {
+                            if l_bundle_account_locker
+                                .as_ref()
+                                .is_some_and(|locks| !locks.can_lock(account_locks(tx)))
+                            {
                                 return Err(TransactionError::AccountInUse);
                             }
                             Ok(())

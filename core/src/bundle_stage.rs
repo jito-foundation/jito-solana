@@ -15,6 +15,7 @@ use {
             bundle_account_locker::BundleAccountLocker,
             bundle_consumer::process_and_record_bundle,
             bundle_storage::{BundleStorage, BundleStorageEntry, BundleStorageError},
+            execution_account_locks::AccountLocks,
         },
         transaction_recorder::TransactionRecorder,
     },
@@ -590,19 +591,10 @@ impl BundleStage {
             consume_worker_metrics.maybe_report_and_reset("bundle_stage");
         }
 
-        debug_assert!(
-            bundle_account_locker
-                .account_locks()
-                .read_locks()
-                .is_empty(),
-            "bundle account read locks should be empty"
-        );
-        debug_assert!(
-            bundle_account_locker
-                .account_locks()
-                .write_locks()
-                .is_empty(),
-            "bundle account write locks should be empty"
+        debug_assert_eq!(
+            *bundle_account_locker.account_locks(),
+            AccountLocks::default(),
+            "bundle account locks should be empty"
         );
     }
 

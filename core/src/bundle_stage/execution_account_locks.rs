@@ -94,20 +94,20 @@ pub(crate) fn account_locks<Tx: TransactionWithMeta>(
 }
 
 /// How many locked transactions hold each account, by lock type.
-#[derive(Debug, Default)]
-struct AccountLocks {
-    write_locks: AHashMap<Pubkey, u64>,
-    read_locks: AHashMap<Pubkey, u64>,
+#[derive(Debug, Default, PartialEq)]
+pub struct AccountLocks {
+    pub(super) write_locks: AHashMap<Pubkey, u64>,
+    pub(super) read_locks: AHashMap<Pubkey, u64>,
 }
 
 impl AccountLocks {
-    fn can_lock<'a>(&self, mut keys: impl Iterator<Item = (&'a Pubkey, bool)>) -> bool {
+    pub fn can_lock<'a>(&self, mut keys: impl Iterator<Item = (&'a Pubkey, bool)>) -> bool {
         keys.all(|(key, writable)| {
             !self.write_locks.contains_key(key) && !(writable && self.read_locks.contains_key(key))
         })
     }
 
-    fn lock<'a>(&mut self, keys: impl Iterator<Item = (&'a Pubkey, bool)>) {
+    pub fn lock<'a>(&mut self, keys: impl Iterator<Item = (&'a Pubkey, bool)>) {
         for (key, writable) in keys {
             let locks = if writable {
                 &mut self.write_locks
@@ -118,7 +118,7 @@ impl AccountLocks {
         }
     }
 
-    fn unlock<'a>(&mut self, keys: impl Iterator<Item = (&'a Pubkey, bool)>) {
+    pub fn unlock<'a>(&mut self, keys: impl Iterator<Item = (&'a Pubkey, bool)>) {
         for (key, writable) in keys {
             let locks = if writable {
                 &mut self.write_locks
