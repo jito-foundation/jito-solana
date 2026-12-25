@@ -4,10 +4,12 @@
 //! batches to different workers. A Jito leader runs several executors against the same bank (the
 //! central scheduler's workers, BAM's workers, external scheduler workers and BundleStage), and
 //! none of them sees what the others have in flight. Each batch therefore locks its accounts here
-//! before executing and releases them once it has committed.
+//! before executing and releases them once it has committed. Each bank has its own locks: a batch
+//! still running on the last slot's bank can't commit, so it must not hold up the next one.
 use {
     ahash::AHashMap,
     solana_pubkey::Pubkey,
+    solana_runtime::bank::BankId,
     solana_runtime_transaction::transaction_with_meta::TransactionWithMeta,
     solana_transaction_error::{TransactionError, TransactionResult},
     std::{
@@ -18,7 +20,7 @@ use {
 
 #[derive(Clone, Debug, Default)]
 pub struct ExecutionAccountLocks {
-    locks: Arc<Mutex<AccountLocks>>,
+    locks: Arc<Mutex<AHashMap<BankId, AccountLocks>>>,
 }
 
 impl ExecutionAccountLocks {
@@ -27,12 +29,14 @@ impl ExecutionAccountLocks {
     /// in the same batch may share accounts. The locks are released when the returned batch drops.
     pub fn try_lock_batch<'a, Tx: TransactionWithMeta>(
         &'a self,
+        bank_id: BankId,
         transactions: &'a [Tx],
         results: impl Iterator<Item = TransactionResult<()>>,
     ) -> LockedBatch<'a, Tx> {
         let mut results: Vec<_> = results.take(transactions.len()).collect();
         debug_assert_eq!(results.len(), transactions.len());
-        let mut locks = self.locks.lock().unwrap();
+        let mut bank_locks = self.locks.lock().unwrap();
+        let locks = bank_locks.entry(bank_id).or_default();
         // Check the whole batch before locking any of it, so that its transactions don't conflict
         // with each other.
         for (transaction, result) in transactions.iter().zip(results.iter_mut()) {
@@ -45,9 +49,10 @@ impl ExecutionAccountLocks {
                 locks.lock(account_locks(transaction));
             }
         }
-        drop(locks);
+        drop(bank_locks);
         LockedBatch {
             locks: self,
+            bank_id,
             transactions,
             results,
         }
@@ -58,6 +63,7 @@ impl ExecutionAccountLocks {
 #[must_use]
 pub struct LockedBatch<'a, Tx: TransactionWithMeta> {
     locks: &'a ExecutionAccountLocks,
+    bank_id: BankId,
     transactions: &'a [Tx],
     results: Vec<TransactionResult<()>>,
 }
@@ -73,12 +79,15 @@ impl<Tx: TransactionWithMeta> Drop for LockedBatch<'_, Tx> {
         if !self.results.iter().any(Result::is_ok) {
             return;
         }
-        let mut locks = self.locks.locks.lock().unwrap();
+        let mut bank_locks = self.locks.locks.lock().unwrap();
+        let locks = bank_locks.entry(self.bank_id).or_default();
         for (transaction, result) in self.transactions.iter().zip(&self.results) {
             if result.is_ok() {
                 locks.unlock(account_locks(transaction));
             }
         }
+        // Keep this bank's table for its next batch.
+        bank_locks.retain(|id, locks| *id == self.bank_id || *locks != AccountLocks::default());
     }
 }
 
@@ -174,7 +183,7 @@ mod tests {
         locks: &'a ExecutionAccountLocks,
         transactions: &'a [Tx],
     ) -> LockedBatch<'a, Tx> {
-        locks.try_lock_batch(transactions, repeat(Ok(())))
+        locks.try_lock_batch(BankId::FIRST, transactions, repeat(Ok(())))
     }
 
     #[test]
@@ -242,6 +251,7 @@ mod tests {
         let a = Pubkey::new_unique();
         let failed = [tx(&[], &[a])];
         let failed = locks.try_lock_batch(
+            BankId::FIRST,
             &failed,
             [Err(TransactionError::AccountNotFound)].into_iter(),
         );
@@ -249,6 +259,27 @@ mod tests {
 
         let other = [tx(&[], &[a])];
         assert_eq!(lock_all(&locks, &other).results(), &[Ok(())]);
+    }
+
+    #[test]
+    fn test_banks_do_not_share_locks() {
+        let locks = ExecutionAccountLocks::default();
+        let batch = [tx(&[], &[Pubkey::new_unique()])];
+        let lock = |bank_id| locks.try_lock_batch(bank_id, &batch, repeat(Ok(())));
+        let [old_id, new_id] = [1, 2].map(BankId::new);
+
+        let old = lock(old_id);
+        let new = lock(new_id);
+        assert_eq!(old.results(), &[Ok(())]);
+        assert_eq!(new.results(), &[Ok(())]);
+        // Releasing one bank's locks leaves the other's, and forgets the banks that hold none.
+        drop(old);
+        assert_eq!(
+            lock(new_id).results(),
+            &[Err(TransactionError::AccountInUse)]
+        );
+        drop(new);
+        assert!(locks.locks.lock().unwrap().keys().eq(&[new_id]));
     }
 
     #[test]

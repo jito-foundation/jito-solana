@@ -280,6 +280,7 @@ impl Consumer {
             // Other executors on this bank don't share this batch's scheduler, and the bank
             // doesn't lock accounts, so lock this batch's accounts against them here.
             let execution_locks = self.execution_account_locks.try_lock_batch(
+                bank.bank_id(),
                 txs,
                 transaction_qos_cost_results
                     .iter()
@@ -1342,9 +1343,11 @@ mod tests {
             1,
             bank.last_blockhash(),
         )]);
-        let other_locks = consumer
-            .execution_account_locks()
-            .try_lock_batch(&other_batch, [Ok(())].into_iter());
+        let other_locks = consumer.execution_account_locks().try_lock_batch(
+            bank.bank_id(),
+            &other_batch,
+            [Ok(())].into_iter(),
+        );
 
         let output = consumer
             .process_and_record_transactions(&bank, &transactions)
@@ -1372,9 +1375,11 @@ mod tests {
             [CommitTransactionDetails::Committed { .. }]
         );
         assert_eq!(bank.get_balance(&held), 1);
-        let relocked = consumer
-            .execution_account_locks()
-            .try_lock_batch(&transactions, [Ok(()), Ok(())].into_iter());
+        let relocked = consumer.execution_account_locks().try_lock_batch(
+            bank.bank_id(),
+            &transactions,
+            [Ok(()), Ok(())].into_iter(),
+        );
         assert_eq!(relocked.results(), &[Ok(()), Ok(())]);
     }
 
