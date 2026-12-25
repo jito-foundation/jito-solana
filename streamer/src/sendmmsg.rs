@@ -182,6 +182,7 @@ fn sendmmsg_retry(
 const MAX_IOV: usize = libc::UIO_MAXIOV as usize;
 
 #[cfg(target_os = "linux")]
+#[inline(never)] // keeps its large stack buffers out of empty `batch_send` calls
 fn batch_send_max_iov<'a, S, T: 'a + ?Sized>(
     sock: &UdpSocket,
     packets: impl IntoIterator<Item = (&'a T, S), IntoIter: ExactSizeIterator>,
