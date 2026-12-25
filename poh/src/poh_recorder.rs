@@ -168,7 +168,7 @@ pub struct PohRecorder {
     start_bank_id: BankId,
     /// This stores the current working bank + scheduler and other metadata,
     /// if they exist.
-    /// This field MUST be kept consistent with the `shared_leader_state` field.
+    /// This field MUST match `shared_leader_state` outside bank replacement.
     working_bank: Option<WorkingBank>,
     shared_leader_state: SharedLeaderState,
     working_bank_sender: Sender<WorkingBankMessage>,
@@ -241,6 +241,25 @@ impl PohRecorder {
 
     // synchronize PoH with a bank
     pub fn reset(&mut self, reset_bank: Arc<Bank>, next_leader_slot: Option<(Slot, Slot)>) {
+        self.reset_internal(reset_bank, next_leader_slot, None);
+    }
+
+    /// Reset PoH while preserving the slot of a bank being replaced.
+    pub fn reset_for_bank_replacement(
+        &mut self,
+        reset_bank: Arc<Bank>,
+        next_leader_slot: Option<(Slot, Slot)>,
+    ) {
+        let bank_slot = self.shared_leader_state.load().bank_slot();
+        self.reset_internal(reset_bank, next_leader_slot, bank_slot);
+    }
+
+    fn reset_internal(
+        &mut self,
+        reset_bank: Arc<Bank>,
+        next_leader_slot: Option<(Slot, Slot)>,
+        bank_slot: Option<Slot>,
+    ) {
         self.clear_bank(false);
         let blockhash = reset_bank.last_blockhash();
         info!(
@@ -257,19 +276,27 @@ impl PohRecorder {
         self.tick_height = (self.start_slot() + 1) * self.ticks_per_slot;
 
         // Publish the cleared working bank and leader range together.
-        self.shared_leader_state
-            .store(Arc::new(LeaderState::new(None, next_leader_slot)));
+        let mut leader_state = LeaderState::new_with_atomic_batches_enabled(
+            None,
+            next_leader_slot,
+            bank_slot.is_none(),
+        );
+        leader_state.bank_slot = bank_slot;
+        self.shared_leader_state.store(Arc::new(leader_state));
     }
 
     pub fn update_next_leader_slot(&mut self, next_leader_slot: Option<(Slot, Slot)>) {
         let state = self.shared_leader_state.load();
-        let new_state = Arc::new(LeaderState::new(
+        let mut new_state = LeaderState::new_with_atomic_batches_enabled(
             state.working_bank().cloned(),
             next_leader_slot,
-        ));
+            state.atomic_batches_enabled(),
+        );
+        // Carried, not derived from `working_bank`, which is `None` during a bank replacement.
+        new_state.bank_slot = state.bank_slot();
         drop(state);
 
-        self.shared_leader_state.store(new_state);
+        self.shared_leader_state.store(Arc::new(new_state));
     }
 
     /// Send the block marker to be broadcast
@@ -343,14 +370,18 @@ impl PohRecorder {
     }
 
     /// Installs a working bank and notifies broadcast that its slot has started.
-    pub fn set_bank_and_send_slot_start(&mut self, bank: BankWithScheduler) -> Result<()> {
-        self.set_bank(bank);
+    pub fn set_bank_and_send_slot_start(
+        &mut self,
+        bank: BankWithScheduler,
+        atomic_batches_enabled: bool,
+    ) -> Result<()> {
+        self.set_bank(bank, atomic_batches_enabled);
         self.send_recorder_message(RecorderMessage::SlotStart)
     }
 
     #[cfg(feature = "dev-context-only-utils")]
     pub fn set_bank_for_test(&mut self, bank: Arc<Bank>) {
-        self.set_bank(BankWithScheduler::new_without_scheduler(bank))
+        self.set_bank(BankWithScheduler::new_without_scheduler(bank), true)
     }
 
     #[cfg(feature = "dev-context-only-utils")]
@@ -358,7 +389,7 @@ impl PohRecorder {
         self.clear_bank(true);
     }
 
-    fn set_bank(&mut self, bank: BankWithScheduler) {
+    fn set_bank(&mut self, bank: BankWithScheduler, atomic_batches_enabled: bool) {
         assert!(self.working_bank.is_none());
         let working_bank = WorkingBank {
             bank,
@@ -370,10 +401,12 @@ impl PohRecorder {
         let leader_state = self.shared_leader_state.load();
         let next_leader_slot = leader_state.next_leader_slot_range();
         drop(leader_state);
-        self.shared_leader_state.store(Arc::new(LeaderState::new(
-            Some(working_bank.bank.clone_without_scheduler()),
-            next_leader_slot,
-        )));
+        self.shared_leader_state
+            .store(Arc::new(LeaderState::new_with_atomic_batches_enabled(
+                Some(working_bank.bank.clone_without_scheduler()),
+                next_leader_slot,
+                atomic_batches_enabled,
+            )));
         self.working_bank = Some(working_bank);
     }
 
@@ -420,6 +453,10 @@ impl PohRecorder {
         }
 
         self.notify_replay_wakeup();
+    }
+
+    pub fn set_bank_replacement(&mut self) {
+        self.shared_leader_state.set_bank_replacement();
     }
 
     fn set_start_bank(&mut self, bank: &Bank) {
@@ -571,24 +608,61 @@ impl SharedLeaderState {
     fn store(&mut self, state: Arc<LeaderState>) {
         self.0.store(state)
     }
+
+    /// Marks a same-slot bank replacement.
+    #[cfg_attr(feature = "dev-context-only-utils", qualifiers(pub))]
+    fn set_bank_replacement(&self) {
+        let state = self.load();
+        self.0.store(Arc::new(LeaderState {
+            working_bank: None,
+            bank_slot: state.bank_slot(),
+            atomic_batches_enabled: AtomicBool::new(false),
+            next_leader_slot_range: state.next_leader_slot_range(),
+        }));
+    }
 }
 
 pub struct LeaderState {
     working_bank: Option<Arc<Bank>>,
+    bank_slot: Option<Slot>,
+    atomic_batches_enabled: AtomicBool,
     next_leader_slot_range: Option<(Slot, Slot)>,
 }
 
 impl LeaderState {
     #[cfg_attr(feature = "dev-context-only-utils", qualifiers(pub))]
     fn new(working_bank: Option<Arc<Bank>>, next_leader_slot_range: Option<(Slot, Slot)>) -> Self {
+        Self::new_with_atomic_batches_enabled(working_bank, next_leader_slot_range, true)
+    }
+
+    #[cfg_attr(feature = "dev-context-only-utils", qualifiers(pub))]
+    fn new_with_atomic_batches_enabled(
+        working_bank: Option<Arc<Bank>>,
+        next_leader_slot_range: Option<(Slot, Slot)>,
+        atomic_batches_enabled: bool,
+    ) -> Self {
         Self {
+            bank_slot: working_bank.as_ref().map(|bank| bank.slot()),
             working_bank,
+            atomic_batches_enabled: AtomicBool::new(atomic_batches_enabled),
             next_leader_slot_range,
         }
     }
 
     pub fn working_bank(&self) -> Option<&Arc<Bank>> {
         self.working_bank.as_ref()
+    }
+
+    pub fn bank_slot(&self) -> Option<Slot> {
+        self.bank_slot
+    }
+
+    pub fn atomic_batches_enabled(&self) -> bool {
+        self.atomic_batches_enabled.load(Ordering::Acquire)
+    }
+
+    pub fn enable_atomic_batches(&self) {
+        self.atomic_batches_enabled.store(true, Ordering::Release);
     }
 
     /// Returns [first_slot, last_slot] inclusive range for the next
@@ -636,8 +710,15 @@ mod tests {
             Arc::new(AtomicBool::default()),
         );
 
-        poh_recorder.set_bank_for_test(bank);
+        poh_recorder.set_bank(BankWithScheduler::new_without_scheduler(bank), false);
         assert!(poh_recorder.working_bank.is_some());
+        poh_recorder.update_next_leader_slot(Some((8, 11))); // must keep the gate closed
+        assert!(
+            !poh_recorder
+                .shared_leader_state
+                .load()
+                .atomic_batches_enabled()
+        );
         poh_recorder.clear_bank_for_test();
         assert!(poh_recorder.working_bank.is_none());
     }
@@ -967,8 +1048,30 @@ mod tests {
 
         poh_recorder.set_bank_for_test(bank.clone());
         assert_eq!(bank.slot(), 0);
+        let shared_leader_state = poh_recorder.shared_leader_state();
+        poh_recorder.update_next_leader_slot(Some((4, 4))); // must not close an open gate
+        let old_state = shared_leader_state.load();
+        poh_recorder.set_bank_replacement();
+        assert!(Arc::ptr_eq(old_state.working_bank().unwrap(), &bank));
+        assert!(old_state.atomic_batches_enabled());
+        let replacement_state = shared_leader_state.load();
+        assert!(replacement_state.working_bank().is_none());
+        assert_eq!(replacement_state.bank_slot(), Some(0));
+        assert!(!replacement_state.atomic_batches_enabled());
+        assert_eq!(
+            replacement_state.next_leader_slot_range(),
+            old_state.next_leader_slot_range()
+        );
+        poh_recorder.update_next_leader_slot(Some((8, 11))); // must keep the replacement slot
+        poh_recorder.reset_for_bank_replacement(bank.clone(), Some((4, 4)));
+        let reconstructed_state = shared_leader_state.load();
+        assert!(reconstructed_state.working_bank().is_none());
+        assert_eq!(reconstructed_state.bank_slot(), Some(0));
+        assert!(!reconstructed_state.atomic_batches_enabled());
         poh_recorder.reset(bank, Some((4, 4)));
         assert!(poh_recorder.working_bank.is_none());
+        assert_eq!(shared_leader_state.load().bank_slot(), None);
+        assert!(shared_leader_state.load().atomic_batches_enabled());
     }
 
     #[test]

@@ -11,8 +11,8 @@ use {
     },
 };
 
-const REMOTE: &str = "https://github.com/anza-xyz/agave.git";
-const RAW_BASE: &str = "https://raw.githubusercontent.com/anza-xyz/agave";
+const REMOTE: &str = "https://github.com/jito-foundation/jito-solana.git";
+const RAW_BASE: &str = "https://raw.githubusercontent.com/jito-foundation/jito-solana";
 
 /// HTTP client that sends `token` as a bearer token when given.
 pub fn http_client(token: Option<&str>) -> Result<reqwest::Client> {

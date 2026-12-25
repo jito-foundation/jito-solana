@@ -15,6 +15,12 @@ pub struct SchedulerCountMetrics {
 }
 
 impl SchedulerCountMetrics {
+    pub fn new(id: u32) -> Self {
+        let mut metrics = Self::default();
+        metrics.update(|metrics| metrics.id = id.to_string());
+        metrics
+    }
+
     pub fn update(&mut self, update: impl Fn(&mut SchedulerCountMetricsInner)) {
         update(&mut self.interval.metrics);
         update(&mut self.slot.metrics);
@@ -47,6 +53,7 @@ struct SlotSchedulerCountMetrics {
 
 #[derive(Default)]
 pub struct SchedulerCountMetricsInner {
+    id: String,
     /// Number of packets received.
     pub num_received: Saturating<usize>,
     /// Number of packets buffered.
@@ -124,6 +131,7 @@ impl SlotSchedulerCountMetrics {
 impl SchedulerCountMetricsInner {
     fn report(&self, name: &'static str, slot: Option<Slot>) {
         let &Self {
+            ref id,
             num_received: Saturating(num_received),
             num_buffered: Saturating(num_buffered),
             num_scheduled: Saturating(num_scheduled),
@@ -152,6 +160,7 @@ impl SchedulerCountMetricsInner {
         } = self;
         let mut datapoint = create_datapoint!(
             @point name,
+            "id" => id,
             ("num_received", num_received, i64),
             ("num_buffered", num_buffered, i64),
             ("num_scheduled", num_scheduled, i64),
@@ -219,6 +228,8 @@ impl SchedulerCountMetricsInner {
             || self.num_dropped_on_filter_key != Saturating(0)
             || self.num_finished != Saturating(0)
             || self.num_retryable != Saturating(0)
+            || self.num_dropped_on_clear != Saturating(0)
+            || self.num_dropped_on_clean != Saturating(0)
     }
 
     fn reset(&mut self) {
@@ -276,6 +287,12 @@ pub struct SchedulerTimingMetrics {
 }
 
 impl SchedulerTimingMetrics {
+    pub fn new(id: u32) -> Self {
+        let mut metrics = Self::default();
+        metrics.update(|metrics| metrics.id = id.to_string());
+        metrics
+    }
+
     pub fn update(&mut self, update: impl Fn(&mut SchedulerTimingMetricsInner)) {
         update(&mut self.interval.metrics);
         update(&mut self.slot.metrics);
@@ -304,6 +321,7 @@ struct SlotSchedulerTimingMetrics {
 
 #[derive(Default)]
 pub struct SchedulerTimingMetricsInner {
+    id: String,
     /// Time spent making processing decisions.
     pub decision_time_us: Saturating<u64>,
     /// Time spent receiving packets.
@@ -351,6 +369,7 @@ impl SlotSchedulerTimingMetrics {
 impl SchedulerTimingMetricsInner {
     fn report(&self, name: &'static str, slot: Option<Slot>) {
         let &Self {
+            ref id,
             decision_time_us: Saturating(decision_time_us),
             receive_time_us: Saturating(receive_time_us),
             buffer_time_us: Saturating(buffer_time_us),
@@ -363,6 +382,7 @@ impl SchedulerTimingMetricsInner {
         } = self;
         let mut datapoint = create_datapoint!(
             @point name,
+            "id" => id,
             ("decision_time_us", decision_time_us, i64),
             ("receive_time_us", receive_time_us, i64),
             ("buffer_time_us", buffer_time_us, i64),
@@ -399,6 +419,7 @@ impl SchedulerTimingMetricsInner {
 }
 
 pub struct SchedulingDetails {
+    pub id: String,
     pub last_report: Instant,
     pub num_schedule_calls: usize,
 
@@ -418,6 +439,7 @@ pub struct SchedulingDetails {
 impl Default for SchedulingDetails {
     fn default() -> Self {
         Self {
+            id: 0u32.to_string(),
             last_report: Instant::now(),
             num_schedule_calls: 0,
             min_starting_queue_size: usize::MAX,
@@ -434,6 +456,13 @@ impl Default for SchedulingDetails {
 }
 
 impl SchedulingDetails {
+    pub fn new(id: u32) -> Self {
+        Self {
+            id: id.to_string(),
+            ..Self::default()
+        }
+    }
+
     pub fn update(&mut self, scheduling_summary: &SchedulingSummary) {
         self.num_schedule_calls += 1;
 
@@ -471,6 +500,7 @@ impl SchedulingDetails {
             ) {
                 let datapoint = create_datapoint!(
                     @point "scheduling_details",
+                    "id" => self.id,
                     ("num_schedule_calls", self.num_schedule_calls, i64),
                     ("min_starting_queue_size", self.min_starting_queue_size, i64),
                     ("max_starting_queue_size", self.max_starting_queue_size, i64),
@@ -500,6 +530,7 @@ impl SchedulingDetails {
                 );
                 solana_metrics::submit(datapoint, log::Level::Trace);
                 *self = Self {
+                    id: std::mem::take(&mut self.id),
                     last_report: now,
                     ..Self::default()
                 }

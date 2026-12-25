@@ -9,6 +9,7 @@ use {
         scheduler_metrics::{SchedulerCountMetrics, SchedulerTimingMetrics, SchedulingDetails},
     },
     crate::{
+        bam_dependencies::BamConnectionState,
         banking_stage::{
             TOTAL_BUFFERED_PACKETS,
             consume_worker::ConsumeWorkerMetrics,
@@ -34,7 +35,7 @@ use {
         num::{NonZeroU64, Saturating},
         sync::{
             Arc,
-            atomic::{AtomicBool, Ordering},
+            atomic::{AtomicBool, AtomicU8, Ordering},
         },
         time::{Duration, Instant},
     },
@@ -48,6 +49,7 @@ const CHECK_CHUNK: usize = 128;
 const SATURATION_BUFFER_PCT: u8 = 99;
 /// Clear the priority floor once the retained buffer drains below this watermark.
 const DESATURATION_BUFFER_PCT: u8 = 95;
+const BAM_METRICS_ID_OFFSET: u32 = 10_000;
 
 #[derive(Debug, PartialEq, Eq)]
 enum BankTransitionStatus {
@@ -178,6 +180,10 @@ where
     recheck_chunk: Vec<TransactionPriorityId>,
     /// Saturation detection and priority floor publication.
     saturation_state: SaturationState,
+    /// This is the BAM controller.
+    bam_controller: bool,
+    /// Whether BAM is enabled.
+    bam_enabled: Arc<AtomicU8>,
 }
 
 impl<R, S> SchedulerController<R, S>
@@ -185,6 +191,7 @@ where
     R: ReceiveAndBuffer,
     S: Scheduler<R::Transaction>,
 {
+    #[allow(clippy::too_many_arguments)]
     pub fn new(
         exit: Arc<AtomicBool>,
         config: SchedulerConfig,
@@ -194,10 +201,13 @@ where
         scheduler: S,
         worker_metrics: Vec<Arc<ConsumeWorkerMetrics>>,
         priority_floor: Arc<SchedulerPriorityFloor>,
+        bam_controller: bool,
+        bam_enabled: Arc<AtomicU8>,
     ) -> Self {
         priority_floor.clear();
         let container_capacity = TOTAL_BUFFERED_PACKETS;
         let saturation_state = SaturationState::new(priority_floor, container_capacity);
+        let metrics_id = u32::from(bam_controller) * BAM_METRICS_ID_OFFSET;
         Self {
             exit,
             config,
@@ -206,17 +216,19 @@ where
             sharable_banks,
             container: R::Container::with_capacity(container_capacity),
             scheduler,
-            count_metrics: SchedulerCountMetrics::default(),
-            timing_metrics: SchedulerTimingMetrics::default(),
+            count_metrics: SchedulerCountMetrics::new(metrics_id),
+            timing_metrics: SchedulerTimingMetrics::new(metrics_id),
             worker_metrics: worker_metrics
                 .into_iter()
                 .enumerate()
-                .map(|(id, metrics)| (id.to_string(), metrics))
+                .map(|(id, metrics)| ((metrics_id as usize + id).to_string(), metrics))
                 .collect(),
-            scheduling_details: SchedulingDetails::default(),
+            scheduling_details: SchedulingDetails::new(metrics_id),
             recheck_cursor: None,
             recheck_chunk: Vec::with_capacity(CHECK_CHUNK),
             saturation_state,
+            bam_controller,
+            bam_enabled,
         }
     }
 
@@ -249,7 +261,7 @@ where
             self.timing_metrics
                 .maybe_report_and_reset_slot(new_leader_slot);
 
-            self.receive_completed()?;
+            self.receive_completed(&decision)?;
             // bank_id alone (not slot) detects the transition: it's globally unique,
             // so a bank replaced mid-slot during a sad leader handover still yields
             // a new bank_id and correctly triggers a transition here.
@@ -270,7 +282,8 @@ where
                         blocked_at.elapsed().as_micros() as u64;
                 });
             }
-            if bank_transition_status == BankTransitionStatus::Transitioned {
+            if !self.bam_controller && bank_transition_status == BankTransitionStatus::Transitioned
+            {
                 self.container.flush_held_transactions();
                 cost_pacer = decision.bank().map(|b| {
                     let cost_tracker = b.read_cost_tracker().unwrap();
@@ -337,10 +350,20 @@ where
                 },
             )?);
             self.update_receiving_metrics(&receiving_stats);
+            let (num_cleared, num_cleaned) = self.scheduler.take_dropped_counts();
+            self.count_metrics.update(|count_metrics| {
+                count_metrics.num_dropped_on_clear += num_cleared;
+                count_metrics.num_dropped_on_clean += num_cleaned;
+            });
             // Report metrics only if there is data.
             // Reset intervals when appropriate, regardless of report.
-            let should_report = self.count_metrics.interval_has_data();
-            let priority_min_max = self.container.get_min_max_priority();
+            // BAM rows report while disconnected too, so disconnect drops show up.
+            let should_report = self.count_metrics.interval_has_data()
+                && (self.bam_controller || self.scheduling_enabled());
+            // BAM batches all use priority 0, ordered by arrival; not fees.
+            let priority_min_max = (!self.bam_controller)
+                .then(|| self.container.get_min_max_priority())
+                .flatten();
             self.count_metrics.update(|count_metrics| {
                 count_metrics.update_priority_stats(priority_min_max);
             });
@@ -367,9 +390,34 @@ where
     ) -> Result<usize, SchedulerError> {
         let scheduled = match decision {
             BufferedPacketsDecision::Consume(bank) => {
-                let scheduling_budget = cost_pacer
-                    .expect("cost pacer must be set for Consume")
-                    .scheduling_budget(now, bank.entry_bytes_budget());
+                if !self.scheduling_enabled() {
+                    // When BAM disconnects while we're still leader, `schedule`
+                    // is never called so `pull_into_prio_graph` never drains the
+                    // priority queue. Drain leftover batch entries here to avoid
+                    // stale batches accumulating until the next slot change.
+                    if self.bam_controller
+                        && matches!(
+                            BamConnectionState::from_u8(self.bam_enabled.load(Ordering::Acquire)),
+                            BamConnectionState::Disconnected | BamConnectionState::Connecting
+                        )
+                    {
+                        let (_, clear_time_us) = measure_us!(self.clear_container());
+                        self.timing_metrics
+                            .update(|t| t.clear_time_us += clear_time_us);
+                    }
+                    return Ok(0);
+                }
+                let scheduling_budget = if self.bam_controller {
+                    SchedulingBudget {
+                        compute_units: u64::MAX,
+                        allocated_accounts_data_size: u64::MAX,
+                        entry_bytes: u64::MAX,
+                    }
+                } else {
+                    cost_pacer
+                        .expect("cost pacer must be set for Consume")
+                        .scheduling_budget(now, bank.entry_bytes_budget())
+                };
                 let (scheduling_summary, schedule_time_us) = measure_us!(self.scheduler.schedule(
                     &mut self.container,
                     bank.slot(),
@@ -391,6 +439,7 @@ where
 
                 scheduling_summary.num_scheduled
             }
+            BufferedPacketsDecision::Forward if self.bam_controller => 0,
             BufferedPacketsDecision::Forward => {
                 let (_, clear_time_us) = measure_us!(self.clear_container());
                 self.timing_metrics.update(|timing_metrics| {
@@ -444,7 +493,14 @@ where
     /// Incrementally recheck queued transactions for validity. A cursor walks the
     /// priority queue from highest to lowest priority. When the cursor reaches the end it
     /// wraps back to the top, continuously sweeping the queue.
+    ///
+    /// Skipped for the BAM controller: its priority queue holds `Batch` entries
+    /// (not individual `TransactionState` entries), so `get_transaction` would
+    /// return `None` and panic. BAM has its own validation in the scheduler.
     fn incremental_recheck(&mut self) {
+        if self.bam_controller {
+            return;
+        }
         let bank = self.sharable_banks.working();
 
         // Walk the cursor to collect up to one chunk of valid IDs.
@@ -508,9 +564,14 @@ where
     }
 
     /// Receives completed transactions from the workers and updates metrics.
-    fn receive_completed(&mut self) -> Result<(), SchedulerError> {
-        let ((num_transactions, num_retryable), receive_completed_time_us) =
-            measure_us!(self.scheduler.receive_completed(&mut self.container)?);
+    fn receive_completed(
+        &mut self,
+        decision: &BufferedPacketsDecision,
+    ) -> Result<(), SchedulerError> {
+        let ((num_transactions, num_retryable), receive_completed_time_us) = measure_us!(
+            self.scheduler
+                .receive_completed(&mut self.container, decision)?
+        );
 
         self.count_metrics.update(|count_metrics| {
             count_metrics.num_finished += num_transactions;
@@ -528,6 +589,7 @@ where
         &mut self,
         decision: &BufferedPacketsDecision,
     ) -> Result<ReceivingStats, DisconnectedError> {
+        let decision = self.tpu_receive_decision(decision);
         self.receive_and_buffer
             .receive_and_buffer_packets(&mut self.container, decision)
     }
@@ -581,6 +643,31 @@ where
             timing_metrics.receive_time_us += receiving_stats.receive_time_us;
             timing_metrics.buffer_time_us += receiving_stats.buffer_time_us;
         });
+    }
+
+    fn scheduling_enabled(&self) -> bool {
+        let bam_connected = BamConnectionState::from_u8(self.bam_enabled.load(Ordering::Acquire))
+            == BamConnectionState::Connected;
+        self.bam_controller == bam_connected
+    }
+
+    /// While BAM schedules, the TPU controller only buffers. `ForwardAndHold` buffers
+    /// the same way but blocks on an empty channel instead of spinning.
+    fn tpu_receive_decision<'a>(
+        &self,
+        decision: &'a BufferedPacketsDecision,
+    ) -> &'a BufferedPacketsDecision {
+        if !self.bam_controller
+            && !self.scheduling_enabled()
+            && matches!(
+                decision,
+                BufferedPacketsDecision::Consume(_) | BufferedPacketsDecision::Hold
+            )
+        {
+            &BufferedPacketsDecision::ForwardAndHold
+        } else {
+            decision
+        }
     }
 }
 
@@ -648,7 +735,8 @@ mod tests {
             BankingPacketBatch, BankingPacketReceiver, to_banking_packet_batch,
         },
         agave_votor::slot_clock::SharedAlpenglowSlotClock,
-        crossbeam_channel::{Receiver, Sender, bounded},
+        ahash::HashSet,
+        crossbeam_channel::{Receiver, Sender, bounded, unbounded},
         itertools::Itertools,
         solana_account::{AccountSharedData, state_traits::StateMutWincode as _},
         solana_compute_budget_interface::ComputeBudgetInstruction,
@@ -830,6 +918,7 @@ mod tests {
             consume_work_senders,
             finished_consume_work_receiver,
             GreedySchedulerConfig::default(),
+            crate::bundle_stage::bundle_account_locker::BundleAccountLocker::default(),
         );
         let exit = Arc::new(AtomicBool::new(false));
         let scheduler_controller = SchedulerController::new(
@@ -841,6 +930,8 @@ mod tests {
             scheduler,
             vec![], // no actual workers with metrics to report, this can be empty
             Arc::new(SchedulerPriorityFloor::default()),
+            false,
+            Arc::new(AtomicU8::new(BamConnectionState::Disconnected as u8)),
         );
 
         (test_frame, scheduler_controller)
@@ -1030,7 +1121,7 @@ mod tests {
             .decision_maker
             .make_consume_or_forward_decision();
         assert!(matches!(decision, BufferedPacketsDecision::Consume(_)));
-        assert!(scheduler_controller.receive_completed().is_ok());
+        assert!(scheduler_controller.receive_completed(&decision).is_ok());
 
         test_receive_all(scheduler_controller, &decision);
         let now = Instant::now();
@@ -1076,8 +1167,11 @@ mod tests {
                     ids: vec![],
                     transactions: vec![],
                     max_ages: vec![],
+                    revert_on_error: false,
+                    admission: None,
                 },
                 retryable_indexes: vec![],
+                extra_info: None,
             })
             .unwrap();
 
@@ -1384,6 +1478,7 @@ mod tests {
             .send(FinishedConsumeWork {
                 work: consume_work,
                 retryable_indexes: vec![RetryableIndex::new(1, true)],
+                extra_info: None,
             })
             .unwrap();
 
@@ -1398,6 +1493,194 @@ mod tests {
             .map(|tx| tx.message_hash())
             .collect_vec();
         assert_eq!(message_hashes, vec![&tx1_hash]);
+    }
+
+    #[test]
+    fn test_bam_controller_handoff() {
+        use crate::banking_stage::transaction_scheduler::{
+            bam_receive_and_buffer::{
+                BamReceiveAndBuffer,
+                tests::{set_leader_bank, transfer_batch},
+            },
+            bam_scheduler::BamScheduler,
+        };
+
+        let GenesisConfigInfo {
+            mut genesis_config,
+            mint_keypair,
+            ..
+        } = create_slow_genesis_config(u64::MAX);
+        genesis_config.fee_rate_governor = FeeRateGovernor::new(5000, 0);
+        let (bank, bank_forks) = Bank::new_with_bank_forks_for_tests(&genesis_config);
+
+        let mut shared_leader_state = SharedLeaderState::new(0, None, None);
+        let decision_maker = DecisionMaker::new(
+            shared_leader_state.clone(),
+            SharedAlpenglowSlotClock::default(),
+        );
+
+        let bam_enabled = Arc::new(AtomicU8::new(BamConnectionState::Connected as u8));
+        let exit = Arc::new(AtomicBool::new(false));
+
+        let (bundle_sender, bundle_receiver) = unbounded();
+        let (response_sender, mut response_receiver) = tokio::sync::mpsc::channel(100);
+
+        let receive_and_buffer = BamReceiveAndBuffer::new(
+            exit.clone(),
+            bam_enabled.clone(),
+            bundle_receiver,
+            response_sender.clone(),
+            bank_forks.read().unwrap().sharable_banks(),
+            None,
+            HashSet::default(),
+        );
+
+        let (consume_work_sender, consume_work_receiver) = unbounded();
+        let (_finished_work_sender, finished_work_receiver) = unbounded();
+
+        let scheduler = BamScheduler::new(
+            consume_work_sender,
+            finished_work_receiver,
+            response_sender,
+            shared_leader_state.clone(),
+            None,
+        );
+
+        let mut controller = SchedulerController::new(
+            exit.clone(),
+            SchedulerConfig::default(),
+            decision_maker,
+            receive_and_buffer,
+            bank_forks.read().unwrap().sharable_banks(),
+            scheduler,
+            vec![],
+            Arc::new(SchedulerPriorityFloor::default()),
+            true, // bam_controller
+            bam_enabled.clone(),
+        );
+
+        // Set leader state so DecisionMaker returns Consume
+        set_leader_bank(&mut shared_leader_state, Some(bank.clone()));
+
+        let decision = controller.decision_maker.make_consume_or_forward_decision();
+        assert!(matches!(decision, BufferedPacketsDecision::Consume(_)));
+
+        // BAM scheduling must also work without a cost pacer.
+        controller.receive_completed(&decision).unwrap();
+        let now = Instant::now();
+
+        for (seq_id, state) in [
+            BamConnectionState::DrainingBlockEngine,
+            BamConnectionState::BlockEngineDrained,
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            bam_enabled.store(state as u8, Ordering::Release);
+            bundle_sender
+                .send(jito_protos::proto::bam_types::MultipleAtomicTxnBatch {
+                    batches: vec![transfer_batch(&mint_keypair, &bank, seq_id as u32)],
+                    mss_padding: vec![0; 3072].into(),
+                })
+                .unwrap();
+            controller.receive_and_buffer.wait_for_parsed_batches(1);
+            controller.receive_and_buffer_packets(&decision).unwrap();
+            assert_eq!(
+                controller
+                    .process_transactions(&decision, None, &now)
+                    .unwrap(),
+                0
+            );
+            assert_eq!(controller.container.queue_size(), seq_id + 1);
+            assert!(consume_work_receiver.is_empty());
+            assert!(response_receiver.try_recv().is_err());
+        }
+        let ids = (0..2)
+            .map(|seq_id| {
+                let id = controller.container.pop().unwrap();
+                assert_eq!(controller.container.get_batch(id.id).unwrap().3, seq_id);
+                id
+            })
+            .collect::<Vec<_>>();
+        controller.container.push_ids_into_queue(ids.into_iter());
+        bam_enabled.store(BamConnectionState::Connected as u8, Ordering::Release);
+        assert_eq!(
+            controller
+                .process_transactions(&decision, None, &now)
+                .unwrap(),
+            1
+        );
+        assert_eq!(
+            consume_work_receiver.try_recv().unwrap().transactions.len(),
+            1
+        );
+
+        // A disconnect while leader drops queued batches and counts them as cleared.
+        bundle_sender
+            .send(jito_protos::proto::bam_types::MultipleAtomicTxnBatch {
+                batches: vec![transfer_batch(&mint_keypair, &bank, 2)],
+                mss_padding: vec![0; 3072].into(),
+            })
+            .unwrap();
+        controller.receive_and_buffer.wait_for_parsed_batches(1);
+        controller.receive_and_buffer_packets(&decision).unwrap();
+        bam_enabled.store(BamConnectionState::Disconnected as u8, Ordering::Release);
+        let scheduled = controller.process_transactions(&decision, None, &now);
+        assert_eq!(scheduled.unwrap(), 0);
+        assert_eq!(controller.container.queue_size(), 0);
+        controller.count_metrics.update(|count_metrics| {
+            assert_eq!(count_metrics.num_dropped_on_clear.0, 1);
+        });
+
+        exit.store(true, Ordering::Relaxed);
+    }
+
+    #[test]
+    fn test_tpu_controller_blocks_while_bam_schedules() {
+        let (mut test_frame, mut scheduler_controller) =
+            create_test_frame(1, test_create_transaction_view_receive_and_buffer);
+        let TestFrame {
+            bank,
+            mint_keypair,
+            shared_leader_state,
+            banking_packet_sender,
+            ..
+        } = &mut test_frame;
+        shared_leader_state.store(Arc::new(LeaderState::new(
+            Some(bank.clone()),
+            bank.tick_height(),
+            None,
+            None,
+        )));
+        scheduler_controller
+            .bam_enabled
+            .store(BamConnectionState::Connected as u8, Ordering::Release);
+        let decision = scheduler_controller
+            .decision_maker
+            .make_consume_or_forward_decision();
+        assert!(matches!(decision, BufferedPacketsDecision::Consume(_)));
+
+        let start = Instant::now();
+        scheduler_controller
+            .receive_and_buffer_packets(&decision)
+            .unwrap();
+        assert!(start.elapsed() >= Duration::from_millis(10));
+
+        // Packets are still buffered for a fallback if BAM disconnects.
+        let transaction = create_and_fund_prioritized_transfer(
+            bank,
+            mint_keypair,
+            &Keypair::new(),
+            &Pubkey::new_unique(),
+            1,
+            1000,
+            bank.last_blockhash(),
+        );
+        banking_packet_sender
+            .send(to_banking_packet_batch(&[transaction]))
+            .unwrap();
+        test_receive_all(&mut scheduler_controller, &decision);
+        assert_eq!(scheduler_controller.container.queue_size(), 1);
     }
 }
 

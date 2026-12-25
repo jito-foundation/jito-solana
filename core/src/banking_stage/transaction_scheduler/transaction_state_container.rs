@@ -1,8 +1,12 @@
 use {
     super::{transaction_priority_id::TransactionPriorityId, transaction_state::TransactionState},
-    crate::banking_stage::scheduler_messages::TransactionId,
+    crate::banking_stage::{
+        scheduler_messages::{MaxAge, TransactionId},
+        transaction_scheduler::bam_scheduler::MAX_PACKETS_PER_BUNDLE,
+    },
     agave_transaction_view::resolved_transaction_view::ResolvedTransactionView,
     slab::{Slab, VacantEntry},
+    smallvec::SmallVec,
     solana_perf::packet::bytes::Bytes,
     solana_pubkey::{Pubkey, PubkeyHasherBuilder},
     solana_runtime_transaction::{
@@ -43,11 +47,31 @@ use {
 pub(crate) struct TransactionStateContainer<Tx: StaticTransactionWithMeta> {
     capacity: usize,
     priority_queue: BTreeSet<TransactionPriorityId>,
-    id_to_transaction_state: Slab<TransactionState<Tx>>,
+    id_to_transaction_state: Slab<BatchIdOrTransactionState<Tx>>,
     next_arrival_order: u64,
     held_transactions: Vec<TransactionPriorityId>,
     nonces_in_use: HashMap<Pubkey, TransactionPriorityId, PubkeyHasherBuilder>,
 }
+
+struct BatchInfo {
+    priority: u64,
+    arrival_order: u64,
+    revert_on_error: bool,
+    max_schedule_slot: u64,
+    seq_id: u32,
+    transaction_ids: SmallVec<[TransactionId; MAX_PACKETS_PER_BUNDLE]>,
+}
+
+enum BatchIdOrTransactionState<Tx: StaticTransactionWithMeta> {
+    Batch(BatchInfo),
+    TransactionState(TransactionState<Tx>),
+}
+
+// Batches must not grow the slab entry.
+const _: () = assert!(
+    size_of::<BatchIdOrTransactionState<RuntimeTransactionView>>()
+        <= size_of::<TransactionState<RuntimeTransactionView>>()
+);
 
 pub(crate) trait StateContainer<Tx: StaticTransactionWithMeta> {
     /// Create a new `TransactionStateContainer` with the given capacity.
@@ -70,6 +94,21 @@ pub(crate) trait StateContainer<Tx: StaticTransactionWithMeta> {
     /// Get reference to `SanitizedTransactionTTL` by id.
     /// Panics if the transaction does not exist.
     fn get_transaction(&self, id: TransactionId) -> Option<&Tx>;
+
+    /// Get the transaction ids and metadata for a batch id.
+    ///
+    /// `BamReceiveAndBuffer::prevalidate_batches` rejects `AtomicTxnBatch`es with
+    /// more than MAX_PACKETS_PER_BUNDLE packets before they reach
+    /// `TransactionStateContainer::insert_new_batch`.
+    fn get_batch(
+        &self,
+        id: TransactionId,
+    ) -> Option<(
+        &SmallVec<[TransactionId; MAX_PACKETS_PER_BUNDLE]>,
+        bool,
+        u64,
+        u32,
+    )>;
 
     /// Retries a transaction - inserts transaction back into map.
     /// This transitions the transaction to `Unprocessed` state.
@@ -172,13 +211,41 @@ impl<Tx: StaticTransactionWithMeta> StateContainer<Tx> for TransactionStateConta
         &mut self,
         id: TransactionId,
     ) -> Option<&mut TransactionState<Tx>> {
-        self.id_to_transaction_state.get_mut(id)
+        match self.id_to_transaction_state.get_mut(id) {
+            Some(BatchIdOrTransactionState::Batch { .. }) => None,
+            Some(BatchIdOrTransactionState::TransactionState(state)) => Some(state),
+            None => None,
+        }
     }
 
     fn get_transaction(&self, id: TransactionId) -> Option<&Tx> {
-        self.id_to_transaction_state
-            .get(id)
-            .map(|state| state.transaction())
+        let batch_or_txn = self.id_to_transaction_state.get(id)?;
+        match batch_or_txn {
+            BatchIdOrTransactionState::Batch { .. } => None,
+            BatchIdOrTransactionState::TransactionState(state) => Some(state.transaction()),
+        }
+    }
+
+    fn get_batch(
+        &self,
+        id: TransactionId,
+    ) -> Option<(
+        &SmallVec<[TransactionId; MAX_PACKETS_PER_BUNDLE]>,
+        bool,
+        u64,
+        u32,
+    )> {
+        let Some(BatchIdOrTransactionState::Batch(batch_info)) =
+            self.id_to_transaction_state.get(id)
+        else {
+            return None;
+        };
+        Some((
+            &batch_info.transaction_ids,
+            batch_info.revert_on_error,
+            batch_info.max_schedule_slot,
+            batch_info.seq_id,
+        ))
     }
 
     fn push_ids_into_queue(
@@ -211,6 +278,9 @@ impl<Tx: StaticTransactionWithMeta> StateContainer<Tx> for TransactionStateConta
     }
 
     fn remove_by_id(&mut self, id: TransactionId) {
+        if !self.id_to_transaction_state.contains(id) {
+            return;
+        }
         let priority_id = self.remove_state(id);
         // Remove from queue if present. May not be present if the transaction was already popped
         // (in-flight/scheduling).
@@ -260,7 +330,9 @@ impl<Tx: StaticTransactionWithMeta> StateContainer<Tx> for TransactionStateConta
         priority_id: TransactionPriorityId,
     ) {
         self.nonces_in_use.insert(*nonce_address, priority_id);
-        if let Some(state) = self.id_to_transaction_state.get_mut(priority_id.id) {
+        if let Some(BatchIdOrTransactionState::TransactionState(state)) =
+            self.id_to_transaction_state.get_mut(priority_id.id)
+        {
             state.set_nonce_address(Some(*nonce_address))
         } else {
             debug_assert!(false, "transaction must exist");
@@ -281,8 +353,62 @@ impl<Tx: StaticTransactionWithMeta> TransactionStateContainer<Tx> {
         let priority = state.priority();
         let entry = self.get_vacant_map_entry();
         let transaction_id = entry.key();
-        entry.insert(state);
+        entry.insert(BatchIdOrTransactionState::TransactionState(state));
         TransactionPriorityId::new(priority, arrival_order, transaction_id)
+    }
+
+    /// Will try to insert a new batch of transactions if there is enough
+    /// free slab capacity for all transactions plus one batch metadata entry.
+    /// If successful, returns the batch id; otherwise returns `None`.
+    /// Note: will not evict existing transactions to make room for the batch (unlike `insert_new_transaction`).
+    pub(crate) fn insert_new_batch(
+        &mut self,
+        txns_max_age: SmallVec<[(Tx, MaxAge); MAX_PACKETS_PER_BUNDLE]>,
+        priority: u64,
+        revert_on_error: bool,
+        max_schedule_slot: u64,
+        seq_id: u32,
+    ) -> Option<usize> {
+        let entries_required = txns_max_age.len().saturating_add(1); // add entry for BatchInfo
+        let available_entries = self
+            .id_to_transaction_state
+            .capacity()
+            .saturating_sub(self.id_to_transaction_state.len());
+        if entries_required > available_entries {
+            return None;
+        }
+
+        let arrival_order = self.next_arrival_order;
+        self.next_arrival_order = self.next_arrival_order.wrapping_add(1);
+        let transaction_ids = txns_max_age
+            .into_iter()
+            .map(|(txn, max_age)| {
+                let entry = self.get_vacant_map_entry();
+                let transaction_id: TransactionId = entry.key();
+                entry.insert(BatchIdOrTransactionState::TransactionState(
+                    TransactionState::new(txn, max_age, priority, 0),
+                ));
+                transaction_id
+            })
+            .collect();
+        let entry = self.get_vacant_map_entry();
+        let batch_id = entry.key();
+        entry.insert(BatchIdOrTransactionState::Batch(BatchInfo {
+            priority,
+            arrival_order,
+            revert_on_error,
+            max_schedule_slot,
+            seq_id,
+            transaction_ids,
+        }));
+
+        self.priority_queue.insert(TransactionPriorityId::new(
+            priority,
+            arrival_order,
+            batch_id,
+        ));
+
+        Some(batch_id)
     }
 
     /// Insert a new transaction into the container's queues and maps.
@@ -308,23 +434,37 @@ impl<Tx: StaticTransactionWithMeta> TransactionStateContainer<Tx> {
         self.push_ids_into_queue(std::iter::once(priority_id)) > 0
     }
 
-    fn get_vacant_map_entry(&mut self) -> VacantEntry<'_, TransactionState<Tx>> {
+    fn get_vacant_map_entry(&mut self) -> VacantEntry<'_, BatchIdOrTransactionState<Tx>> {
         assert!(self.id_to_transaction_state.len() < self.id_to_transaction_state.capacity());
         self.id_to_transaction_state.vacant_entry()
     }
 
     fn remove_state(&mut self, id: TransactionId) -> TransactionPriorityId {
-        let state = self.id_to_transaction_state.remove(id);
-        let priority_id = TransactionPriorityId::new(state.priority(), state.arrival_order(), id);
+        match self.id_to_transaction_state.remove(id) {
+            BatchIdOrTransactionState::TransactionState(state) => {
+                let priority_id =
+                    TransactionPriorityId::new(state.priority(), state.arrival_order(), id);
 
-        if let Some(nonce_address) = state.nonce_address()
-            && let Entry::Occupied(entry) = self.nonces_in_use.entry(*nonce_address)
-            && *entry.get() == priority_id
-        {
-            entry.remove();
+                if let Some(nonce_address) = state.nonce_address()
+                    && let Entry::Occupied(entry) = self.nonces_in_use.entry(*nonce_address)
+                    && *entry.get() == priority_id
+                {
+                    entry.remove();
+                }
+
+                priority_id
+            }
+            BatchIdOrTransactionState::Batch(batch_info) => {
+                let priority_id =
+                    TransactionPriorityId::new(batch_info.priority, batch_info.arrival_order, id);
+                for transaction_id in batch_info.transaction_ids {
+                    if self.id_to_transaction_state.contains(transaction_id) {
+                        self.remove_state(transaction_id);
+                    }
+                }
+                priority_id
+            }
         }
-
-        priority_id
     }
 }
 
@@ -419,7 +559,10 @@ mod tests {
             container
                 .id_to_transaction_state
                 .iter()
-                .map(|ts| ts.1.priority())
+                .map(|ts| match ts.1 {
+                    BatchIdOrTransactionState::Batch(_) => panic!("unexpected batch id"),
+                    BatchIdOrTransactionState::TransactionState(state) => state.priority(),
+                })
                 .next()
                 .unwrap(),
             4
@@ -641,5 +784,73 @@ mod tests {
         container.remove_by_id(popped.id);
         assert!(container.get_transaction(popped.id).is_none());
         assert!(container.is_empty());
+    }
+
+    #[test]
+    fn test_batch() {
+        let mut container = TransactionStateContainer::with_capacity(5);
+        let mut transaction_max_ages = SmallVec::with_capacity(5);
+        for priority in 0..5 {
+            let (transaction, max_age, _, _) = test_transaction(priority);
+            transaction_max_ages.push((transaction, max_age));
+        }
+
+        // Insert a batch of transactions.
+        let batch_id = container.insert_new_batch(transaction_max_ages, 10, true, 0, 7);
+        assert!(batch_id.is_some());
+        assert_eq!(container.priority_queue.len(), 1);
+        assert_eq!(container.id_to_transaction_state.len(), 6);
+
+        // Get the batch id and revert_on_error flag.
+        let batch_id = batch_id.unwrap();
+        let (batch, revert_on_error, slot, seq_id) = container.get_batch(batch_id).unwrap();
+        assert_eq!(batch.len(), 5);
+        assert!(revert_on_error);
+        assert_eq!(slot, 0);
+        assert_eq!(seq_id, 7);
+
+        // Remove a batch of transactions.
+        let batch_id = container.pop().unwrap();
+        container.remove_by_id(batch_id.id);
+        assert_eq!(container.priority_queue.len(), 0);
+        assert_eq!(container.id_to_transaction_state.len(), 0);
+    }
+
+    fn insert_dummy_batch_entries<Tx: StaticTransactionWithMeta>(
+        container: &mut TransactionStateContainer<Tx>,
+        target_len: usize,
+    ) {
+        while container.id_to_transaction_state.len() < target_len {
+            let entry = container.get_vacant_map_entry();
+            entry.insert(BatchIdOrTransactionState::Batch(BatchInfo {
+                priority: 0,
+                arrival_order: 0,
+                revert_on_error: false,
+                max_schedule_slot: 0,
+                seq_id: 0,
+                transaction_ids: SmallVec::new(),
+            }));
+        }
+    }
+
+    #[test_case::test_case(2, true; "exact_fit")]
+    #[test_case::test_case(1, false; "over_capacity")]
+    fn test_insert_new_batch_capacity(free_entries: usize, fits: bool) {
+        let mut container = TransactionStateContainer::with_capacity(1);
+        let map_capacity = container.id_to_transaction_state.capacity();
+        let target_len = map_capacity - free_entries;
+        insert_dummy_batch_entries(&mut container, target_len);
+
+        let (transaction, max_age, _, _) = test_transaction(10);
+        let mut txns_max_age = SmallVec::new();
+        txns_max_age.push((transaction, max_age));
+
+        let batch_id = container.insert_new_batch(txns_max_age, 10, true, 0, 0);
+        assert_eq!(batch_id.is_some(), fits);
+        assert_eq!(
+            container.id_to_transaction_state.len(),
+            if fits { map_capacity } else { target_len }
+        );
+        assert_eq!(container.priority_queue.is_empty(), !fits);
     }
 }

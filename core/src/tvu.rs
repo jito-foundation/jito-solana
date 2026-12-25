@@ -224,6 +224,7 @@ impl Tvu {
         votor_init: AlpenglowInitializationState,
         reward_aggregates_sender: Sender<RewardInput>,
         vote_history_service_exit_backpressure: Option<Arc<AtomicBool>>,
+        shred_receivers: solana_turbine::ShredReceivers,
     ) -> Result<Self, String> {
         let TvuSockets {
             repair: repair_socket,
@@ -367,6 +368,7 @@ impl Tvu {
             rpc_subscriptions.clone(),
             slot_status_notifier.clone(),
             tvu_config.turbine_xdp_sender,
+            shred_receivers,
         );
 
         let shred_sigverify = solana_turbine::sigverify_shreds::spawn_shred_sigverify(
@@ -769,6 +771,7 @@ pub mod tests {
             },
             reward_vote_aggregates_sender,
             None,
+            solana_turbine::ShredReceivers::default(),
         )
         .expect("assume success");
         // Blockstore intentionally works without a first-shred consumer, so deleting TVU's

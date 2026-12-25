@@ -48,15 +48,31 @@ impl DecisionMaker {
         }
     }
 
+    #[inline]
     pub(crate) fn make_consume_or_forward_decision(&self) -> BufferedPacketsDecision {
         self.make_consume_or_forward_decision_at(Instant::now())
     }
 
+    #[inline]
+    pub(crate) fn make_atomic_consume_or_forward_decision(&self) -> BufferedPacketsDecision {
+        self.make_decision_at(Instant::now(), true)
+    }
+
     fn make_consume_or_forward_decision_at(&self, now: Instant) -> BufferedPacketsDecision {
+        self.make_decision_at(now, false)
+    }
+
+    fn make_decision_at(&self, now: Instant, require_atomic_bank: bool) -> BufferedPacketsDecision {
         let state = self.shared_leader_state.load();
 
         if let Some(working_bank) = state.working_bank() {
-            BufferedPacketsDecision::Consume(working_bank.clone())
+            if require_atomic_bank && !state.atomic_batches_enabled() {
+                BufferedPacketsDecision::Hold
+            } else {
+                BufferedPacketsDecision::Consume(working_bank.clone())
+            }
+        } else if state.bank_slot().is_some() {
+            BufferedPacketsDecision::Hold
         } else {
             self.make_decision_alpenglow(&state, now)
         }
@@ -189,5 +205,64 @@ mod tests {
             decision_maker.make_consume_or_forward_decision_at(started_at),
             BufferedPacketsDecision::Consume(_)
         );
+    }
+
+    #[test]
+    fn test_make_atomic_consume_or_forward_decision() {
+        let bank = Arc::new(Bank::default_for_tests());
+
+        let mut shared_leader_state = SharedLeaderState::new(0, None, None);
+        let decision_maker = DecisionMaker::new(
+            shared_leader_state.clone(),
+            SharedAlpenglowSlotClock::default(),
+        );
+
+        // No active bank.
+        shared_leader_state.store(Arc::new(LeaderState::new_with_atomic_batches_enabled(
+            None, 0, None, None, false,
+        )));
+        assert_matches!(
+            decision_maker.make_atomic_consume_or_forward_decision(),
+            BufferedPacketsDecision::Forward
+        );
+
+        // Active bank.
+        shared_leader_state.store(Arc::new(LeaderState::new(
+            Some(bank.clone()),
+            0,
+            None,
+            None,
+        )));
+        assert_matches!(
+            decision_maker.make_atomic_consume_or_forward_decision(),
+            BufferedPacketsDecision::Consume(_)
+        );
+
+        shared_leader_state.store(Arc::new(LeaderState::new_with_atomic_batches_enabled(
+            Some(bank.clone()),
+            0,
+            None,
+            None,
+            false,
+        )));
+        assert_matches!(
+            decision_maker.make_consume_or_forward_decision(),
+            BufferedPacketsDecision::Consume(_)
+        );
+        assert_matches!(
+            decision_maker.make_atomic_consume_or_forward_decision(),
+            BufferedPacketsDecision::Hold
+        );
+        shared_leader_state.load().enable_atomic_batches();
+        assert_matches!(
+            decision_maker.make_atomic_consume_or_forward_decision(),
+            BufferedPacketsDecision::Consume(_)
+        );
+
+        shared_leader_state.set_bank_replacement();
+        assert!(matches!(
+            decision_maker.make_consume_or_forward_decision(),
+            BufferedPacketsDecision::Hold
+        ));
     }
 }
