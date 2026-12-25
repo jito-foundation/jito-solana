@@ -89,19 +89,21 @@ pub(crate) fn transaction_error(index: usize, reason: TransactionErrorReason) ->
     })
 }
 
-pub(crate) fn send_not_committed(
+pub(crate) fn not_committed(reason: Reason) -> atomic_txn_batch_result::Result {
+    atomic_txn_batch_result::Result::NotCommitted(NotCommitted {
+        reason: Some(reason),
+    })
+}
+
+pub(crate) fn send_result(
     response_sender: &TokioSender<BamOutboundMessage>,
     seq_id: u32,
-    reason: Reason,
+    result: atomic_txn_batch_result::Result,
 ) {
     let _ = response_sender.try_send(BamOutboundMessage::AtomicTxnBatchResult(
         AtomicTxnBatchResult {
             seq_id,
-            result: Some(atomic_txn_batch_result::Result::NotCommitted(
-                NotCommitted {
-                    reason: Some(reason),
-                },
-            )),
+            result: Some(result),
         },
     ));
 }

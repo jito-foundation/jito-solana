@@ -16,12 +16,12 @@ use {
             qos_service::QosService,
             scheduler_messages::{
                 ConsumeWork, FinishedConsumeWork, NotCommittedReason, TransactionBatchId,
-                TransactionResult,
+                TransactionId, TransactionResult,
             },
             transaction_scheduler::{
                 bam_utils::{
-                    convert_txn_error_to_proto, recover_dependent_nonce_error, send_not_committed,
-                    transaction_error,
+                    convert_txn_error_to_proto, not_committed, recover_dependent_nonce_error,
+                    send_result, transaction_error,
                 },
                 scheduler_common::SchedulingCommon,
             },
@@ -31,8 +31,7 @@ use {
     crossbeam_channel::{Receiver, Sender},
     histogram::Histogram,
     jito_protos::proto::bam_types::{
-        AtomicTxnBatchResult, Committed, NotCommitted, SchedulingError, atomic_txn_batch_result,
-        not_committed::Reason,
+        Committed, SchedulingError, atomic_txn_batch_result, not_committed::Reason,
     },
     prio_graph::{AccessKind, GraphNode, PrioGraph},
     smallvec::SmallVec,
@@ -267,22 +266,21 @@ impl<Tx: TransactionWithMeta> BamScheduler<Tx> {
         let slot = working_bank.slot();
 
         while let Some(next_batch_id) = container.pop() {
-            let Some((batch_ids, _, max_schedule_slot, seq_id)) =
-                container.get_batch(next_batch_id.id)
-            else {
+            let Some(batch) = container.get_batch(next_batch_id.id) else {
                 error!("Batch {} not found in container", next_batch_id.id);
                 container.remove_by_id(next_batch_id.id);
                 continue;
             };
 
-            if max_schedule_slot < slot {
+            if batch.max_schedule_slot < slot {
                 // If the slot has changed, we cannot schedule this batch
-                self.send_no_leader_slot_bundle_result(seq_id);
-                container.remove_by_id(next_batch_id.id);
+                self.reject_outside_leader_slot(container, next_batch_id.id);
                 continue;
             }
 
-            let txns = batch_ids
+            let seq_id = batch.seq_id;
+            let txns = batch
+                .transaction_ids
                 .iter()
                 .filter_map(|txn_id| container.get_transaction(*txn_id))
                 .collect::<SmallVec<[&Tx; MAX_PACKETS_PER_BUNDLE]>>();
@@ -292,7 +290,8 @@ impl<Tx: TransactionWithMeta> BamScheduler<Tx> {
                 container.remove_by_id(next_batch_id.id);
                 self.num_cleaned += 1;
 
-                self.send_back_result(
+                send_result(
+                    &self.response_sender,
                     seq_id,
                     Self::not_committed_result(index, NotCommittedReason::Error(err)),
                 );
@@ -393,24 +392,30 @@ impl<Tx: TransactionWithMeta> BamScheduler<Tx> {
                 (batch_id, id)
             };
 
-            let Some((batch_ids, revert_on_error, _, seq_id)) = container.get_batch(id.id) else {
+            let Some(batch) = container.get_batch(id.id) else {
                 error!("Batch {} not found in container", id.id);
                 container.remove_by_id(id.id);
                 self.prio_graph.unblock(&id);
                 continue;
             };
+            let (seq_id, revert_on_error) = (batch.seq_id, batch.revert_on_error);
 
             // Insertion checked slot expiry; a slot change drains the graph and pending head.
             // Validate borrowed transactions before allocating or acquiring a work object.
             let check_error = {
                 let mut txns = SmallVec::<[&Tx; MAX_PACKETS_PER_BUNDLE]>::new();
-                let missing = batch_ids.iter().enumerate().find_map(|(index, txn_id)| {
-                    let Some(tx) = container.get_transaction(*txn_id) else {
-                        return Some((index, TransactionError::SanitizeFailure));
-                    };
-                    txns.push(tx);
-                    None
-                });
+                let missing =
+                    batch
+                        .transaction_ids
+                        .iter()
+                        .enumerate()
+                        .find_map(|(index, txn_id)| {
+                            let Some(tx) = container.get_transaction(*txn_id) else {
+                                return Some((index, TransactionError::SanitizeFailure));
+                            };
+                            txns.push(tx);
+                            None
+                        });
                 missing.or_else(|| self.check_transactions(admission_bank, &txns))
             };
             if let Some((index, err)) = check_error {
@@ -418,7 +423,8 @@ impl<Tx: TransactionWithMeta> BamScheduler<Tx> {
                 self.insertion_to_prio_graph_time.remove(&seq_id);
                 container.remove_by_id(id.id);
                 self.prio_graph.unblock(&id);
-                self.send_back_result(
+                send_result(
+                    &self.response_sender,
                     seq_id,
                     Self::not_committed_result(index, NotCommittedReason::Error(err)),
                 );
@@ -437,7 +443,7 @@ impl<Tx: TransactionWithMeta> BamScheduler<Tx> {
                     target_slot: 0,
                     admission: None,
                 });
-            work.ids.extend(batch_ids);
+            work.ids.extend(&batch.transaction_ids);
             // The entries were checked above and the container is exclusively borrowed.
             for (transaction, max_age) in work.ids.iter().filter_map(|txn_id| {
                 container
@@ -533,21 +539,18 @@ impl<Tx: TransactionWithMeta> BamScheduler<Tx> {
         self.reusable_consume_work.push(work);
     }
 
-    fn send_no_leader_slot_bundle_result(&mut self, seq_id: u32) {
-        self.num_cleared += 1;
-        let reason = Reason::SchedulingError(SchedulingError::OutsideLeaderSlot as i32);
-        send_not_committed(&self.response_sender, seq_id, reason);
-    }
-
-    fn send_back_result(&self, seq_id: u32, result: atomic_txn_batch_result::Result) {
-        let _ = self
-            .response_sender
-            .try_send(BamOutboundMessage::AtomicTxnBatchResult(
-                AtomicTxnBatchResult {
-                    seq_id,
-                    result: Some(result),
-                },
-            ));
+    /// Drops a batch whose slot has ended and tells BAM.
+    fn reject_outside_leader_slot(
+        &mut self,
+        container: &mut impl StateContainer<Tx>,
+        id: TransactionId,
+    ) {
+        if let Some(batch) = container.get_batch(id) {
+            self.num_cleared += 1;
+            let reason = Reason::SchedulingError(SchedulingError::OutsideLeaderSlot as i32);
+            send_result(&self.response_sender, batch.seq_id, not_committed(reason));
+        }
+        container.remove_by_id(id);
     }
 
     /// Generates a `bundle_result::Result` based on the processed results for 'revert_on_error' batches.
@@ -604,9 +607,7 @@ impl<Tx: TransactionWithMeta> BamScheduler<Tx> {
                 transaction_error(index, convert_txn_error_to_proto(err))
             }
         };
-        atomic_txn_batch_result::Result::NotCommitted(NotCommitted {
-            reason: Some(reason),
-        })
+        not_committed(reason)
     }
 
     fn maybe_bank_boundary_actions(&mut self, container: &mut impl StateContainer<Tx>) {
@@ -628,10 +629,7 @@ impl<Tx: TransactionWithMeta> BamScheduler<Tx> {
         // Drain container and send back 'retryable'
         if self.slot.is_none() {
             while let Some(next_batch_id) = container.pop() {
-                if let Some((_, _, _, seq_id)) = container.get_batch(next_batch_id.id) {
-                    self.send_no_leader_slot_bundle_result(seq_id);
-                }
-                container.remove_by_id(next_batch_id.id);
+                self.reject_outside_leader_slot(container, next_batch_id.id);
             }
         }
 
@@ -639,10 +637,7 @@ impl<Tx: TransactionWithMeta> BamScheduler<Tx> {
         // below reaches their dependents, and report the same result as other queued work.
         while let Some((_, (pending_id, _))) = self.pending_admission.pop_first() {
             self.prio_graph.unblock(&pending_id);
-            if let Some((_, _, _, seq_id)) = container.get_batch(pending_id.id) {
-                self.send_no_leader_slot_bundle_result(seq_id);
-            }
-            container.remove_by_id(pending_id.id);
+            self.reject_outside_leader_slot(container, pending_id.id);
         }
         // Unblock all transactions blocked by inflight batches
         // and then drain the prio-graph
@@ -652,10 +647,7 @@ impl<Tx: TransactionWithMeta> BamScheduler<Tx> {
             }
         }
         while let Some((next_batch_id, _)) = self.prio_graph.pop_and_unblock() {
-            if let Some((_, _, _, seq_id)) = container.get_batch(next_batch_id.id) {
-                self.send_no_leader_slot_bundle_result(seq_id);
-            }
-            container.remove_by_id(next_batch_id.id);
+            self.reject_outside_leader_slot(container, next_batch_id.id);
         }
 
         self.prio_graph.clear();
@@ -828,7 +820,11 @@ impl<Tx: TransactionWithMeta> Scheduler<Tx> for BamScheduler<Tx> {
                         }
                     }
                 };
-                self.send_back_result(inflight_batch_info.seq_id, bundle_result);
+                send_result(
+                    &self.response_sender,
+                    inflight_batch_info.seq_id,
+                    bundle_result,
+                );
             }
 
             // The admission bank stays unchanged until every inflight batch returns.
@@ -955,13 +951,11 @@ mod tests {
         tx_infos: Vec<(&Keypair, Vec<Pubkey>, u32, u64)>,
     ) -> TransactionStateContainer<Tx> {
         let mut container = TransactionStateContainer::with_capacity(10 * 1024);
-        // Production inserts every BAM batch at priority 0, so arrival order decides.
         for (from_keypair, to_pubkeys, seq_id, max_schedule_slot) in tx_infos {
             let transaction =
                 prioritized_tranfers(from_keypair, to_pubkeys, 1000, u64::from(seq_id));
             container.insert_new_batch(
                 std::iter::once((transaction, MaxAge::MAX)).collect(),
-                0,
                 false,
                 max_schedule_slot,
                 seq_id,
@@ -985,9 +979,7 @@ mod tests {
         test.scheduler.shared_leader_state = shared_leader_state.clone();
         test.scheduler.extra_checks_enabled = false;
         let mut container = TransactionStateContainer::with_capacity(10 * 1024);
-        for (fifo_index, (revert_on_error, seq_id)) in
-            [(true, 71), (false, 72)].into_iter().enumerate()
-        {
+        for (revert_on_error, seq_id) in [(true, 71), (false, 72)] {
             let transaction = prioritized_tranfers(
                 &Keypair::new(),
                 [Pubkey::new_unique()],
@@ -997,7 +989,6 @@ mod tests {
             container
                 .insert_new_batch(
                     smallvec::smallvec![(transaction, MaxAge::MAX)],
-                    u64::MAX - fifo_index as u64,
                     revert_on_error,
                     bank.slot(),
                     seq_id,
@@ -1046,18 +1037,8 @@ mod tests {
             bank.last_blockhash(),
         );
         let mut container = TransactionStateContainer::with_capacity(10);
-        container
-            .insert_new_batch(
-                smallvec::smallvec![(
-                    RuntimeTransaction::from_transaction_for_tests(transaction),
-                    MaxAge::MAX
-                )],
-                u64::MAX,
-                false,
-                bank.slot(),
-                1,
-            )
-            .unwrap();
+        let transaction = RuntimeTransaction::from_transaction_for_tests(transaction);
+        insert_admission_batch(&mut container, [transaction], 1);
         test.receive_completed(&mut container);
         // BankForks still exposes a different bank which cannot validate this blockhash.
         assert_ne!(
@@ -1255,26 +1236,12 @@ mod tests {
         // One batch, two transactions sharing a writable account: both are
         // signed by `keypair_a`, so both write its fee-payer account (index 0).
         let keypair_a = Keypair::new();
-        let priority = u64::MAX;
         let mut container = TransactionStateContainer::with_capacity(10 * 1024);
-        container.insert_new_batch(
-            [1000, 2000]
-                .into_iter()
-                .map(|lamports| {
-                    (
-                        prioritized_tranfers(
-                            &keypair_a,
-                            [Pubkey::new_unique()],
-                            lamports,
-                            priority,
-                        ),
-                        MaxAge::MAX,
-                    )
-                })
-                .collect(),
-            priority,
-            false,
-            u64::MAX,
+        insert_admission_batch(
+            &mut container,
+            [1000, 2000].map(|lamports| {
+                prioritized_tranfers(&keypair_a, [Pubkey::new_unique()], lamports, u64::MAX)
+            }),
             0,
         );
         test.receive_completed(&mut container);
@@ -1325,33 +1292,12 @@ mod tests {
     fn test_missing_transaction_rejects_batch_and_unblocks_dependents(missing: &[usize]) {
         let (mut test, bank) = admission_scheduler();
         let payer = Keypair::new();
-        let transaction = || {
-            (
-                prioritized_tranfers(&payer, [Pubkey::new_unique()], 1000, 0),
-                MaxAge::MAX,
-            )
-        };
+        let transaction = || prioritized_tranfers(&payer, [Pubkey::new_unique()], 1000, 0);
         let mut container = TransactionStateContainer::with_capacity(8);
-        let malformed = container
-            .insert_new_batch(
-                [transaction(), transaction()].into_iter().collect(),
-                u64::MAX,
-                true,
-                u64::MAX,
-                0,
-            )
-            .unwrap();
-        let dependent = container
-            .insert_new_batch(
-                std::iter::once(transaction()).collect(),
-                u64::MAX - 1,
-                false,
-                u64::MAX,
-                1,
-            )
-            .unwrap();
-        let malformed_ids = container.get_batch(malformed).unwrap().0.clone();
-        let dependent_ids = container.get_batch(dependent).unwrap().0.clone();
+        let malformed = insert_admission_batch(&mut container, [transaction(), transaction()], 0);
+        let dependent = insert_admission_batch(&mut container, [transaction()], 1);
+        let ids = |id| container.get_batch(id).unwrap().transaction_ids.clone();
+        let (malformed_ids, dependent_ids) = (ids(malformed), ids(dependent));
         test.receive_completed(&mut container);
         test.scheduler.pull_into_prio_graph(&mut container, &bank);
         // Keep the graph dependency and batch IDs, but remove the referenced transaction states.
@@ -1435,21 +1381,15 @@ mod tests {
         container: &mut TransactionStateContainer<Tx>,
         transactions: impl IntoIterator<Item = Tx>,
         seq_id: u32,
-    ) {
+    ) -> usize {
         let transactions: smallvec::SmallVec<[_; super::MAX_PACKETS_PER_BUNDLE]> = transactions
             .into_iter()
             .map(|tx| (tx, MaxAge::MAX))
             .collect();
         let revert_on_error = transactions.len() > 1;
         container
-            .insert_new_batch(
-                transactions,
-                u64::MAX - u64::from(seq_id),
-                revert_on_error,
-                u64::MAX,
-                seq_id,
-            )
-            .unwrap();
+            .insert_new_batch(transactions, revert_on_error, u64::MAX, seq_id)
+            .unwrap()
     }
 
     fn set_block_cost_limit(bank: &Bank, block_cost: u64) {
@@ -1792,7 +1732,6 @@ mod tests {
                 .into_iter()
                 .map(|tx| (tx, MaxAge::MAX))
                 .collect(),
-                u64::MAX - 1,
                 revert_on_error,
                 u64::MAX,
                 1,
@@ -2155,7 +2094,6 @@ mod tests {
                             )
                         })
                         .collect(),
-                    1,
                     true,
                     u64::MAX,
                     7,

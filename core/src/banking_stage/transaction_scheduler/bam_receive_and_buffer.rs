@@ -16,8 +16,8 @@ use {
             transaction_scheduler::{
                 bam_scheduler::{MAX_PACKETS_PER_BUNDLE, bounded_histogram},
                 bam_utils::{
-                    convert_txn_error_to_proto, recover_dependent_nonce_error, send_not_committed,
-                    transaction_error,
+                    convert_txn_error_to_proto, not_committed, recover_dependent_nonce_error,
+                    send_result, transaction_error,
                 },
                 receive_and_buffer::{
                     DisconnectedError, PacketHandlingError, ReceivingStats, calculate_max_age,
@@ -292,7 +292,7 @@ impl BamReceiveAndBuffer {
                 );
 
                 if let Err((reason, seq_id)) = result {
-                    send_not_committed(&response_sender, seq_id, reason);
+                    send_result(&response_sender, seq_id, not_committed(reason));
                 }
             }
             debug_assert_eq!(verification_result_offset, verification_results.len());
@@ -323,7 +323,7 @@ impl BamReceiveAndBuffer {
 
     fn send_scheduling_error_txn_batch_result(&self, seq_id: u32, error: SchedulingError) {
         let reason = Reason::SchedulingError(error as i32);
-        send_not_committed(&self.response_sender, seq_id, reason);
+        send_result(&self.response_sender, seq_id, not_committed(reason));
     }
 
     fn should_buffer_batches(&self) -> bool {
@@ -699,9 +699,9 @@ impl ReceiveAndBuffer for BamReceiveAndBuffer {
         ) || self.should_buffer_batches();
         if !buffering {
             while let Some(next_batch_id) = container.pop() {
-                if let Some((_, _, _, seq_id)) = container.get_batch(next_batch_id.id) {
+                if let Some(batch) = container.get_batch(next_batch_id.id) {
                     self.send_scheduling_error_txn_batch_result(
-                        seq_id,
+                        batch.seq_id,
                         SchedulingError::OutsideLeaderSlot,
                     );
                 }
@@ -747,8 +747,6 @@ impl ReceiveAndBuffer for BamReceiveAndBuffer {
             } else if container
                 .insert_new_batch(
                     batch.txns_max_age,
-                    // FIFO: the container orders equal priorities by arrival.
-                    0,
                     batch.revert_on_error,
                     batch.max_schedule_slot,
                     batch.seq_id,
@@ -1064,7 +1062,7 @@ pub(crate) mod tests {
     }
 
     /// Returns the seq_id and reason of a `NotCommitted` batch result.
-    fn not_committed(response: BamOutboundMessage) -> (u32, Reason) {
+    fn unwrap_not_committed(response: BamOutboundMessage) -> (u32, Reason) {
         let BamOutboundMessage::AtomicTxnBatchResult(AtomicTxnBatchResult {
             seq_id,
             result:
@@ -1081,7 +1079,7 @@ pub(crate) mod tests {
     pub(crate) fn next_not_committed(
         responses: &mut tokio::sync::mpsc::Receiver<BamOutboundMessage>,
     ) -> (u32, Reason) {
-        not_committed(responses.try_recv().expect("a result should be queued"))
+        unwrap_not_committed(responses.try_recv().expect("a result should be queued"))
     }
 
     impl BamReceiveAndBuffer {
@@ -1131,8 +1129,8 @@ pub(crate) mod tests {
     ) {
         for _ in 0..expected_length {
             let id = container.pop().expect("expected queued batch");
-            let (ids, _, _, _) = container.get_batch(id.id).expect("batch must exist");
-            for id in ids {
+            let batch = container.get_batch(id.id).expect("batch must exist");
+            for id in &batch.transaction_ids {
                 assert!(
                     container.get_transaction(*id).is_some(),
                     "transaction must exist"
@@ -1316,7 +1314,7 @@ pub(crate) mod tests {
             }
         };
         assert_eq!(
-            not_committed(response),
+            unwrap_not_committed(response),
             (
                 CAPACITY as u32,
                 Reason::SchedulingError(SchedulingError::ContainerFull as i32)
@@ -1372,7 +1370,7 @@ pub(crate) mod tests {
         let seq_ids = (0..=ATOMIC_TXN_BATCH_BURST)
             .map(|_| {
                 let id = container.pop().unwrap();
-                container.get_batch(id.id).unwrap().3
+                container.get_batch(id.id).unwrap().seq_id
             })
             .collect::<Vec<_>>();
         assert_eq!(
@@ -1463,7 +1461,7 @@ pub(crate) mod tests {
                     .unwrap();
                 let mut seq_ids = Vec::new();
                 while let Some(id) = container.pop() {
-                    seq_ids.push(container.get_batch(id.id).unwrap().3);
+                    seq_ids.push(container.get_batch(id.id).unwrap().seq_id);
                 }
                 assert_eq!(
                     seq_ids,
@@ -1572,7 +1570,7 @@ pub(crate) mod tests {
 
         assert_eq!(num_received, 0);
         verify_container(&mut container, 0);
-        let (seq_id, reason) = not_committed(response_receiver.blocking_recv().unwrap());
+        let (seq_id, reason) = unwrap_not_committed(response_receiver.blocking_recv().unwrap());
         assert_eq!(seq_id, 1);
         assert!(matches!(reason, Reason::DeserializationError(_)));
         exit.store(true, Ordering::Relaxed);
