@@ -80,42 +80,34 @@ impl RelayerStage {
         exit: Arc<AtomicBool>,
     ) -> Self {
         let t_hdl = spawn_runtime_thread("relayer-stage", "solRelayerRt", move || {
-            Self::start(relayer_config, cluster_info, heartbeat_tx, packet_tx, exit)
+            async move {
+                while !exit.load(Ordering::Relaxed) {
+                    // Wait until a valid config is supplied (either initially or by admin rpc)
+                    // Use if!/else here to avoid extra CONNECTION_BACKOFF wait on successful termination
+                    let local_relayer_config = relayer_config.load();
+                    if !Self::is_valid_relayer_config(&local_relayer_config) {
+                        sleep(CONNECTION_BACKOFF).await;
+                    } else if let Err(e) = Self::connect_auth_and_stream(
+                        &local_relayer_config,
+                        &relayer_config,
+                        &cluster_info,
+                        &heartbeat_tx,
+                        &packet_tx,
+                        &exit,
+                    )
+                    .await
+                    {
+                        report_proxy_error(e, "relayer", "relayer_stage-proxy_error");
+                        sleep(CONNECTION_BACKOFF).await;
+                    }
+                }
+            }
         });
         Self { t_hdl }
     }
 
     pub fn join(self) -> thread::Result<()> {
         self.t_hdl.join()
-    }
-
-    async fn start(
-        relayer_config: Arc<ArcSwap<RelayerConfig>>,
-        cluster_info: Arc<ClusterInfo>,
-        heartbeat_tx: Sender<HeartbeatEvent>,
-        packet_tx: agave_wake_channel::Sender<PacketBatch>,
-        exit: Arc<AtomicBool>,
-    ) {
-        while !exit.load(Ordering::Relaxed) {
-            // Wait until a valid config is supplied (either initially or by admin rpc)
-            // Use if!/else here to avoid extra CONNECTION_BACKOFF wait on successful termination
-            let local_relayer_config = relayer_config.load();
-            if !Self::is_valid_relayer_config(&local_relayer_config) {
-                sleep(CONNECTION_BACKOFF).await;
-            } else if let Err(e) = Self::connect_auth_and_stream(
-                &local_relayer_config,
-                &relayer_config,
-                &cluster_info,
-                &heartbeat_tx,
-                &packet_tx,
-                &exit,
-            )
-            .await
-            {
-                report_proxy_error(e, "relayer", "relayer_stage-proxy_error");
-                sleep(CONNECTION_BACKOFF).await;
-            }
-        }
     }
 
     async fn connect_auth_and_stream(
@@ -131,14 +123,16 @@ impl RelayerStage {
         let backend_endpoint = Self::get_endpoint(&local_relayer_config.relayer_url)?;
 
         debug!("connecting to auth: {}", local_relayer_config.relayer_url);
-        let mut auth_refresh_state =
-            auth_client_from_endpoint(&backend_endpoint, keypair.as_ref()).await?;
-
-        datapoint_info!(
-            "relayer_stage-tokens_generated",
-            ("url", local_relayer_config.relayer_url, String),
-            ("count", 1, i64),
-        );
+        let mut auth_refresh_state = auth_client_from_endpoint(
+            &backend_endpoint,
+            keypair.as_ref(),
+            local_relayer_config.relayer_url.clone(),
+            [
+                "relayer_stage-tokens_generated",
+                "relayer_stage-refresh_access_token",
+            ],
+        )
+        .await?;
         debug!(
             "connecting to relayer: {}",
             local_relayer_config.relayer_url
@@ -211,23 +205,7 @@ impl RelayerStage {
                         return Err(ProxyError::RelayerConfigChanged);
                     }
 
-                    let (access_token_refreshed, refresh_token_refreshed) =
-                        auth_refresh_state.maybe_refresh(cluster_info).await?;
-
-                    if access_token_refreshed {
-                        datapoint_info!(
-                            "relayer_stage-refresh_access_token",
-                            ("url", &local_relayer_config.relayer_url, String),
-                            ("count", 1, i64),
-                        );
-                    }
-                    if refresh_token_refreshed {
-                        datapoint_info!(
-                            "relayer_stage-tokens_generated",
-                            ("url", &local_relayer_config.relayer_url, String),
-                            ("count", 1, i64),
-                        );
-                    }
+                    auth_refresh_state.maybe_refresh(cluster_info).await?;
                 }
             }
         }
