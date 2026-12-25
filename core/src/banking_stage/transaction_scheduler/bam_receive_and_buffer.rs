@@ -1048,7 +1048,7 @@ pub(crate) mod tests {
         state.store(Arc::new(LeaderState::new(bank, None)));
     }
 
-    fn send_batches(
+    pub(crate) fn send_batches(
         sender: &crossbeam_channel::Sender<MultipleAtomicTxnBatch>,
         batches: impl IntoIterator<Item = AtomicTxnBatch>,
     ) {
@@ -1102,16 +1102,14 @@ pub(crate) mod tests {
         shared_leader_state: Option<SharedLeaderState>,
         blacklisted_accounts: HashSet<Pubkey>,
     ) -> (
-        Arc<AtomicBool>,
         BamReceiveAndBuffer,
         TransactionStateContainer<RuntimeTransaction<ResolvedTransactionView<Bytes>>>,
         tokio::sync::mpsc::Receiver<BamOutboundMessage>,
     ) {
-        let exit: Arc<AtomicBool> = Arc::new(AtomicBool::new(false));
         let (response_sender, response_receiver) =
             tokio::sync::mpsc::channel::<BamOutboundMessage>(100);
         let receive_and_buffer = BamReceiveAndBuffer::new(
-            exit.clone(),
+            Arc::new(AtomicBool::new(false)),
             Arc::new(AtomicU8::new(BamConnectionState::Connected as u8)),
             receiver,
             response_sender,
@@ -1120,7 +1118,7 @@ pub(crate) mod tests {
             blacklisted_accounts,
         );
         let container = TransactionStateContainer::with_capacity(100);
-        (exit, receive_and_buffer, container, response_receiver)
+        (receive_and_buffer, container, response_receiver)
     }
 
     fn verify_container<Tx: TransactionWithMeta>(
@@ -1341,7 +1339,7 @@ pub(crate) mod tests {
         let (bank_forks, mint) = test_bank_forks();
         let bank = bank_forks.read().unwrap().working_bank();
         let (sender, raw_receiver) = unbounded();
-        let (_exit, mut receiver, _, _) =
+        let (mut receiver, _, _) =
             setup_bam_receive_and_buffer(raw_receiver, bank_forks, None, HashSet::new());
         assert_eq!(
             receiver.parsed_batch_receiver.capacity(),
@@ -1400,13 +1398,12 @@ pub(crate) mod tests {
                 let replacement = bank_forks.read().unwrap().working_bank();
                 let mut shared = SharedLeaderState::new(None);
                 set_leader_bank(&mut shared, Some(replacement.clone()));
-                let (_exit, mut receiver, mut container, mut responses) =
-                    setup_bam_receive_and_buffer(
-                        receiver,
-                        bank_forks,
-                        Some(shared.clone()),
-                        HashSet::new(),
-                    );
+                let (mut receiver, mut container, mut responses) = setup_bam_receive_and_buffer(
+                    receiver,
+                    bank_forks,
+                    Some(shared.clone()),
+                    HashSet::new(),
+                );
                 // Prepare real parsed work synchronously: this test controls delivery at
                 // the receiver boundary, without a deadline on instrumented sigverify.
                 let batches = (70_001..=70_002)
@@ -1496,7 +1493,7 @@ pub(crate) mod tests {
             BamReceiveAndBuffer::select_parsing_bank(&sharable_banks, Some(&parsing_state))
                 .map(|(bank, _)| bank)
         };
-        let (_exit, mut receiver, mut container, mut responses) = setup_bam_receive_and_buffer(
+        let (mut receiver, mut container, mut responses) = setup_bam_receive_and_buffer(
             receiver,
             bank_forks.clone(),
             Some(shared.clone()),
@@ -1559,7 +1556,7 @@ pub(crate) mod tests {
     fn test_receive_and_buffer_invalid_packet() {
         let (bank_forks, _mint_keypair) = test_bank_forks();
         let (sender, receiver) = unbounded();
-        let (exit, mut receive_and_buffer, mut container, mut response_receiver) =
+        let (mut receive_and_buffer, mut container, mut response_receiver) =
             setup_bam_receive_and_buffer(receiver, bank_forks.clone(), None, HashSet::new());
 
         send_batches(&sender, [batch_with_packet_data(Bytes::new())]);
@@ -1573,14 +1570,13 @@ pub(crate) mod tests {
         let (seq_id, reason) = unwrap_not_committed(response_receiver.blocking_recv().unwrap());
         assert_eq!(seq_id, 1);
         assert!(matches!(reason, Reason::DeserializationError(_)));
-        exit.store(true, Ordering::Relaxed);
     }
 
     #[test]
     fn test_receive_and_buffer_accepts_large_v1_when_feature_active() {
         let (bank_forks, mint_keypair) = test_bank_forks();
         let (sender, receiver) = unbounded();
-        let (exit, mut receive_and_buffer, mut container, mut response_receiver) =
+        let (mut receive_and_buffer, mut container, mut response_receiver) =
             setup_bam_receive_and_buffer(receiver, bank_forks.clone(), None, HashSet::new());
         let transaction = large_v1_transfer_transaction(
             &mint_keypair,
@@ -1595,7 +1591,6 @@ pub(crate) mod tests {
 
         verify_container(&mut container, 1);
         assert!(response_receiver.try_recv().is_err());
-        exit.store(true, Ordering::Relaxed);
     }
 
     #[test]
