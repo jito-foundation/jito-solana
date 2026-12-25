@@ -318,6 +318,12 @@ impl Tpu {
         // structurally so changing the shared URL cannot activate BAM in external-scheduler mode.
         let bam_dependencies = scheduler_bindings.is_none().then_some(bam_dependencies);
 
+        let tip_dependencies = TipProcessingDependencies {
+            tip_manager,
+            block_builder_fee_info,
+            cluster_info: cluster_info.clone(),
+            bundle_account_locker: bundle_account_locker.clone(),
+        };
         let banking_stage = BankingStage::new_num_threads(
             block_production_method,
             poh_recorder.clone(),
@@ -334,14 +340,8 @@ impl Tpu {
             prioritization_fee_cache.clone(),
             filter_keys.clone(),
             scheduler_priority_floor,
-            bundle_account_locker.clone(),
-            Some(TipProcessingDependencies {
-                tip_manager: tip_manager.clone(),
-                block_builder_fee_info: block_builder_fee_info.clone(),
-                cluster_info: cluster_info.clone(),
-                bundle_account_locker: bundle_account_locker.clone(),
-            }),
-            bam_dependencies.clone(),
+            bundle_account_locker,
+            bam_dependencies.clone().zip(Some(tip_dependencies.clone())),
         );
 
         #[cfg(unix)]
@@ -368,7 +368,6 @@ impl Tpu {
         );
 
         let bundle_stage = BundleStage::new(
-            cluster_info,
             bank_forks.clone(),
             poh_recorder,
             alpenglow_slot_clock,
@@ -377,9 +376,7 @@ impl Tpu {
             transaction_status_sender,
             log_messages_bytes_limit,
             exit.clone(),
-            tip_manager,
-            bundle_account_locker,
-            &block_builder_fee_info,
+            tip_dependencies,
             bam_enabled,
             prioritization_fee_cache.clone(),
             filter_keys.iter().copied().collect::<AHashSet<_>>(),
