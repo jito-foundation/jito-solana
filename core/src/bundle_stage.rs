@@ -3,7 +3,7 @@
 
 use {
     crate::{
-        bam_dependencies::BamConnectionState,
+        bam_dependencies::{BamConnectionState, TipProcessingDependencies},
         banking_stage::{
             committer::{CommitTransactionDetails, Committer},
             consume_worker::ConsumeWorkerMetrics,
@@ -16,16 +16,12 @@ use {
             bundle_consumer::process_and_record_bundle,
             bundle_storage::{BundleStorage, BundleStorageEntry, BundleStorageError},
         },
-        proxy::block_engine_stage::BlockBuilderFeeInfo,
-        tip_manager::TipManager,
         transaction_recorder::TransactionRecorder,
     },
     agave_votor::slot_clock::SharedAlpenglowSlotClock,
     ahash::HashSet,
-    arc_swap::ArcSwap,
     crossbeam_channel::{Receiver, RecvTimeoutError},
     smallvec::SmallVec,
-    solana_gossip::cluster_info::ClusterInfo,
     solana_measure::measure_us,
     solana_perf::packet::PacketBatch,
     solana_poh::poh_recorder::PohRecorder,
@@ -251,7 +247,6 @@ impl BundleStage {
     #[allow(clippy::new_ret_no_self)]
     #[allow(clippy::too_many_arguments)]
     pub fn new(
-        cluster_info: &Arc<ClusterInfo>,
         bank_forks: Arc<RwLock<BankForks>>,
         poh_recorder: &Arc<RwLock<PohRecorder>>,
         alpenglow_slot_clock: SharedAlpenglowSlotClock,
@@ -260,9 +255,7 @@ impl BundleStage {
         transaction_status_sender: Option<TransactionStatusSender>,
         log_messages_bytes_limit: Option<usize>,
         exit: Arc<AtomicBool>,
-        tip_manager: TipManager,
-        bundle_account_locker: BundleAccountLocker,
-        block_builder_fee_info: &Arc<ArcSwap<BlockBuilderFeeInfo>>,
+        tip_dependencies: TipProcessingDependencies,
         bam_enabled: Arc<AtomicU8>,
         prioritization_fee_cache: Option<Arc<PrioritizationFeeCache>>,
         blacklisted_accounts: HashSet<Pubkey>,
@@ -277,11 +270,12 @@ impl BundleStage {
             committer,
             transaction_recorder,
             log_messages_bytes_limit,
-            bundle_account_locker.execution_account_locks().clone(),
+            tip_dependencies
+                .bundle_account_locker
+                .execution_account_locks()
+                .clone(),
         );
 
-        let block_builder_fee_info = block_builder_fee_info.clone();
-        let cluster_info = cluster_info.clone();
         let sharable_banks = bank_forks.read().unwrap().sharable_banks();
         let bundle_thread = Builder::new()
             .name("solBundleStgTx".to_string())
@@ -293,11 +287,8 @@ impl BundleStage {
                     consumer,
                     exit,
                     blacklisted_accounts,
-                    bundle_account_locker,
-                    tip_manager,
-                    block_builder_fee_info,
+                    tip_dependencies,
                     bam_enabled,
-                    cluster_info,
                 );
             })
             .unwrap();
@@ -317,11 +308,8 @@ impl BundleStage {
         consumer: Consumer,
         exit: Arc<AtomicBool>,
         blacklisted_accounts: HashSet<Pubkey>,
-        bundle_account_locker: BundleAccountLocker,
-        tip_manager: TipManager,
-        block_builder_fee_info: Arc<ArcSwap<BlockBuilderFeeInfo>>,
+        tip_dependencies: TipProcessingDependencies,
         bam_enabled: Arc<AtomicU8>,
-        cluster_info: Arc<ClusterInfo>,
     ) {
         let mut last_metrics_update = Instant::now();
         let mut bundle_storage = BundleStorage::with_capacity(2_000);
@@ -350,13 +338,10 @@ impl BundleStage {
                         &mut decision_maker,
                         &consumer,
                         &mut bundle_storage,
-                        &bundle_account_locker,
+                        &tip_dependencies,
                         &mut bundle_stage_metrics,
                         &mut last_tip_update,
                         &mut tip_upkeep_failed_bank_id,
-                        &block_builder_fee_info,
-                        &tip_manager,
-                        &cluster_info,
                         &consume_worker_metrics
                     ));
                 bundle_stage_metrics.process_buffered_bundles_elapsed_us +=
@@ -460,13 +445,10 @@ impl BundleStage {
         decision_maker: &mut DecisionMaker,
         consumer: &Consumer,
         bundle_storage: &mut BundleStorage,
-        bundle_account_locker: &BundleAccountLocker,
+        tip_dependencies: &TipProcessingDependencies,
         bundle_stage_metrics: &mut BundleStageLoopMetrics,
         last_tip_update: &mut Option<(BankId, bool)>,
         tip_upkeep_failed_bank_id: &mut Option<BankId>,
-        block_builder_fee_info: &Arc<ArcSwap<BlockBuilderFeeInfo>>,
-        tip_manager: &TipManager,
-        cluster_info: &Arc<ClusterInfo>,
         consume_worker_metrics: &ConsumeWorkerMetrics,
     ) {
         match decision_maker.make_atomic_consume_or_forward_decision() {
@@ -476,14 +458,11 @@ impl BundleStage {
                 Self::consume_bundles(
                     &bank,
                     bundle_storage,
-                    bundle_account_locker,
+                    tip_dependencies,
                     consumer,
                     bundle_stage_metrics,
                     last_tip_update,
                     tip_upkeep_failed_bank_id,
-                    block_builder_fee_info,
-                    tip_manager,
-                    cluster_info,
                     consume_worker_metrics,
                 );
             }
@@ -503,16 +482,14 @@ impl BundleStage {
     fn consume_bundles(
         bank: &Arc<Bank>,
         bundle_storage: &mut BundleStorage,
-        bundle_account_locker: &BundleAccountLocker,
+        tip_dependencies: &TipProcessingDependencies,
         consumer: &Consumer,
         bundle_stage_metrics: &mut BundleStageLoopMetrics,
         last_tip_update: &mut Option<(BankId, bool)>,
         tip_upkeep_failed_bank_id: &mut Option<BankId>,
-        block_builder_fee_info: &Arc<ArcSwap<BlockBuilderFeeInfo>>,
-        tip_manager: &TipManager,
-        cluster_info: &Arc<ClusterInfo>,
         consume_worker_metrics: &ConsumeWorkerMetrics,
     ) {
+        let bundle_account_locker = &tip_dependencies.bundle_account_locker;
         if *tip_upkeep_failed_bank_id == Some(bank.bank_id()) {
             return;
         }
@@ -522,11 +499,8 @@ impl BundleStage {
         if *last_tip_update != Some((bank.bank_id(), true)) {
             match Self::handle_tip_programs(
                 bank,
-                bundle_account_locker,
+                tip_dependencies,
                 consumer,
-                tip_manager,
-                cluster_info,
-                block_builder_fee_info,
                 consume_worker_metrics,
             ) {
                 Ok(()) => {
@@ -634,11 +608,13 @@ impl BundleStage {
 
     fn handle_tip_programs(
         bank: &Arc<Bank>,
-        bundle_account_locker: &BundleAccountLocker,
+        TipProcessingDependencies {
+            tip_manager,
+            block_builder_fee_info,
+            cluster_info,
+            bundle_account_locker,
+        }: &TipProcessingDependencies,
         consumer: &Consumer,
-        tip_manager: &TipManager,
-        cluster_info: &Arc<ClusterInfo>,
-        block_builder_fee_info: &Arc<ArcSwap<BlockBuilderFeeInfo>>,
         consume_worker_metrics: &ConsumeWorkerMetrics,
     ) -> BundleExecutionResult<()> {
         // Tip programs fund PDAs with Rent::get().minimum_balance(). When rent is
@@ -804,19 +780,22 @@ mod tests {
             bundle_stage::{
                 bundle_storage::tests::insert_tx, execution_account_locks::ExecutionAccountLocks,
             },
+            proxy::block_engine_stage::BlockBuilderFeeInfo,
             record_channels::{RecordReceiver, record_channels},
             tip_manager::{
-                TipDistributionAccountConfig, TipManagerConfig, tip_payment::JitoTipPaymentConfig,
+                TipDistributionAccountConfig, TipManager, TipManagerConfig,
+                tip_payment::JitoTipPaymentConfig,
             },
         },
         agave_feature_set::FeatureSet,
+        arc_swap::ArcSwap,
         borsh::BorshDeserialize,
         crossbeam_channel::{Sender, bounded},
         solana_account::{AccountSharedData, ReadableAccount},
         solana_cluster_type::ClusterType,
         solana_fee_calculator::{DEFAULT_TARGET_LAMPORTS_PER_SIGNATURE, FeeRateGovernor},
         solana_genesis_config::GenesisConfig,
-        solana_gossip::contact_info::ContactInfo,
+        solana_gossip::{cluster_info::ClusterInfo, contact_info::ContactInfo},
         solana_keypair::Keypair,
         solana_leader_schedule::SlotLeader,
         solana_ledger::{
@@ -829,7 +808,6 @@ mod tests {
         solana_program_binaries::{jito_tip_distribution, jito_tip_payment, spl_programs},
         solana_rent::Rent,
         solana_runtime::genesis_utils::create_genesis_config_with_leader_ex,
-        solana_runtime_transaction::runtime_transaction::RuntimeTransaction,
         solana_signer::Signer,
         solana_svm::{
             transaction_commit_result::TransactionCommitResultExtensions,
@@ -838,18 +816,30 @@ mod tests {
         solana_svm_timings::ExecuteTimings,
         solana_system_transaction::transfer,
         solana_time_utils::timestamp,
-        solana_transaction::sanitized::SanitizedTransaction,
         solana_vote_program::vote_state::VoteStateV4,
         std::assert_matches,
         tempfile::TempDir,
     };
 
-    fn cluster_info_for(keypair: Arc<Keypair>) -> Arc<ClusterInfo> {
-        Arc::new(ClusterInfo::new(
-            ContactInfo::new_localhost(&keypair.pubkey(), timestamp()),
-            keypair,
-            SocketAddrSpace::Unspecified,
-        ))
+    /// Tip dependencies with `identity` as both the validator and the block builder.
+    fn tip_dependencies(
+        tip_manager: TipManager,
+        identity: Keypair,
+        block_builder_commission: u64,
+    ) -> TipProcessingDependencies {
+        TipProcessingDependencies {
+            tip_manager,
+            block_builder_fee_info: Arc::new(ArcSwap::from_pointee(BlockBuilderFeeInfo {
+                block_builder: identity.pubkey(),
+                block_builder_commission,
+            })),
+            cluster_info: Arc::new(ClusterInfo::new(
+                ContactInfo::new_localhost(&identity.pubkey(), timestamp()),
+                Arc::new(identity),
+                SocketAddrSpace::Unspecified,
+            )),
+            bundle_account_locker: BundleAccountLocker::default(),
+        }
     }
 
     /// Recorded batches stay in the returned receiver; `BlockCreationLoop` drains it in production.
@@ -951,44 +941,6 @@ mod tests {
         }
     }
 
-    fn execute_tip_program_maintenance(
-        bank: &Bank,
-        leader_keypair: &Keypair,
-        vote_account: Pubkey,
-    ) -> (
-        bool,
-        bool,
-        crate::tip_manager::Result<SmallVec<[RuntimeTransaction<SanitizedTransaction>; 2]>>,
-    ) {
-        let tip_manager = jito_tip_manager(leader_keypair.pubkey(), vote_account);
-
-        let init_txs = tip_manager.get_initialize_tip_programs_bundle(bank, leader_keypair);
-        let batch =
-            bank.prepare_unlocked_batch_with_results(&init_txs, init_txs.iter().map(|_| Ok(())));
-        let (results, _) = bank.load_execute_and_commit_transactions(
-            &batch,
-            ExecutionRecordingConfig::new_single_setting(true),
-            &mut ExecuteTimings::default(),
-            None,
-        );
-
-        let init_executed_ok = results.iter().all(|r| r.was_executed_successfully());
-        assert!(init_executed_ok, "tip program init failed: {results:?}");
-        let config_account_exists = bank
-            .get_account(&tip_manager.tip_payment_config_pubkey())
-            .is_some();
-        let crank = tip_manager.get_tip_programs_crank_bundle(
-            bank,
-            leader_keypair,
-            &BlockBuilderFeeInfo {
-                block_builder: leader_keypair.pubkey(),
-                block_builder_commission: 0,
-            },
-        );
-
-        (init_executed_ok, config_account_exists, crank)
-    }
-
     #[test]
     fn test_alpenglow_buffering() {
         use solana_poh::poh_recorder::SharedLeaderState;
@@ -1004,7 +956,11 @@ mod tests {
         let (consumer, _record_receiver) = new_consumer();
         let mut metrics = BundleStageLoopMetrics::default();
         let mut last_tip_update = None;
-        let cluster_info = cluster_info_for(Arc::new(Keypair::new()));
+        let tip_dependencies = tip_dependencies(
+            TipManager::new(TipManagerConfig::default()),
+            Keypair::new(),
+            0,
+        );
 
         // Hold before and during our leader window, then drop after it ends.
         for (slot, expected_bundles) in [(20, 1), (24, 1), (28, 0)] {
@@ -1013,13 +969,10 @@ mod tests {
                 &mut decision_maker,
                 &consumer,
                 &mut storage,
-                &BundleAccountLocker::default(),
+                &tip_dependencies,
                 &mut metrics,
                 &mut last_tip_update,
                 &mut None,
-                &Arc::new(ArcSwap::from_pointee(BlockBuilderFeeInfo::default())),
-                &TipManager::new(TipManagerConfig::default()),
-                &cluster_info,
                 &ConsumeWorkerMetrics::new(),
             );
             assert_eq!(
@@ -1053,14 +1006,15 @@ mod tests {
             );
         }
         let (consumer, _record_receiver) = new_consumer();
+        let tip_dependencies = tip_dependencies(tip_manager, Keypair::new(), 0);
+        tip_dependencies
+            .block_builder_fee_info
+            .store(Arc::default());
 
         let result = BundleStage::handle_tip_programs(
             &bank,
-            &BundleAccountLocker::default(),
+            &tip_dependencies,
             &consumer,
-            &tip_manager,
-            &cluster_info_for(Arc::new(Keypair::new())),
-            &Arc::new(ArcSwap::from_pointee(BlockBuilderFeeInfo::default())),
             &ConsumeWorkerMetrics::new(),
         );
 
@@ -1166,7 +1120,11 @@ mod tests {
             DecisionMaker::new(leader_state.clone(), SharedAlpenglowSlotClock::default());
         let (consumer, mut record_receiver) = new_consumer();
         record_receiver.restart(b2.bank_id());
-        let cluster_info = cluster_info_for(Arc::new(Keypair::new()));
+        let tip_dependencies = tip_dependencies(
+            TipManager::new(TipManagerConfig::default()),
+            Keypair::new(),
+            0,
+        );
         // Free rent skips tip upkeep, so any starting marker works.
         let mut last_tip_update = <_ as Default>::default();
         let mut process = |storage: &mut BundleStorage| {
@@ -1174,13 +1132,10 @@ mod tests {
                 &mut decision_maker,
                 &consumer,
                 storage,
-                &BundleAccountLocker::default(),
+                &tip_dependencies,
                 &mut BundleStageLoopMetrics::default(),
                 &mut last_tip_update,
                 &mut None,
-                &Arc::new(ArcSwap::from_pointee(BlockBuilderFeeInfo::default())),
-                &TipManager::new(TipManagerConfig::default()),
-                &cluster_info,
                 &ConsumeWorkerMetrics::new(),
             )
         };
@@ -1216,17 +1171,34 @@ mod tests {
         bank_forks.write().unwrap().insert(bank);
         let bank = bank_forks.read().unwrap().working_bank();
 
-        let (init_committed_ok, config_account_exists, crank) = execute_tip_program_maintenance(
-            &bank,
-            &leader_keypair,
+        let tip_manager = jito_tip_manager(
+            leader_keypair.pubkey(),
             genesis_config_info.voting_keypair.pubkey(),
         );
-
-        assert!(init_committed_ok, "init transactions should commit");
+        let init_txs = tip_manager.get_initialize_tip_programs_bundle(&bank, &leader_keypair);
+        let batch =
+            bank.prepare_unlocked_batch_with_results(&init_txs, init_txs.iter().map(|_| Ok(())));
+        let (results, _) = bank.load_execute_and_commit_transactions(
+            &batch,
+            ExecutionRecordingConfig::new_single_setting(true),
+            &mut ExecuteTimings::default(),
+            None,
+        );
+        assert!(
+            results.iter().all(|r| r.was_executed_successfully()),
+            "tip program init failed: {results:?}"
+        );
         assert_eq!(
-            config_account_exists, persists,
+            bank.get_account(&tip_manager.tip_payment_config_pubkey())
+                .is_some(),
+            persists,
             "tip-payment config must persist only when genesis rent is non-zero"
         );
+        let builder = BlockBuilderFeeInfo {
+            block_builder: leader_keypair.pubkey(),
+            block_builder_commission: 0,
+        };
+        let crank = tip_manager.get_tip_programs_crank_bundle(&bank, &leader_keypair, &builder);
         if persists {
             assert!(
                 crank.is_ok(),
@@ -1298,7 +1270,6 @@ mod tests {
 
         let (verified_bundle_sender, verified_bundle_receiver) = bounded(1024);
         let bundle_stage = BundleStage::new(
-            &cluster_info_for(Arc::new(leader_keypair)),
             bank_forks,
             &poh_recorder,
             SharedAlpenglowSlotClock::default(),
@@ -1307,15 +1278,14 @@ mod tests {
             None,
             None,
             exit.clone(),
-            jito_tip_manager(
-                Pubkey::new_unique(),
-                genesis_config_info.voting_keypair.pubkey(),
+            tip_dependencies(
+                jito_tip_manager(
+                    Pubkey::new_unique(),
+                    genesis_config_info.voting_keypair.pubkey(),
+                ),
+                leader_keypair,
+                10,
             ),
-            BundleAccountLocker::default(),
-            &Arc::new(ArcSwap::from_pointee(BlockBuilderFeeInfo {
-                block_builder: genesis_config_info.validator_pubkey,
-                block_builder_commission: 10,
-            })),
             Arc::new(AtomicU8::new(BamConnectionState::Disconnected as u8)),
             Some(Arc::new(PrioritizationFeeCache::new(0u64))),
             HashSet::default(),
@@ -1346,11 +1316,7 @@ mod tests {
             Pubkey::new_unique(),
             genesis_config_info.voting_keypair.pubkey(),
         );
-        let block_builder_fee_info = Arc::new(ArcSwap::from_pointee(BlockBuilderFeeInfo {
-            block_builder: leader_keypair.pubkey(),
-            block_builder_commission: 10,
-        }));
-        let cluster_info = cluster_info_for(Arc::new(leader_keypair));
+        let tip_dependencies = tip_dependencies(tip_manager.clone(), leader_keypair, 10);
         let (consumer, mut record_receiver) = new_consumer();
 
         // A bank, then its same-slot replacement: each needs its own tip upkeep.
@@ -1363,14 +1329,11 @@ mod tests {
             BundleStage::consume_bundles(
                 &bank,
                 &mut BundleStorage::with_capacity(1),
-                &BundleAccountLocker::default(),
+                &tip_dependencies,
                 &consumer,
                 &mut BundleStageLoopMetrics::default(),
                 &mut last_tip_update,
                 &mut None,
-                &block_builder_fee_info,
-                &tip_manager,
-                &cluster_info,
                 &ConsumeWorkerMetrics::new(),
             );
             assert!(
@@ -1394,32 +1357,14 @@ mod tests {
         } = create_genesis_config(2);
         let (root, bank_forks) =
             Bank::new_with_bank_forks_for_tests(&genesis_config_info.genesis_config);
-        let tip_manager = TipManager::new(TipManagerConfig {
-            tip_payment_program_id: Pubkey::from(jito_tip_payment::id().to_bytes()),
-            tip_distribution_program_id: Pubkey::from(jito_tip_distribution::id().to_bytes()),
-            tip_distribution_account_config: TipDistributionAccountConfig {
-                merkle_root_upload_authority: Pubkey::new_unique(),
-                vote_account: genesis_config_info.voting_keypair.pubkey(),
-                commission_bps: 10,
-            },
-        });
-        let block_builder_fee_info = Arc::new(ArcSwap::from_pointee(BlockBuilderFeeInfo {
-            block_builder: leader_keypair.pubkey(),
-            block_builder_commission: 101,
-        }));
-        let leader_pubkey = leader_keypair.pubkey();
-        let cluster_info = Arc::new(ClusterInfo::new(
-            ContactInfo::new_localhost(&leader_pubkey, timestamp()),
-            Arc::new(leader_keypair.insecure_clone()),
-            SocketAddrSpace::Unspecified,
-        ));
-        let (record_sender, mut record_receiver) = record_channels(false);
-        let consumer = Consumer::new(
-            Committer::new(None, None),
-            TransactionRecorder::new(record_sender),
-            None,
-            ExecutionAccountLocks::default(),
+        let tip_manager = jito_tip_manager(
+            Pubkey::new_unique(),
+            genesis_config_info.voting_keypair.pubkey(),
         );
+        let leader_pubkey = leader_keypair.pubkey();
+        // The tip payment program rejects a commission above 100%, so the crank fails.
+        let tip_dependencies = tip_dependencies(tip_manager.clone(), leader_keypair, 101);
+        let (consumer, mut record_receiver) = new_consumer();
 
         let bank = Bank::new_from_parent(root.clone(), SlotLeader::new_unique(), 1);
         bank_forks.write().unwrap().insert(bank);
@@ -1452,14 +1397,11 @@ mod tests {
             BundleStage::consume_bundles(
                 &bank,
                 &mut bundle_storage,
-                &BundleAccountLocker::default(),
+                &tip_dependencies,
                 &consumer,
                 &mut BundleStageLoopMetrics::default(),
                 &mut last_tip_update,
                 &mut tip_upkeep_failed_bank_id,
-                &block_builder_fee_info,
-                &tip_manager,
-                &cluster_info,
                 &ConsumeWorkerMetrics::new(),
             );
             assert_eq!(bank.get_balance(&recipient), 0);
