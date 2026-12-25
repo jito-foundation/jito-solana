@@ -1479,9 +1479,9 @@ mod tests {
         )
         .unwrap();
 
-        assert_eq!(tip_payment_config.tip_receiver(), leader_pubkey);
-        assert_eq!(tip_payment_config.block_builder(), leader_pubkey);
-        assert_eq!(tip_payment_config.block_builder_commission_pct(), 0);
+        assert_eq!(tip_payment_config.tip_receiver, leader_pubkey);
+        assert_eq!(tip_payment_config.block_builder, leader_pubkey);
+        assert_eq!(tip_payment_config.block_builder_commission_pct, 0);
 
         record_receiver.shutdown();
         for _ in record_receiver.drain_after_shutdown() {}
@@ -1529,7 +1529,7 @@ mod tests {
                 .unwrap();
 
         assert_eq!(
-            tip_payment_config.tip_receiver(),
+            tip_payment_config.tip_receiver,
             Pubkey::find_program_address(
                 &[
                     b"TIP_DISTRIBUTION_ACCOUNT",
@@ -1541,10 +1541,10 @@ mod tests {
             .0
         );
         assert_eq!(
-            tip_payment_config.block_builder(),
+            tip_payment_config.block_builder,
             fixture.genesis_config_info.validator_pubkey
         );
-        assert_eq!(tip_payment_config.block_builder_commission_pct(), 10);
+        assert_eq!(tip_payment_config.block_builder_commission_pct, 10);
 
         assert_eq!(authority, fixture.genesis_config_info.validator_pubkey);
         assert_eq!(

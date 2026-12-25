@@ -3327,9 +3327,9 @@ mod tests {
             reconnect_between_workers.then(|| worker.consume_receiver.try_recv().unwrap());
         assert_eq!(work.admission.as_ref().unwrap().1.as_slice(), &[Ok(())]);
         let signature = *work.transactions[0].signature();
-        assert_eq!(config(&bank).block_builder(), tips.cluster_info.id());
+        assert_eq!(config(&bank).block_builder, tips.cluster_info.id());
         assert_eq!(
-            config(&bank).tip_receiver(),
+            config(&bank).tip_receiver,
             tips.tip_manager.tip_distribution_account(bank.epoch()).0
         );
         let records: Vec<_> = frame.record_receiver.drain().collect();
@@ -3385,7 +3385,7 @@ mod tests {
             }
             wait_for_scheduling(&mut scheduler, &mut container);
             assert_eq!(
-                config(&frame.bank).block_builder(),
+                config(&frame.bank).block_builder,
                 tips.block_builder_fee_info.load().block_builder
             );
             frame.record_receiver.drain().for_each(drop);
@@ -3405,7 +3405,7 @@ mod tests {
             }
             worker.consume(work).unwrap();
             if index > 0 {
-                assert_eq!(config(&frame.bank).block_builder(), tips.cluster_info.id());
+                assert_eq!(config(&frame.bank).block_builder, tips.cluster_info.id());
             }
             let finished = frame.consumed_receiver.try_recv().unwrap();
             assert_eq!(frame.bank.get_balance(&recipient), amount);
@@ -3420,7 +3420,7 @@ mod tests {
                 assert_eq!(records[0].transactions[0].signatures[0], signature);
             }
             assert_eq!(
-                config(&frame.bank).block_builder(),
+                config(&frame.bank).block_builder,
                 tips.block_builder_fee_info.load().block_builder
             );
             worker.consumed_sender.send(finished).unwrap();
@@ -3466,10 +3466,7 @@ mod tests {
                 &jito_tip_payment::id(),
             )
             .unwrap();
-            (
-                config.block_builder(),
-                config.block_builder_commission_pct(),
-            )
+            (config.block_builder, config.block_builder_commission_pct)
         };
         let (response_sender, _responses) = tokio::sync::mpsc::channel(4);
         let mut scheduler = BamScheduler::new(

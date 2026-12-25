@@ -41,27 +41,8 @@ pub enum TipManagerError {
 
 pub type Result<T> = std::result::Result<T, TipManagerError>;
 
-#[derive(Debug, Clone)]
-struct TipPaymentProgramInfo {
-    program_id: Pubkey,
-
-    config_pda_bump: (Pubkey, u8),
-    tip_pdas: [(Pubkey, u8); 8],
-}
-
-/// Contains metadata regarding the tip-distribution account.
-/// The PDAs contained in this struct are presumed to be owned by the program.
-#[derive(Debug, Clone)]
-struct TipDistributionProgramInfo {
-    /// The tip-distribution program_id.
-    program_id: Pubkey,
-
-    /// Singleton [Config] PDA and bump tuple.
-    config_pda_and_bump: (Pubkey, u8),
-}
-
 /// This config is used on each invocation to the `initialize_tip_distribution_account` instruction.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 pub struct TipDistributionAccountConfig {
     /// The account with authority to upload merkle-roots to this validator's `TipDistributionAccount`.
     pub merkle_root_upload_authority: Pubkey,
@@ -73,20 +54,13 @@ pub struct TipDistributionAccountConfig {
     pub commission_bps: u16,
 }
 
-impl Default for TipDistributionAccountConfig {
-    fn default() -> Self {
-        Self {
-            merkle_root_upload_authority: Pubkey::new_unique(),
-            vote_account: Pubkey::new_unique(),
-            commission_bps: 0,
-        }
-    }
-}
-
 #[derive(Debug, Clone)]
 pub struct TipManager {
-    tip_payment_program_info: TipPaymentProgramInfo,
-    tip_distribution_program_info: TipDistributionProgramInfo,
+    tip_payment_program_id: Pubkey,
+    tip_payment_config: (Pubkey, u8),
+    tip_pdas: [(Pubkey, u8); 8],
+    tip_distribution_program_id: Pubkey,
+    tip_distribution_config: (Pubkey, u8),
     tip_distribution_account_config: TipDistributionAccountConfig,
     tip_accounts: HashSet<Pubkey>,
 }
@@ -116,61 +90,37 @@ impl TipManager {
             tip_distribution_account_config,
         } = config;
 
-        // https://github.com/jito-foundation/jito-programs/blob/8f55af0a9b31ac2192415b59ce2c47329ee255a2/mev-programs/programs/tip-payment/src/lib.rs#L33C42-L33C56
-        let tip_payment_config_pda_bump =
-            JitoTipPaymentConfig::find_program_address(&tip_payment_program_id);
-        let tip_payment_account_pdas =
-            JitoTipPaymentConfig::find_tip_payment_account_pdas(&tip_payment_program_id);
-
+        let tip_pdas = JitoTipPaymentConfig::find_tip_payment_account_pdas(&tip_payment_program_id);
         // Both programs seed their `Config` PDA with `CONFIG_ACCOUNT`.
-        let tip_distribution_config_pubkey_bump =
-            JitoTipPaymentConfig::find_program_address(&tip_distribution_program_id);
-
-        let tip_accounts = HashSet::from_iter(tip_payment_account_pdas.iter().map(|pda| pda.0));
-
         TipManager {
-            tip_payment_program_info: TipPaymentProgramInfo {
-                program_id: tip_payment_program_id,
-                config_pda_bump: tip_payment_config_pda_bump,
-                tip_pdas: tip_payment_account_pdas,
-            },
-            tip_distribution_program_info: TipDistributionProgramInfo {
-                program_id: tip_distribution_program_id,
-                config_pda_and_bump: tip_distribution_config_pubkey_bump,
-            },
+            tip_payment_program_id,
+            tip_payment_config: JitoTipPaymentConfig::find_program_address(&tip_payment_program_id),
+            tip_pdas,
+            tip_distribution_program_id,
+            tip_distribution_config: JitoTipPaymentConfig::find_program_address(
+                &tip_distribution_program_id,
+            ),
             tip_distribution_account_config,
-            tip_accounts,
+            tip_accounts: tip_pdas.iter().map(|pda| pda.0).collect(),
         }
     }
 
     pub fn tip_payment_program_id(&self) -> Pubkey {
-        self.tip_payment_program_info.program_id
+        self.tip_payment_program_id
     }
 
     /// Returns the [Config] account owned by the tip-payment program.
     pub fn tip_payment_config_pubkey(&self) -> Pubkey {
-        self.tip_payment_program_info.config_pda_bump.0
+        self.tip_payment_config.0
     }
 
     /// Returns the [Config] account owned by the tip-distribution program.
     pub fn tip_distribution_config_pubkey(&self) -> Pubkey {
-        self.tip_distribution_program_info.config_pda_and_bump.0
+        self.tip_distribution_config.0
     }
 
     pub fn get_tip_accounts(&self) -> &HashSet<Pubkey> {
         &self.tip_accounts
-    }
-
-    fn get_tip_payment_config_account(&self, bank: &Bank) -> Result<JitoTipPaymentConfig> {
-        let config_data = bank
-            .get_account(&self.tip_payment_program_info.config_pda_bump.0)
-            .ok_or(TipManagerError::AccountMissing)?;
-
-        JitoTipPaymentConfig::from_account_shared_data(
-            &config_data,
-            &self.tip_payment_program_info.program_id,
-        )
-        .map_err(TipManagerError::TipPaymentError)
     }
 
     /// Only called once during contract creation.
@@ -180,18 +130,15 @@ impl TipManager {
         keypair: &Keypair,
     ) -> RuntimeTransaction<SanitizedTransaction> {
         let init_ix = Instruction {
-            program_id: self.tip_payment_program_info.program_id,
+            program_id: self.tip_payment_program_id,
             data: [
                 &INITIALIZE_DISCRIMINATOR[..],
-                &[self.tip_payment_program_info.config_pda_bump.1],
-                &self.tip_payment_program_info.tip_pdas.map(|(_, bump)| bump),
+                &[self.tip_payment_config.1],
+                &self.tip_pdas.map(|(_, bump)| bump),
             ]
             .concat(),
             accounts: self.accounts_with_tip_pdas(
-                &[AccountMeta::new(
-                    self.tip_payment_program_info.config_pda_bump.0,
-                    false,
-                )],
+                &[AccountMeta::new(self.tip_payment_config.0, false)],
                 &[
                     AccountMeta::new_readonly(system_program::id(), false),
                     AccountMeta::new(keypair.pubkey(), true),
@@ -207,7 +154,7 @@ impl TipManager {
         before: &[AccountMeta],
         after: &[AccountMeta],
     ) -> Vec<AccountMeta> {
-        let tip_pdas = self.tip_payment_program_info.tip_pdas.iter();
+        let tip_pdas = self.tip_pdas.iter();
         before
             .iter()
             .cloned()
@@ -246,7 +193,7 @@ impl TipManager {
                 self.tip_distribution_account_config.vote_account.as_ref(),
                 &epoch.to_le_bytes(),
             ],
-            &self.tip_distribution_program_info.program_id,
+            &self.tip_distribution_program_id,
         )
     }
 
@@ -264,7 +211,7 @@ impl TipManager {
         kp: &Keypair,
     ) -> RuntimeTransaction<SanitizedTransaction> {
         let ix = Instruction {
-            program_id: self.tip_distribution_program_info.program_id,
+            program_id: self.tip_distribution_program_id,
             // authority, expired_funds_account, num_epochs_valid, max_validator_commission_bps, bump
             data: [
                 &INITIALIZE_DISCRIMINATOR[..],
@@ -272,14 +219,11 @@ impl TipManager {
                 kp.pubkey().as_ref(),
                 &10u64.to_le_bytes(),
                 &10_000u16.to_le_bytes(),
-                &[self.tip_distribution_program_info.config_pda_and_bump.1],
+                &[self.tip_distribution_config.1],
             ]
             .concat(),
             accounts: vec![
-                AccountMeta::new(
-                    self.tip_distribution_program_info.config_pda_and_bump.0,
-                    false,
-                ),
+                AccountMeta::new(self.tip_distribution_config.0, false),
                 AccountMeta::new_readonly(system_program::id(), false),
                 AccountMeta::new(kp.pubkey(), true),
             ],
@@ -297,7 +241,7 @@ impl TipManager {
     ) -> RuntimeTransaction<SanitizedTransaction> {
         let config = &self.tip_distribution_account_config;
         let ix = Instruction {
-            program_id: self.tip_distribution_program_info.program_id,
+            program_id: self.tip_distribution_program_id,
             data: [
                 &INITIALIZE_TIP_DISTRIBUTION_ACCOUNT_DISCRIMINATOR[..],
                 config.merkle_root_upload_authority.as_ref(),
@@ -306,10 +250,7 @@ impl TipManager {
             ]
             .concat(),
             accounts: vec![
-                AccountMeta::new_readonly(
-                    self.tip_distribution_program_info.config_pda_and_bump.0,
-                    false,
-                ),
+                AccountMeta::new_readonly(self.tip_distribution_config.0, false),
                 AccountMeta::new(tip_distribution_account, false),
                 AccountMeta::new_readonly(config.vote_account, false),
                 AccountMeta::new(kp.pubkey(), true),
@@ -334,11 +275,11 @@ impl TipManager {
         block_builder_commission: u64,
     ) -> RuntimeTransaction<SanitizedTransaction> {
         let change_tip_ix = Instruction {
-            program_id: self.tip_payment_program_info.program_id,
+            program_id: self.tip_payment_program_id,
             data: CHANGE_TIP_RECEIVER_DISCRIMINATOR.to_vec(),
             accounts: self.accounts_with_tip_pdas(
                 &[
-                    AccountMeta::new(self.tip_payment_program_info.config_pda_bump.0, false),
+                    AccountMeta::new(self.tip_payment_config.0, false),
                     AccountMeta::new(*old_tip_receiver, false),
                     AccountMeta::new(*new_tip_receiver, false),
                     AccountMeta::new(*old_block_builder, false),
@@ -348,7 +289,7 @@ impl TipManager {
         };
 
         let change_block_builder_ix = Instruction {
-            program_id: self.tip_payment_program_info.program_id,
+            program_id: self.tip_payment_program_id,
             data: [
                 &CHANGE_BLOCK_BUILDER_DISCRIMINATOR[..],
                 &block_builder_commission.to_le_bytes(),
@@ -356,7 +297,7 @@ impl TipManager {
             .concat(),
             accounts: self.accounts_with_tip_pdas(
                 &[
-                    AccountMeta::new(self.tip_payment_program_info.config_pda_bump.0, false),
+                    AccountMeta::new(self.tip_payment_config.0, false),
                     AccountMeta::new(*new_tip_receiver, false), // tip receiver will have just changed in previous ix
                     AccountMeta::new(*old_block_builder, false),
                     AccountMeta::new(*block_builder, false),
@@ -382,13 +323,13 @@ impl TipManager {
     ) -> SmallVec<[RuntimeTransaction<SanitizedTransaction>; 2]> {
         // SmallVec 2: only init-payment-program + init-distribution-config can be produced here.
         let mut transactions = SmallVec::with_capacity(2);
-        let program_id = &self.tip_payment_program_info.program_id;
+        let program_id = &self.tip_payment_program_id;
         if Self::needs_init(bank, &self.tip_payment_config_pubkey(), program_id) {
             info!("should_initialize_tip_payment_program=true");
             transactions.push(self.initialize_tip_payment_program_tx(bank, keypair));
         }
 
-        let program_id = &self.tip_distribution_program_info.program_id;
+        let program_id = &self.tip_distribution_program_id;
         if Self::needs_init(bank, &self.tip_distribution_config_pubkey(), program_id) {
             info!("should_initialize_tip_distribution_config=true");
             transactions.push(self.initialize_tip_distribution_config_tx(bank, keypair));
@@ -406,7 +347,7 @@ impl TipManager {
         // SmallVec 2: only init-distribution-account + change-receiver can be produced here.
         let mut transactions = SmallVec::with_capacity(2);
         let tip_distribution_account = self.tip_distribution_account(bank.epoch());
-        let program_id = &self.tip_distribution_program_info.program_id;
+        let program_id = &self.tip_distribution_program_id;
         if Self::needs_init(bank, &tip_distribution_account.0, program_id) {
             info!("should_init_tip_distribution_account=true");
             transactions.push(self.initialize_tip_distribution_account_tx(
@@ -416,21 +357,27 @@ impl TipManager {
             ));
         }
 
-        let tip_payment_config = self.get_tip_payment_config_account(bank)?;
+        let config_account = bank
+            .get_account(&self.tip_payment_config.0)
+            .ok_or(TipManagerError::AccountMissing)?;
+        let tip_payment_config = JitoTipPaymentConfig::from_account_shared_data(
+            &config_account,
+            &self.tip_payment_program_id,
+        )?;
         let my_tip_receiver = tip_distribution_account.0;
 
-        if tip_payment_config.tip_receiver() != my_tip_receiver
-            || tip_payment_config.block_builder() != block_builder_fee_info.block_builder
-            || tip_payment_config.block_builder_commission_pct()
+        if tip_payment_config.tip_receiver != my_tip_receiver
+            || tip_payment_config.block_builder != block_builder_fee_info.block_builder
+            || tip_payment_config.block_builder_commission_pct
                 != block_builder_fee_info.block_builder_commission
         {
             debug!("change_tip_receiver=true");
             transactions.push(self.build_change_tip_receiver_and_block_builder_tx(
-                &tip_payment_config.tip_receiver(),
+                &tip_payment_config.tip_receiver,
                 &my_tip_receiver,
                 bank,
                 keypair,
-                &tip_payment_config.block_builder(),
+                &tip_payment_config.block_builder,
                 &block_builder_fee_info.block_builder,
                 block_builder_fee_info.block_builder_commission,
             ));
