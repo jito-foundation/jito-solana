@@ -5,9 +5,7 @@ use {
     super::{
         consumer::{Consumer, ExecuteAndCommitTransactionsOutput, ProcessTransactionBatchOutput},
         leader_slot_timing_metrics::LeaderExecuteAndCommitTimings,
-        scheduler_messages::{
-            ConsumeWork, FinishedConsumeWork, NotCommittedReason, TransactionResult,
-        },
+        scheduler_messages::{ConsumeWork, FinishedConsumeWork},
     },
     crate::banking_stage::{
         consumer::{ExecutionFlags, RetryableIndex},
@@ -202,16 +200,10 @@ impl<Tx: TransactionWithMeta> ConsumeWorker<Tx> {
             .retryable_expired_bank_count
             .fetch_add(num_retryable, Ordering::Relaxed);
         self.metrics.has_data.store(true, Ordering::Relaxed);
-        let extra_info = work.admission.is_some().then(|| {
-            vec![
-                TransactionResult::NotCommitted(NotCommittedReason::PohTimeout);
-                work.transactions.len()
-            ]
-        });
         self.consumed_sender.send(FinishedConsumeWork {
             work,
             retryable_indexes,
-            extra_info,
+            extra_info: None,
         })?;
         Ok(())
     }
@@ -2441,7 +2433,7 @@ mod tests {
             banking_stage::{
                 committer::Committer,
                 qos_service::QosService,
-                scheduler_messages::{MaxAge, TransactionBatchId},
+                scheduler_messages::{MaxAge, TransactionBatchId, TransactionResult},
                 tests::{create_slow_genesis_config_with_leader, sanitize_transactions},
                 transaction_scheduler::{
                     bam_scheduler::{BamScheduler, try_admit_transactions},
@@ -2761,11 +2753,8 @@ mod tests {
         if let Some((owner, results)) = consumed.work.admission {
             assert_eq!(owner.bank_id(), bank.bank_id());
             assert_eq!(results.as_slice(), &[Ok(())]);
-            assert!(matches!(
-                consumed.extra_info.unwrap()[0],
-                TransactionResult::NotCommitted(NotCommittedReason::PohTimeout)
-            ));
         }
+        assert!(consumed.extra_info.is_none());
         assert_eq!(bank.get_balance(&pubkey1), 0);
         assert_eq!(block_costs(bank), expected_costs);
 
