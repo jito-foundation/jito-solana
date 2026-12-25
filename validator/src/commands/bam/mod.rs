@@ -38,7 +38,6 @@ pub fn parse_bam_url(url: Option<&str>) -> Result<Option<String>, BamUrlError> {
 /// missing scheme defaults to HTTP and an omitted port to 50055 for HTTP or 50056
 /// for HTTPS. Explicit ports must be non-zero.
 pub fn normalize_bam_url(url_str: &str) -> Result<String, BamUrlError> {
-    let url_str = url_str.trim();
     let parse_target = if url_str.contains("://") {
         url_str.to_owned()
     } else {
@@ -165,12 +164,6 @@ pub fn execute(subcommand_matches: &ArgMatches, ledger_path: &Path) -> crate::co
 mod tests {
     use {super::*, test_case::test_case};
 
-    fn create_test_matches(bam_url: Option<&str>) -> ArgMatches<'_> {
-        let app = clap::App::new("test-app").arg(argument());
-        let args = bam_url.map_or(vec!["test-app"], |url| vec!["test-app", "--bam-url", url]);
-        app.get_matches_from(args)
-    }
-
     #[test_case(&["--bam-url", "ams.mainnet.bam.jito.wtf"], Some(false) ; "registry by default")]
     #[test_case(&["--bam-url", "ams.mainnet.bam.jito.wtf", "--bam-direct"], Some(true) ; "direct when asked")]
     #[test_case(&["--bam-url", ""], None ; "empty disables BAM")]
@@ -196,6 +189,7 @@ mod tests {
     // HTTP URLs
     #[test_case("http://localhost:8080", "http://localhost:8080")]
     #[test_case("http://[::1]", "http://[::1]:50055")]
+    #[test_case(" http://localhost:50055 ", "http://localhost:50055" ; "trims whitespace")]
     // HTTPS URLs
     #[test_case("https://localhost:8081", "https://localhost:8081")]
     #[test_case("https://[2001:db8::1]", "https://[2001:db8::1]:50056")]
@@ -212,11 +206,8 @@ mod tests {
     #[test_case("http://bam:8080/dot/slash/", "http://bam:8080/dot/slash/")]
     #[test_case("bam/badam", "http://bam/badam")]
     fn test_extract_bam_url_success(input: &str, expected: &str) {
-        let matches = create_test_matches(Some(input));
         assert_eq!(
-            parse_bam_url(matches.value_of("bam_url"))
-                .unwrap()
-                .as_deref(),
+            parse_bam_url(Some(input)).unwrap().as_deref(),
             Some(expected)
         );
     }
@@ -229,8 +220,7 @@ mod tests {
     #[test_case("http://host.com:", "http://host.com:50055", 50055 ; "http empty")]
     #[test_case("https://host.com:", "https://host.com:50056", 50056 ; "https empty")]
     fn test_extract_bam_url_default_port(input: &str, expected: &str, expected_port: u16) {
-        let matches = create_test_matches(Some(input));
-        let url = parse_bam_url(matches.value_of("bam_url")).unwrap().unwrap();
+        let url = parse_bam_url(Some(input)).unwrap().unwrap();
         assert_eq!(url, expected);
         assert_eq!(
             Url::parse(&url).unwrap().port_or_known_default(),
@@ -244,17 +234,15 @@ mod tests {
     #[test_case(Some("\t\n ") ; "whitespace")]
     #[test_case(None ; "missing argument")]
     fn test_extract_bam_url_empty_inputs(input: Option<&str>) {
-        let matches = create_test_matches(input);
-        assert_eq!(parse_bam_url(matches.value_of("bam_url")).unwrap(), None);
+        assert_eq!(parse_bam_url(input).unwrap(), None);
     }
 
     // Unsupported schemes
     #[test_case("ftp://invalid.com", "ftp")]
     #[test_case("HTTP://bam.example.com", "HTTP")]
     fn test_extract_bam_url_unsupported_scheme(input: &str, scheme: &str) {
-        let matches = create_test_matches(Some(input));
         assert_eq!(
-            parse_bam_url(matches.value_of("bam_url")),
+            parse_bam_url(Some(input)),
             Err(BamUrlError::UnsupportedScheme {
                 scheme: scheme.to_owned()
             })
@@ -273,21 +261,12 @@ mod tests {
     // Invalid IPv6 ports
     #[test_case("[fe80::1]:abc", ParseError::InvalidPort)]
     fn test_extract_bam_url_invalid_format(input: &str, source: ParseError) {
-        let matches = create_test_matches(Some(input));
         assert_eq!(
-            parse_bam_url(matches.value_of("bam_url")),
+            parse_bam_url(Some(input)),
             Err(BamUrlError::InvalidUrlFormat {
                 url: input.to_owned(),
                 source
             })
-        );
-    }
-
-    #[test]
-    fn test_normalize_bam_url_trims_whitespace() {
-        assert_eq!(
-            normalize_bam_url(" http://localhost:50055 "),
-            Ok("http://localhost:50055".to_string())
         );
     }
 
