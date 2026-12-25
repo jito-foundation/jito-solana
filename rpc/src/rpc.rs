@@ -4170,8 +4170,10 @@ pub mod tests {
         test_case::test_case,
     };
 
+    mod bundles;
+
     const TEST_MINT_LAMPORTS: u64 = 1_000_000_000;
-    pub(super) const TEST_SIGNATURE_FEE: u64 = 5_000;
+    const TEST_SIGNATURE_FEE: u64 = 5_000;
     const TEST_SLOTS_PER_EPOCH: u64 = 256;
 
     pub(crate) fn new_test_cluster_info() -> ClusterInfo {
@@ -4218,7 +4220,7 @@ pub mod tests {
         }
     }
 
-    pub(super) fn expected_loaded_accounts_data_size(bank: &Bank, tx: &Transaction) -> u32 {
+    fn expected_loaded_accounts_data_size(bank: &Bank, tx: &Transaction) -> u32 {
         let mut loaded_accounts_data_size = 0;
         for key in tx.message.account_keys.iter() {
             if let Some(account) = bank.get_account(key) {
@@ -4324,11 +4326,11 @@ pub mod tests {
         }
     }
 
-    pub(super) struct RpcHandler {
-        pub(super) io: MetaIoHandler<JsonRpcRequestProcessor>,
-        pub(super) meta: JsonRpcRequestProcessor,
+    struct RpcHandler {
+        io: MetaIoHandler<JsonRpcRequestProcessor>,
+        meta: JsonRpcRequestProcessor,
         identity: Pubkey,
-        pub(super) mint_keypair: Keypair,
+        mint_keypair: Keypair,
         leader_vote_keypair: Arc<Keypair>,
         blockstore: Arc<Blockstore>,
         bank_forks: Arc<RwLock<BankForks>>,
@@ -4339,7 +4341,7 @@ pub mod tests {
     }
 
     impl RpcHandler {
-        pub(super) fn start() -> Self {
+        fn start() -> Self {
             Self::start_with_config(JsonRpcConfig {
                 enable_rpc_transaction_history: true,
                 ..JsonRpcConfig::default()
@@ -4671,7 +4673,7 @@ pub mod tests {
             self.meta.prioritization_fee_cache.as_deref().unwrap()
         }
 
-        pub(super) fn working_bank(&self) -> Arc<Bank> {
+        fn working_bank(&self) -> Arc<Bank> {
             self.bank_forks.read().unwrap().working_bank()
         }
 
