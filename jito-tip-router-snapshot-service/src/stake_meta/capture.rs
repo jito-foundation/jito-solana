@@ -107,20 +107,18 @@ fn tip_payment_config(bank: &Bank, config_pubkey: &Pubkey) -> Result<Config, Sta
 /// degrades to the operator-CLI-identical scan instead of silently producing
 /// an empty, consensus-divergent stake meta. Agave no longer has account
 /// secondary indexes, so this is a full program scan.
-fn scan_stake_accounts(bank: &Bank) -> Result<Vec<(Pubkey, StakeAccount)>, StakeMetaError> {
+fn scan_stake_accounts(bank: &Bank) -> Vec<(Pubkey, StakeAccount)> {
     let stake_program_id = stake::program::id();
-    let stake_accounts = bank
-        .get_program_accounts(&stake_program_id)
-        .map_err(StakeMetaError::ScanError)?;
+    let Ok(stake_accounts) = bank.get_program_accounts(&stake_program_id);
 
-    Ok(stake_accounts
+    stake_accounts
         .into_iter()
         .filter_map(|(stake_pubkey, account)| {
             StakeAccount::try_from(account)
                 .ok()
                 .map(|stake_account| (stake_pubkey, stake_account))
         })
-        .collect())
+        .collect()
 }
 
 /// Capture a validator's distribution account while the frozen bank is available.
@@ -176,7 +174,7 @@ pub(super) fn capture_stake_meta_inputs(
 
     let stake_accounts = if cached_stakes.stake_delegations().is_empty() {
         warn!("stakes cache returned no delegations; falling back to a stake-program account scan");
-        CapturedStakeAccounts::Scanned(scan_stake_accounts(bank)?)
+        CapturedStakeAccounts::Scanned(scan_stake_accounts(bank))
     } else {
         CapturedStakeAccounts::Cached(cached_stakes)
     };

@@ -27,7 +27,6 @@ use {
     jito_tip_distribution_sdk::{TipDistributionAccount, derive_tip_distribution_account_address},
     log::{info, warn},
     solana_account::{AccountSharedData, ReadableAccount, WritableAccount},
-    solana_accounts_db::accounts_scan::ScanError,
     solana_clock::Epoch,
     solana_pubkey::Pubkey,
     solana_runtime::{bank::Bank, stakes::StakeAccount},
@@ -48,8 +47,6 @@ pub(crate) enum StakeMetaError {
     CheckedMathError,
     #[error("no vote accounts found at slot {0} in epoch {1}")]
     NoVoteAccounts(u64, u64),
-    #[error("failed to scan stake accounts: {0}")]
-    ScanError(#[source] ScanError),
 }
 
 /// Maps an on-chain distribution account to its owned `*DistributionMeta` output

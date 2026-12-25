@@ -4185,7 +4185,6 @@ dependencies = [
  "log",
  "serde_json",
  "solana-account",
- "solana-accounts-db",
  "solana-clap-utils",
  "solana-clock 4.0.0",
  "solana-epoch-schedule",
