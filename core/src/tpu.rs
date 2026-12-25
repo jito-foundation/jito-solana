@@ -155,21 +155,10 @@ impl Tpu {
             vote_forwarding_client: _vote_forwarding_client,
         } = sockets;
 
-        // [----------]
-        // [-- QUIC --] \
-        // [----------]  \____     [-----------------------]     [--------------------]     [------------------]
-        //                    ---- [--- TpuPacketSender ---] --> [-- SigverifyStage --] --> [-- BankingStage --]
-        // [--------------]  /     [-----------------------]     [--------------------]     [------------------]
-        // [-- Vortexor --] /
-        // [--------------]
-        //
-        //                                                 sigverify_stage_*
-
         // Packets from fetch stage and quic server go to sigverify, or are dropped while
         // FetchStageManager advertises a relayer or BAM TPU.
-        let (sigverify_stage_sender, sigverify_stage_receiver) =
-            agave_wake_channel::bounded(TPU_CHANNEL_SIZE);
-        let tpu_packet_sender = TpuPacketSender::new(sigverify_stage_sender.clone());
+        let (packet_sender, packet_receiver) = agave_wake_channel::bounded(TPU_CHANNEL_SIZE);
+        let tpu_packet_sender = TpuPacketSender::new(packet_sender.clone());
         let (forwarded_packet_sender, forwarded_packet_receiver) =
             bounded(TPU_FORWARD_CHANNEL_SIZE);
         let shared_leader_state = poh_recorder.read().unwrap().shared_leader_state();
@@ -241,7 +230,7 @@ impl Tpu {
         let scheduler_priority_floor = Arc::new(SchedulerPriorityFloor::new());
 
         let sigverify_stage = SigVerifyStage::new(
-            sigverify_stage_receiver,
+            packet_receiver,
             transaction_sender.clone(),
             forward_stage_sender.clone(),
             tpu_sigverify_threads,
@@ -267,7 +256,7 @@ impl Tpu {
             block_engine_config,
             unverified_bundle_sender,
             cluster_info.clone(),
-            sigverify_stage_sender.clone(),
+            packet_sender.clone(),
             transaction_sender.clone(),
             exit.clone(),
             &block_builder_fee_info,
@@ -297,7 +286,7 @@ impl Tpu {
             relayer_config,
             cluster_info.clone(),
             heartbeat_tx,
-            sigverify_stage_sender,
+            packet_sender,
             exit.clone(),
         );
         let bundle_account_locker = BundleAccountLocker::default();
