@@ -154,6 +154,8 @@ mod tests {
             bundle_stage::{
                 BundleExecutionError, BundleStage, execution_account_locks::ExecutionAccountLocks,
             },
+            record_channels::{RecordReceiver, record_channels},
+            transaction_recorder::TransactionRecorder,
         },
         solana_cost_model::cost_model::CostModel,
         solana_entry::entry::Entry,
@@ -163,11 +165,7 @@ mod tests {
             GenesisConfigInfo, bootstrap_validator_stake_lamports,
             create_genesis_config_with_leader,
         },
-        solana_poh::{
-            poh_recorder::PohRecorderError,
-            record_channels::{RecordReceiver, record_channels},
-            transaction_recorder::TransactionRecorder,
-        },
+        solana_poh::poh_recorder::PohRecorderError,
         solana_pubkey::{Pubkey, new_rand},
         solana_runtime::{
             bank::{Bank, entry_bytes_budget::EntryBytesReserveError},

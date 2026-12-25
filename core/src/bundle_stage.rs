@@ -19,6 +19,7 @@ use {
         packet_bundle::VerifiedPacketBundle,
         proxy::block_engine_stage::BlockBuilderFeeInfo,
         tip_manager::TipManager,
+        transaction_recorder::TransactionRecorder,
     },
     agave_votor::slot_clock::SharedAlpenglowSlotClock,
     ahash::HashSet,
@@ -27,7 +28,7 @@ use {
     smallvec::SmallVec,
     solana_gossip::cluster_info::ClusterInfo,
     solana_measure::measure_us,
-    solana_poh::{poh_recorder::PohRecorder, transaction_recorder::TransactionRecorder},
+    solana_poh::poh_recorder::PohRecorder,
     solana_pubkey::Pubkey,
     solana_runtime::{
         bank::{Bank, BankId},
@@ -803,6 +804,7 @@ mod tests {
             bundle_stage::{
                 bundle_storage::tests::insert_tx, execution_account_locks::ExecutionAccountLocks,
             },
+            record_channels::{RecordReceiver, record_channels},
             tip_manager::{
                 TipDistributionAccountConfig, TipManagerConfig, tip_payment::JitoTipPaymentConfig,
             },
@@ -827,7 +829,6 @@ mod tests {
             packet::{BytesPacket, PacketBatch},
             test_tx::test_tx,
         },
-        solana_poh::record_channels::{RecordReceiver, record_channels},
         solana_program_binaries::{jito_tip_distribution, jito_tip_payment, spl_programs},
         solana_rent::Rent,
         solana_runtime::genesis_utils::create_genesis_config_with_leader_ex,
