@@ -1,4 +1,4 @@
-use super::*;
+use {super::*, itertools::izip, std::sync::Mutex};
 
 impl Bank {
     /// Simulates transactions against a potentially unfrozen bank with pre-execution accounts
@@ -19,6 +19,7 @@ impl Bank {
                 .iter()
                 .map(|pubkey| {
                     let account = overrides
+                        .accounts
                         .get(pubkey)
                         .cloned()
                         .or_else(|| self.get_account_shared_data(pubkey))
@@ -29,17 +30,29 @@ impl Bank {
         };
 
         let mut account_overrides = AccountOverrides::default();
-        let mut program_cache_for_tx_batch = ProgramCacheForTxBatch::new(self.slot);
+        let mut program_cache = self
+            .transaction_processor
+            .builtin_program_cache
+            .read()
+            .unwrap()
+            .clone();
+        program_cache.skip_global_load = true;
+        account_overrides.program_cache = Some(Mutex::new(program_cache));
 
         // Pre-load all the account state into account overrides
         for transaction in transactions {
             let account_keys = transaction.account_keys();
-            account_overrides.merge(self.get_account_overrides_for_simulation(&account_keys));
+            account_overrides.accounts.extend(
+                self.get_account_overrides_for_simulation(&account_keys)
+                    .accounts,
+            );
             for account in account_keys.iter() {
-                if !account_overrides.accounts().contains_key(account)
+                if !account_overrides.accounts.contains_key(account)
                     && let Some(account_shared_data) = self.get_account_shared_data(account)
                 {
-                    account_overrides.set_account(account, Some(account_shared_data));
+                    account_overrides
+                        .accounts
+                        .insert(*account, account_shared_data);
                 }
             }
         }
@@ -60,46 +73,35 @@ impl Bank {
                 processing_results,
                 balance_collector,
                 ..
-            } = match self.try_enter_transaction_execution() {
-                Some(_execution_guard) => self.do_load_and_execute_transactions(
-                    &batch,
-                    MAX_PROCESSING_AGE - MAX_TRANSACTION_FORWARDING_DELAY,
-                    &mut ExecuteTimings::default(),
-                    &mut TransactionErrorMetrics::default(),
-                    TransactionProcessingConfig {
-                        account_overrides: Some(&account_overrides),
-                        log_messages_bytes_limit,
-                        limit_to_load_programs: true,
-                        recording_config: ExecutionRecordingConfig {
-                            enable_cpi_recording: false,
-                            enable_log_recording: true,
-                            enable_return_data_recording: true,
-                            enable_transaction_balance_recording: true,
-                        },
-                        drop_on_failure: true,
-                        all_or_nothing: true,
-                        strict_nonce_size_check: true,
-                        drop_noop_transactions: true,
-                        drop_bail_out_transactions: true,
+            } = self.load_and_execute_transactions(
+                &batch,
+                MAX_PROCESSING_AGE - MAX_TRANSACTION_FORWARDING_DELAY,
+                &mut ExecuteTimings::default(),
+                &mut TransactionErrorMetrics::default(),
+                TransactionProcessingConfig {
+                    account_overrides: Some(&account_overrides),
+                    log_messages_bytes_limit,
+                    limit_to_load_programs: true,
+                    recording_config: ExecutionRecordingConfig {
+                        enable_cpi_recording: false,
+                        enable_log_recording: true,
+                        enable_return_data_recording: true,
+                        enable_transaction_balance_recording: true,
                     },
-                    Some(&mut program_cache_for_tx_batch),
-                ),
-                None => Self::cancelled_load_and_execute_tx_batch(&batch),
-            };
+                    drop_on_failure: true,
+                    all_or_nothing: true,
+                    strict_nonce_size_check: true,
+                    drop_noop_transactions: true,
+                    drop_bail_out_transactions: true,
+                },
+            );
 
             // Later transactions read these overrides, so write them before the result is consumed.
-            match processing_results.last() {
-                Some(Ok(ProcessedTransaction::Executed(executed_tx))) => {
-                    for (pubkey, account) in executed_tx.loaded_transaction.accounts.iter() {
-                        account_overrides.set_account(pubkey, Some(account.clone()));
-                    }
-                }
-                Some(Ok(ProcessedTransaction::FeesOnly(fees_only_tx))) => {
-                    for (pubkey, account) in fees_only_tx.rollback_accounts.iter() {
-                        account_overrides.set_account(pubkey, Some(account.clone()));
-                    }
-                }
-                Some(Ok(ProcessedTransaction::NoOp(_)) | Err(_)) | None => {}
+            if let Some(Ok(ProcessedTransaction::Executed(executed_tx))) = processing_results.last()
+            {
+                account_overrides
+                    .accounts
+                    .extend(executed_tx.loaded_transaction.accounts.iter().cloned());
             }
             let simulation_result =
                 Self::simulation_result(processing_results, balance_collector, number_of_accounts);

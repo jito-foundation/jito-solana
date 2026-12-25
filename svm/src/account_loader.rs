@@ -222,7 +222,7 @@ impl<'a, CB: AccountLoadCallback> AccountLoader<'a, CB> {
 
         // Jito added: let's use pre-execution accounts
         if let Some(overrides) = account_overrides {
-            for (pubkey, account) in overrides.accounts().iter() {
+            for (pubkey, account) in &overrides.accounts {
                 loaded_accounts.insert(*pubkey, account.clone());
             }
         }
