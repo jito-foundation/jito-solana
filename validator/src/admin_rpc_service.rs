@@ -694,8 +694,10 @@ impl AdminRpc for AdminRpcImpl {
             disable_block_engine_autoconfig,
             trust_packets,
         };
-        // Detailed log messages are printed inside validate function
-        if !BlockEngineStage::is_valid_block_engine_config(&config) {
+        // An empty URL disconnects. Detailed log messages are printed inside validate function
+        if !config.block_engine_url.is_empty()
+            && !BlockEngineStage::is_valid_block_engine_config(&config)
+        {
             return Err(jsonrpc_core::error::Error::invalid_params(
                 "failed to set block engine config. see logs for details.",
             ));
@@ -779,8 +781,8 @@ impl AdminRpc for AdminRpcImpl {
             expected_heartbeat_interval,
             oldest_allowed_heartbeat,
         };
-        // Detailed log messages are printed inside validate function
-        if !RelayerStage::is_valid_relayer_config(&config) {
+        // An empty URL disconnects. Detailed log messages are printed inside validate function
+        if !config.relayer_url.is_empty() && !RelayerStage::is_valid_relayer_config(&config) {
             return Err(jsonrpc_core::error::Error::invalid_params(
                 "failed to set relayer config. see logs for details.",
             ));
@@ -2061,6 +2063,40 @@ mod tests {
             assert_eq!(rx.try_recv().unwrap(), expected);
         }
         server.close();
+    }
+
+    #[test]
+    fn test_set_proxy_urls() {
+        let RpcHandler { io, meta } = RpcHandler::_start();
+        let urls = || {
+            let post_init = meta.post_init.read().unwrap();
+            let post_init = post_init.as_ref().unwrap();
+            (
+                post_init
+                    .block_engine_config
+                    .load()
+                    .block_engine_url
+                    .clone(),
+                post_init.relayer_config.load().relayer_url.clone(),
+            )
+        };
+        // An empty URL disconnects, and a bad one leaves the config alone.
+        for (url, accepted, expected) in [
+            ("http://127.0.0.1:1", true, "http://127.0.0.1:1"),
+            ("not a url", false, "http://127.0.0.1:1"),
+            ("", true, ""),
+        ] {
+            for (method, params) in [
+                ("setBlockEngineConfig", format!(r#"["{url}",true,false]"#)),
+                ("setRelayerConfig", format!(r#"["{url}",500,3]"#)),
+            ] {
+                let request =
+                    format!(r#"{{"jsonrpc":"2.0","id":1,"method":"{method}","params":{params}}}"#);
+                let response = io.handle_request_sync(&request, meta.clone()).unwrap();
+                assert_eq!(!response.contains("error"), accepted, "{method} {url}");
+            }
+            assert_eq!(urls(), (expected.to_string(), expected.to_string()));
+        }
     }
 
     // This test checks that `setBamUrl` call works as expected when setting and clearing the BAM URL.
