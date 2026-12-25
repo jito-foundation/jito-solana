@@ -797,6 +797,8 @@ impl<Tx: TransactionWithMeta> Scheduler<Tx> for BamScheduler<Tx> {
                 num_retried += 1;
                 continue;
             }
+            // Workers take the admission before executing and return results afterwards.
+            let unexecuted = work.admission.is_some();
             self.recycle_work_object(work);
 
             let _ = self.time_in_worker_us.increment(
@@ -824,6 +826,14 @@ impl<Tx: TransactionWithMeta> Scheduler<Tx> for BamScheduler<Tx> {
                     &self.response_sender,
                     inflight_batch_info.seq_id,
                     bundle_result,
+                );
+            } else if unexecuted {
+                // The slot ended while the batch was queued at a worker.
+                let reason = Reason::SchedulingError(SchedulingError::OutsideLeaderSlot as i32);
+                send_result(
+                    &self.response_sender,
+                    inflight_batch_info.seq_id,
+                    not_committed(reason),
                 );
             }
 
@@ -2047,9 +2057,7 @@ mod tests {
             .send(FinishedConsumeWork {
                 work: work_a,
                 retryable_indexes: vec![RetryableIndex::new(0, true)],
-                extra_info: Some(vec![TransactionResult::NotCommitted(
-                    NotCommittedReason::PohTimeout,
-                )]),
+                extra_info: None,
             })
             .unwrap();
         test.receive_completed(&mut container);
@@ -2066,7 +2074,7 @@ mod tests {
             next_not_committed(&mut test.response_receiver),
             (
                 0,
-                Reason::SchedulingError(SchedulingError::PohTimeout as i32)
+                Reason::SchedulingError(SchedulingError::OutsideLeaderSlot as i32)
             )
         );
     }
