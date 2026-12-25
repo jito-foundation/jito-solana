@@ -157,6 +157,7 @@ pub(super) fn simulate_bundle(
                 MessageHash::Compute,
                 bank.as_ref(),
                 bank.get_reserved_account_keys(),
+                lock_limits,
             )
             .map_err(|err| Error::invalid_params(format!("invalid transaction: {err}")))
         })

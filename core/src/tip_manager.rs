@@ -233,6 +233,7 @@ impl TipManager {
             MessageHash::Compute,
             bank,
             bank.get_reserved_account_keys(),
+            bank.get_transaction_account_lock_limits(),
         )
         .unwrap()
     }
