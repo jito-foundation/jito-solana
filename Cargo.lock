@@ -10529,7 +10529,6 @@ dependencies = [
  "solana-account",
  "solana-fee-calculator",
  "solana-genesis-config",
- "solana-gossip",
  "solana-hash",
  "solana-keypair",
  "solana-measure",

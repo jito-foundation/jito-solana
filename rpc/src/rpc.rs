@@ -460,6 +460,7 @@ impl JsonRpcRequestProcessor {
             ClusterInfo::new(contact_info, keypair, socket_addr_space)
         });
 
+        let my_tpu_address = cluster_info.my_contact_info().tpu(Protocol::QUIC).unwrap();
         let (transaction_sender, transaction_receiver) = bounded(1024);
 
         let config = JsonRpcConfig::default();
@@ -471,7 +472,7 @@ impl JsonRpcRequestProcessor {
         } = config;
         let runtime = service_runtime(rpc_threads, rpc_blocking_threads, rpc_niceness_adj);
         let (tpu_sender, _client) =
-            create_client_for_tests(runtime.handle().clone(), cluster_info.clone(), None, 1);
+            create_client_for_tests(runtime.handle().clone(), my_tpu_address, None, 1);
 
         SendTransactionService::new(
             bank_forks.clone(),
@@ -7194,6 +7195,7 @@ pub mod tests {
             );
             ClusterInfo::new(contact_info, keypair, SocketAddrSpace::Unspecified)
         });
+        let my_tpu_address = cluster_info.my_contact_info().tpu(Protocol::QUIC).unwrap();
         let config = JsonRpcConfig::default();
         let JsonRpcConfig {
             rpc_threads,
@@ -7210,7 +7212,7 @@ pub mod tests {
             blockstore,
             validator_exit,
             health.clone(),
-            cluster_info.clone(),
+            cluster_info,
             Hash::default(),
             None,
             optimistically_confirmed_bank,
@@ -7224,7 +7226,7 @@ pub mod tests {
         );
 
         let (tpu_sender, _client) =
-            create_client_for_tests(runtime.handle().clone(), cluster_info.clone(), None, 1);
+            create_client_for_tests(runtime.handle().clone(), my_tpu_address, None, 1);
         SendTransactionService::new(
             bank_forks.clone(),
             receiver,
@@ -7513,6 +7515,7 @@ pub mod tests {
         )));
 
         let cluster_info = Arc::new(new_test_cluster_info());
+        let my_tpu_address = cluster_info.my_contact_info().tpu(Protocol::QUIC).unwrap();
         let optimistically_confirmed_bank =
             OptimisticallyConfirmedBank::locked_from_bank_forks_root(&bank_forks);
         let config = JsonRpcConfig::default();
@@ -7524,7 +7527,7 @@ pub mod tests {
         } = config;
         let runtime = service_runtime(rpc_threads, rpc_blocking_threads, rpc_niceness_adj);
         let (tpu_sender, _client) =
-            create_client_for_tests(runtime.handle().clone(), cluster_info.clone(), None, 1);
+            create_client_for_tests(runtime.handle().clone(), my_tpu_address, None, 1);
         let (request_processor, receiver) = JsonRpcRequestProcessor::new(
             config,
             None,
@@ -7533,7 +7536,7 @@ pub mod tests {
             blockstore.clone(),
             validator_exit,
             RpcHealth::stub(optimistically_confirmed_bank.clone()),
-            cluster_info.clone(),
+            cluster_info,
             Hash::default(),
             None,
             optimistically_confirmed_bank,
