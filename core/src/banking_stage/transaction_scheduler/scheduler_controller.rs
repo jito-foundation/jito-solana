@@ -397,7 +397,7 @@ where
                     // stale batches accumulating until the next slot change.
                     if self.bam_controller
                         && matches!(
-                            BamConnectionState::from_u8(self.bam_enabled.load(Ordering::Acquire)),
+                            BamConnectionState::from(self.bam_enabled.load(Ordering::Acquire)),
                             BamConnectionState::Disconnected | BamConnectionState::Connecting
                         )
                     {
@@ -646,7 +646,7 @@ where
     }
 
     fn scheduling_enabled(&self) -> bool {
-        let bam_connected = BamConnectionState::from_u8(self.bam_enabled.load(Ordering::Acquire))
+        let bam_connected = BamConnectionState::from(self.bam_enabled.load(Ordering::Acquire))
             == BamConnectionState::Connected;
         self.bam_controller == bam_connected
     }

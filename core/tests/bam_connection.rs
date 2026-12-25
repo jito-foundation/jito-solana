@@ -50,38 +50,21 @@ fn heartbeat_response() -> SchedulerResponse {
     }))
 }
 
-#[derive(Clone)]
-struct MockConfig {
-    builder_pubkey: String,
-    builder_commission: u32,
-}
-
-impl Default for MockConfig {
-    fn default() -> Self {
-        Self {
-            builder_pubkey: solana_pubkey::Pubkey::new_unique().to_string(),
-            builder_commission: 10,
-        }
-    }
-}
-
 #[derive(Default)]
 struct MockState {
     send_heartbeats: AtomicBool,
     auth_proofs_received: AtomicU64,
     config_requests: AtomicU64,
     scheduler_stream_rejections: AtomicU64,
-    config: Mutex<MockConfig>,
+    builder_config: Mutex<BlockEngineBuilderConfig>,
     config_response_delay_ms: AtomicU64,
     batch_to_send: Mutex<Option<AtomicTxnBatch>>,
     outbound_result_batch_size: AtomicU64,
-}
-
-struct MockBamNode {
-    state: Arc<MockState>,
     heartbeat_interval: Duration,
     reject_scheduler_stream: bool,
 }
+
+struct MockBamNode(Arc<MockState>);
 
 #[tonic::async_trait]
 impl BamNodeApi for MockBamNode {
@@ -98,17 +81,11 @@ impl BamNodeApi for MockBamNode {
         &self,
         _request: Request<ConfigRequest>,
     ) -> Result<Response<ConfigResponse>, Status> {
-        self.state.config_requests.fetch_add(1, Ordering::Relaxed);
-        tokio::time::sleep(Duration::from_millis(
-            self.state.config_response_delay_ms.load(Ordering::Relaxed),
-        ))
-        .await;
-        let config = self.state.config.lock().unwrap().clone();
+        self.0.config_requests.fetch_add(1, Ordering::Relaxed);
+        let delay_ms = self.0.config_response_delay_ms.load(Ordering::Relaxed);
+        tokio::time::sleep(Duration::from_millis(delay_ms)).await;
         Ok(Response::new(ConfigResponse {
-            block_engine_config: Some(BlockEngineBuilderConfig {
-                builder_pubkey: config.builder_pubkey,
-                builder_commission: config.builder_commission,
-            }),
+            block_engine_config: Some(self.0.builder_config.lock().unwrap().clone()),
             bam_config: Some(BamConfig {
                 prio_fee_recipient_pubkey: "22222222222222222222222222222222".to_string(),
                 commission_bps: 100,
@@ -133,9 +110,7 @@ impl BamNodeApi for MockBamNode {
     ) -> Result<Response<Self::InitSchedulerStreamStream>, Status> {
         let mut inbound = request.into_inner();
         let (tx, rx) = mpsc::channel(100);
-        let state = self.state.clone();
-        let heartbeat_interval = self.heartbeat_interval;
-        let reject_scheduler_stream = self.reject_scheduler_stream;
+        let state = self.0.clone();
 
         tokio::spawn(async move {
             let mut authenticated = false;
@@ -154,7 +129,7 @@ impl BamNodeApi for MockBamNode {
                 return;
             }
 
-            if reject_scheduler_stream {
+            if state.reject_scheduler_stream {
                 state
                     .scheduler_stream_rejections
                     .fetch_add(1, Ordering::Relaxed);
@@ -172,7 +147,7 @@ impl BamNodeApi for MockBamNode {
                 return;
             }
 
-            let mut heartbeat_interval = tokio::time::interval(heartbeat_interval);
+            let mut heartbeat_interval = tokio::time::interval(state.heartbeat_interval);
             heartbeat_interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
             heartbeat_interval.tick().await;
 
@@ -228,19 +203,20 @@ async fn start_mock_server(
 ) -> MockServerHandle {
     let state = Arc::new(MockState {
         send_heartbeats: AtomicBool::new(send_heartbeats),
-        ..MockState::default()
-    });
-    let mock = MockBamNode {
-        state: state.clone(),
+        builder_config: Mutex::new(BlockEngineBuilderConfig {
+            builder_pubkey: solana_pubkey::Pubkey::new_unique().to_string(),
+            builder_commission: 10,
+        }),
         heartbeat_interval,
         reject_scheduler_stream,
-    };
+        ..MockState::default()
+    });
 
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     tokio::spawn(
         tonic::transport::Server::builder()
-            .add_service(BamNodeApiServer::new(mock))
+            .add_service(BamNodeApiServer::new(MockBamNode(state.clone())))
             .serve_with_incoming(tokio_stream::wrappers::TcpListenerStream::new(listener)),
     );
 
@@ -406,7 +382,7 @@ mod bam_connection_tests {
         assert_eq!(bam_config.commission_bps, 100);
 
         let initial_requests = server.state.config_requests.load(Ordering::Relaxed);
-        server.state.config.lock().unwrap().builder_pubkey = "x".repeat(70_000);
+        server.state.builder_config.lock().unwrap().builder_pubkey = "x".repeat(70_000);
         // The mock increments its count before replying. A later request proves the
         // oversized response was processed, even if an old request was in flight.
         assert!(
@@ -421,7 +397,7 @@ mod bam_connection_tests {
         assert!(connection.get_latest_config_if_changed().is_none());
 
         let new_builder_pubkey = solana_pubkey::Pubkey::new_unique().to_string();
-        server.state.config.lock().unwrap().builder_pubkey = new_builder_pubkey.clone();
+        server.state.builder_config.lock().unwrap().builder_pubkey = new_builder_pubkey.clone();
         let updated_config = wait_until_healthy(&mut connection, Duration::from_secs(10))
             .await
             .expect("valid config should be accepted after oversized response");
@@ -562,12 +538,11 @@ mod bam_manager_tests {
     }
 
     fn bam_is_connected(bam_enabled: &AtomicU8) -> bool {
-        BamConnectionState::from_u8(bam_enabled.load(Ordering::Relaxed))
-            == BamConnectionState::Connected
+        bam_state(bam_enabled) == BamConnectionState::Connected
     }
 
     fn bam_state(bam_enabled: &AtomicU8) -> BamConnectionState {
-        BamConnectionState::from_u8(bam_enabled.load(Ordering::Relaxed))
+        BamConnectionState::from(bam_enabled.load(Ordering::Relaxed))
     }
 
     async fn wait_for_bam_connection(bam_enabled: &AtomicU8) {
@@ -632,6 +607,12 @@ mod bam_manager_tests {
         _ledger_path: tempfile::TempDir,
     }
 
+    impl Drop for TestManager {
+        fn drop(&mut self) {
+            self.exit.store(true, Ordering::Relaxed);
+        }
+    }
+
     impl TestManager {
         fn start(server_addr: SocketAddr) -> Self {
             let cluster_info = create_test_cluster_info();
@@ -665,10 +646,6 @@ mod bam_manager_tests {
                 _ledger_path: ledger_path,
             }
         }
-
-        fn shutdown(self) {
-            self.exit.store(true, Ordering::Relaxed);
-        }
     }
 
     #[tokio::test]
@@ -681,17 +658,13 @@ mod bam_manager_tests {
 
         server.state.send_heartbeats.store(false, Ordering::Relaxed);
 
-        wait_for(Duration::from_secs(15), || {
-            !bam_is_connected(&manager.bam_enabled)
-        })
-        .await;
-
         assert!(
-            !bam_is_connected(&manager.bam_enabled),
+            wait_for(Duration::from_secs(15), || {
+                !bam_is_connected(&manager.bam_enabled)
+            })
+            .await,
             "bam_enabled should be false"
         );
-
-        manager.shutdown();
     }
 
     #[tokio::test]
@@ -716,8 +689,6 @@ mod bam_manager_tests {
             "BAM ignored the new URL"
         );
         wait_for_bam_connection(&manager.bam_enabled).await;
-
-        manager.shutdown();
     }
 
     #[tokio::test]
@@ -740,21 +711,17 @@ mod bam_manager_tests {
                 .expect("BAM identity update should succeed");
         }
 
-        wait_for(Duration::from_secs(2), || {
-            bam_state(&manager.bam_enabled) == BamConnectionState::Disconnected
-        })
-        .await;
-        assert_eq!(
-            bam_state(&manager.bam_enabled),
-            BamConnectionState::Disconnected,
+        assert!(
+            wait_for(Duration::from_secs(2), || {
+                bam_state(&manager.bam_enabled) == BamConnectionState::Disconnected
+            })
+            .await,
             "bam_enabled should flip to disconnected immediately after identity change"
         );
 
         manager.cluster_info.set_keypair(Arc::new(new_identity));
 
         wait_for_bam_connection(&manager.bam_enabled).await;
-
-        manager.shutdown();
     }
 
     #[tokio::test]
@@ -767,13 +734,17 @@ mod bam_manager_tests {
         wait_for_bam_connection(&manager.bam_enabled).await;
         assert_eq!(block_builder_fee_info.load().block_builder_commission, 10);
 
-        server.state.config.lock().unwrap().builder_commission = 20;
-        wait_for(Duration::from_secs(5), || {
-            block_builder_fee_info.load().block_builder_commission == 20
-        })
-        .await;
-        assert_eq!(block_builder_fee_info.load().block_builder_commission, 20);
-
-        manager.shutdown();
+        server
+            .state
+            .builder_config
+            .lock()
+            .unwrap()
+            .builder_commission = 20;
+        assert!(
+            wait_for(Duration::from_secs(5), || {
+                block_builder_fee_info.load().block_builder_commission == 20
+            })
+            .await
+        );
     }
 }
