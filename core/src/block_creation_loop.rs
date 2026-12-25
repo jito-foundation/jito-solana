@@ -1543,7 +1543,6 @@ mod tests {
                 committer::Committer,
                 consume_worker::ConsumeWorker,
                 consumer::Consumer,
-                decision_maker::BufferedPacketsDecision,
                 scheduler_messages::MaxAge,
                 transaction_scheduler::{
                     bam_scheduler::BamScheduler,
@@ -2280,10 +2279,7 @@ mod tests {
             shared_leader_state.clone(),
             None,
         );
-        let optimistic_decision = BufferedPacketsDecision::Consume(optimistic_bank);
-        bam_scheduler
-            .receive_completed(&mut container, &optimistic_decision)
-            .unwrap();
+        bam_scheduler.receive_completed(&mut container).unwrap();
         bam_scheduler
             .schedule(&mut container, 0, SchedulingBudget::default())
             .unwrap();
@@ -2418,7 +2414,6 @@ mod tests {
         );
         let worker_handle = thread::spawn(move || worker.run().unwrap());
 
-        let replacement_decision = BufferedPacketsDecision::Consume(new_bank.clone());
         let control_recipient = Pubkey::new_unique();
         let control = [(
             runtime_transfer(&mint_keypair, control_recipient, recent_blockhash),
@@ -2432,18 +2427,14 @@ mod tests {
                     .insert_new_batch(batch, u64::MAX, true, leader_slot, seq_id)
                     .unwrap();
             }
-            bam_scheduler
-                .receive_completed(&mut container, &replacement_decision)
-                .unwrap();
+            bam_scheduler.receive_completed(&mut container).unwrap();
             bam_scheduler
                 .schedule(&mut container, 0, SchedulingBudget::default())
                 .unwrap();
 
             let result_deadline = Instant::now() + Duration::from_secs(5);
             let response = loop {
-                bam_scheduler
-                    .receive_completed(&mut container, &replacement_decision)
-                    .unwrap();
+                bam_scheduler.receive_completed(&mut container).unwrap();
                 if let Ok(response) = response_receiver.try_recv() {
                     break response;
                 }

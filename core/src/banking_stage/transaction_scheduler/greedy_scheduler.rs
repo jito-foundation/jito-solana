@@ -351,7 +351,6 @@ mod test {
     use {
         super::*,
         crate::banking_stage::{
-            decision_maker::BufferedPacketsDecision,
             scheduler_messages::{MaxAge, TransactionId},
             transaction_scheduler::transaction_state_container::TransactionStateContainer,
         },
@@ -511,12 +510,7 @@ mod test {
                 extra_info: None,
             })
             .unwrap();
-        assert_eq!(
-            scheduler
-                .receive_completed(&mut container, &BufferedPacketsDecision::Hold)
-                .unwrap(),
-            (1, 0)
-        );
+        assert_eq!(scheduler.receive_completed(&mut container).unwrap(), (1, 0));
         assert_eq!(
             scheduler
                 .schedule(&mut container, TEST_SLOT, UNLIMITED_BUDGET)
@@ -533,12 +527,7 @@ mod test {
                 extra_info: None,
             })
             .unwrap();
-        assert_eq!(
-            scheduler
-                .receive_completed(&mut container, &BufferedPacketsDecision::Hold)
-                .unwrap(),
-            (1, 0)
-        );
+        assert_eq!(scheduler.receive_completed(&mut container).unwrap(), (1, 0));
     }
 
     fn single_transfer_transaction_size() -> u64 {
@@ -688,9 +677,7 @@ mod test {
                 extra_info: None,
             })
             .unwrap();
-        scheduler
-            .receive_completed(&mut container, &BufferedPacketsDecision::Hold)
-            .unwrap();
+        scheduler.receive_completed(&mut container).unwrap();
         let summary = scheduler
             .schedule(&mut container, TEST_SLOT, budget)
             .unwrap();
@@ -748,9 +735,7 @@ mod test {
                 extra_info: None,
             })
             .unwrap();
-        scheduler
-            .receive_completed(&mut container, &BufferedPacketsDecision::Hold)
-            .unwrap();
+        scheduler.receive_completed(&mut container).unwrap();
         let summary = scheduler
             .schedule(&mut container, TEST_SLOT, budget)
             .unwrap();
