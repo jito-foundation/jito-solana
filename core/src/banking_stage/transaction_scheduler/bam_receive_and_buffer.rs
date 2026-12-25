@@ -76,7 +76,20 @@ type ParsedTransactions = SmallVec<
 enum PacketVerificationError {
     Oversized,
     Failed,
+    InvalidSignature,
     Consumed,
+}
+
+/// The reply for the first packet that failed verification, if any.
+fn verification_failure(results: &[PacketVerificationResult]) -> Option<Reason> {
+    results.iter().enumerate().find_map(|(index, result)| {
+        Some(match result.as_ref().err()? {
+            PacketVerificationError::InvalidSignature => {
+                transaction_error(index, TransactionErrorReason::SignatureFailure)
+            }
+            _ => deserialization_error(index, DeserializationErrorReason::SanitizeError),
+        })
+    })
 }
 
 fn deserialization_error(index: usize, reason: DeserializationErrorReason) -> Reason {
@@ -250,17 +263,9 @@ impl BamReceiveAndBuffer {
 
                         // Every packet in the batch went through sigverify.
                         metrics.sigverify_metrics.total_packets_verified += packet_count;
-                        if let Some(index) =
-                            verified_batch.iter().position(|result| result.is_err())
-                        {
+                        if let Some(reason) = verification_failure(verified_batch) {
                             stats.num_dropped_on_parsing_and_sanitization += 1;
-                            return Err((
-                                deserialization_error(
-                                    index,
-                                    DeserializationErrorReason::SanitizeError,
-                                ),
-                                seq_id,
-                            ));
+                            return Err((reason, seq_id));
                         }
 
                         metrics.sigverify_metrics.total_batches_verified += 1;
@@ -637,7 +642,7 @@ impl BamReceiveAndBuffer {
                         return Err(PacketVerificationError::Failed);
                     };
                     if !verify_transaction_view_signatures(&view) {
-                        return Err(PacketVerificationError::Failed);
+                        return Err(PacketVerificationError::InvalidSignature);
                     }
                     Ok(view)
                 })
@@ -1176,15 +1181,8 @@ pub(crate) mod tests {
                             .by_ref()
                             .take(packet_count)
                             .collect::<Vec<_>>();
-                        if let Some(index) = batch_results.iter().position(|result| result.is_err())
-                        {
-                            return Err((
-                                deserialization_error(
-                                    index,
-                                    DeserializationErrorReason::SanitizeError,
-                                ),
-                                seq_id,
-                            ));
+                        if let Some(reason) = verification_failure(&batch_results) {
+                            return Err((reason, seq_id));
                         }
                         Ok((batch_results, revert_on_error, seq_id, max_schedule_slot))
                     },
@@ -1947,6 +1945,48 @@ pub(crate) mod tests {
                 assert!(parsed.revert_on_error);
                 assert_eq!(stats.num_dropped_on_age, 0);
             }
+        }
+    }
+
+    #[test]
+    fn test_batch_verify_reports_bad_signatures() {
+        let transaction = transfer(&Keypair::new(), &Pubkey::new_unique(), 1, Hash::default());
+        let valid = wincode::serialize(&transaction).unwrap();
+        let mut bad_signature = valid.clone();
+        // The first signature follows its one-byte count.
+        bad_signature[1] ^= 1;
+        let truncated = valid[..valid.len() - 1].to_vec();
+        for (data, expected) in [
+            (valid.clone(), None),
+            (
+                bad_signature,
+                Some(transaction_error(
+                    1,
+                    TransactionErrorReason::SignatureFailure,
+                )),
+            ),
+            (
+                truncated,
+                Some(deserialization_error(
+                    1,
+                    DeserializationErrorReason::SanitizeError,
+                )),
+            ),
+        ] {
+            let batch = AtomicTxnBatch {
+                seq_id: 7,
+                packets: [valid.clone(), data]
+                    .map(|data| Packet {
+                        data: data.into(),
+                        ..revert_on_error_packet()
+                    })
+                    .to_vec(),
+                max_schedule_slot: Slot::MAX,
+            };
+            let mut metrics = BamReceiveAndBufferMetrics::default();
+            let (mut results, _) = run_batch_verify(vec![batch], 0, &mut metrics);
+            let failure = results.pop().unwrap().err();
+            assert_eq!(failure, expected.map(|reason| (reason, 7)));
         }
     }
 }
