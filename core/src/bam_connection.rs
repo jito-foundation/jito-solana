@@ -155,7 +155,7 @@ impl BamConnection {
 
         let mut post_auth_client =
             Some(validator_client.max_decoding_message_size(MAX_BUILDER_CONFIG_RESPONSE_BYTES));
-        let mut refresh_config_task = None;
+        let mut _refresh_config_task = None;
         let mut exit_reason = None;
 
         while !connection_exit.load(Relaxed) {
@@ -203,7 +203,7 @@ impl BamConnection {
                         let config = config.clone();
                         let builder_config_received = metrics.builder_config_received.clone();
                         // Aborted on drop, so aborting the connection task aborts it too.
-                        refresh_config_task = Some(AbortOnDropHandle::new(tokio::spawn(async move {
+                        _refresh_config_task = Some(AbortOnDropHandle::new(tokio::spawn(async move {
                             let mut interval = interval(REFRESH_CONFIG_INTERVAL);
                             interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
 
@@ -297,15 +297,6 @@ impl BamConnection {
         }
         is_healthy.store(false, Relaxed);
         metrics.report(false, outbound_receiver.len());
-
-        if let Some(refresh_config_task) = refresh_config_task {
-            refresh_config_task.abort();
-            if let Err(e) = refresh_config_task.await
-                && !e.is_cancelled()
-            {
-                warn!("BAM task refresh_config error: {e:?}");
-            }
-        }
 
         (outbound_receiver, exit_reason)
     }

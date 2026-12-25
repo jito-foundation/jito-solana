@@ -28,25 +28,14 @@ pub enum BamOutboundMessage {
 }
 
 #[repr(u8)]
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, num_enum::FromPrimitive)]
 pub enum BamConnectionState {
+    #[num_enum(default)]
     Disconnected = 0,
     Connecting = 1,
     DrainingBlockEngine = 2,
     BlockEngineDrained = 3,
     Connected = 4,
-}
-
-impl BamConnectionState {
-    pub fn from_u8(state: u8) -> Self {
-        match state {
-            1 => Self::Connecting,
-            2 => Self::DrainingBlockEngine,
-            3 => Self::BlockEngineDrained,
-            4 => Self::Connected,
-            _ => Self::Disconnected,
-        }
-    }
 }
 
 #[derive(Clone)]

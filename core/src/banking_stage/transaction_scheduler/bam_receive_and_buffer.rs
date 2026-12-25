@@ -783,7 +783,7 @@ impl ReceiveAndBuffer for BamReceiveAndBuffer {
                 stats.num_dropped_without_parsing += 1;
                 continue;
             }
-            let bam_state = BamConnectionState::from_u8(self.bam_enabled.load(Ordering::Acquire));
+            let bam_state = BamConnectionState::from(self.bam_enabled.load(Ordering::Acquire));
             if matches!(
                 bam_state,
                 BamConnectionState::Disconnected | BamConnectionState::Connecting

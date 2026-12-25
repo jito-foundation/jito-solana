@@ -301,7 +301,7 @@ impl BlockEngineStage {
     }
 
     fn map_bam_enabled(bam_enabled: &Arc<AtomicU8>, err: ProxyError) -> ProxyError {
-        match BamConnectionState::from_u8(bam_enabled.load(Ordering::Acquire)) {
+        match BamConnectionState::from(bam_enabled.load(Ordering::Acquire)) {
             BamConnectionState::Disconnected => err,
             BamConnectionState::Connecting
             | BamConnectionState::DrainingBlockEngine
