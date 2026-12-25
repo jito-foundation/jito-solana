@@ -51,9 +51,6 @@ const CHECK_INTERVAL: Duration = Duration::from_secs(60);
 /// How often to poll the exit flag.
 const EXIT_POLL_INTERVAL: Duration = Duration::from_secs(1);
 
-#[cfg(any(test, target_os = "linux"))]
-const MULTICAST_ROUTE_MASK: u32 = u32::MAX;
-
 /// Watches the routing table and keeps the cluster multicast shred address in
 /// sync with kernel route availability.
 pub struct MulticastShredCheckService {
@@ -71,32 +68,24 @@ impl MulticastShredCheckService {
         let thread_hdl = Builder::new()
             .name("solMcastShrdChk".to_string())
             .spawn(move || {
-                Self::run(exit, multicast_receiver_address, multicast_addr);
+                // Check on startup, then every CHECK_INTERVAL, polling exit in between.
+                loop {
+                    Self::apply_multicast_receiver_state(
+                        &multicast_receiver_address,
+                        Self::has_multicast_route(multicast_addr),
+                        multicast_addr,
+                    );
+                    for _ in 0..CHECK_INTERVAL.as_millis() / EXIT_POLL_INTERVAL.as_millis() {
+                        if exit.load(Ordering::Relaxed) {
+                            return;
+                        }
+                        thread::sleep(EXIT_POLL_INTERVAL);
+                    }
+                }
             })
             .unwrap();
 
         Self { thread_hdl }
-    }
-
-    fn run(
-        exit: Arc<AtomicBool>,
-        multicast_receiver_address: Arc<ArcSwap<Option<SocketAddr>>>,
-        multicast_addr: SocketAddr,
-    ) {
-        // Check on startup, then every CHECK_INTERVAL, polling exit in between.
-        loop {
-            Self::apply_multicast_receiver_state(
-                &multicast_receiver_address,
-                Self::has_multicast_route(multicast_addr),
-                multicast_addr,
-            );
-            for _ in 0..CHECK_INTERVAL.as_millis() / EXIT_POLL_INTERVAL.as_millis() {
-                if exit.load(Ordering::Relaxed) {
-                    return;
-                }
-                thread::sleep(EXIT_POLL_INTERVAL);
-            }
-        }
     }
 
     fn apply_multicast_receiver_state(
@@ -143,43 +132,21 @@ impl MulticastShredCheckService {
         //     socket(AF_NETLINK, SOCK_RAW, NETLINK_ROUTE)
         //     bind with nl_groups = RTMGRP_IPV4_ROUTE
         //     recv() — blocks until kernel sends RTM_NEWROUTE or RTM_DELROUTE
-        let Some(destination) = Self::ipv4_to_route_value(multicast_addr) else {
+        let IpAddr::V4(ip) = multicast_addr.ip() else {
             return false;
         };
-        for line in data.lines().skip(1) {
+        // The kernel prints addresses as native-endian hex, e.g. 233.84.178.1 as 01B254E9.
+        let destination = format!("{:08X}", u32::from_le_bytes(ip.octets()));
+        data.lines().skip(1).any(|line| {
             let mut fields = line.split_whitespace();
-            let Some(dest_field) = fields.nth(1) else {
-                continue;
-            };
-            let Some(mask_field) = fields.nth(5) else {
-                continue;
-            };
             // Match only an exact host route (/32) for the multicast address.
-            if Self::parse_route_field(dest_field) == Some(destination)
-                && Self::parse_route_field(mask_field) == Some(MULTICAST_ROUTE_MASK)
-            {
-                return true;
-            }
-        }
-        false
-    }
-
-    /// Encode an IPv4 address as the `/proc/net/route` destination value
-    /// (e.g. 233.84.178.1 -> 0x01B254E9).
-    #[cfg(any(test, target_os = "linux"))]
-    fn ipv4_to_route_value(addr: SocketAddr) -> Option<u32> {
-        match addr.ip() {
-            IpAddr::V4(v4) => Some(u32::from_le_bytes(v4.octets())),
-            IpAddr::V6(_) => None,
-        }
-    }
-
-    #[cfg(any(test, target_os = "linux"))]
-    fn parse_route_field(field: &str) -> Option<u32> {
-        if field.len() != 8 {
-            return None;
-        }
-        u32::from_str_radix(field, 16).ok()
+            fields
+                .nth(1)
+                .is_some_and(|dest| dest.eq_ignore_ascii_case(&destination))
+                && fields
+                    .nth(5)
+                    .is_some_and(|mask| mask.eq_ignore_ascii_case("FFFFFFFF"))
+        })
     }
 
     pub fn join(self) -> thread::Result<()> {
