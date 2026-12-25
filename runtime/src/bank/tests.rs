@@ -1764,7 +1764,8 @@ fn test_commit_transactions_with_transaction_refs() {
         .iter()
         .map(|tx| tx.as_sanitized_transaction().into_owned())
         .collect::<Vec<_>>();
-    let batch = bank.prepare_sanitized_batch(&transactions);
+    let batch = bank
+        .prepare_unlocked_batch_with_results(&transactions, transactions.iter().map(|_| Ok(())));
     let output = bank.load_and_execute_transactions(
         &batch,
         bank.max_processing_age(),

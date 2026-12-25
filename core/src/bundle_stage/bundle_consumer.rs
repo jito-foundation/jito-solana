@@ -108,12 +108,11 @@ pub fn process_and_record_bundle(
     let start = Instant::now();
     while throttled == 0
         && start.elapsed() < max_bundle_duration
-        && bank
-            .prepare_sanitized_batch(txs)
-            .lock_results()
-            .iter()
-            .find_map(|result| result.as_ref().err())
-            == Some(&TransactionError::AccountInUse)
+        && consumer
+            .execution_account_locks()
+            .try_lock_batch(txs, repeat(Ok(())))
+            .results()
+            .contains(&Err(TransactionError::AccountInUse))
     {
         sleep(Duration::from_millis(1));
     }
@@ -152,7 +151,9 @@ mod tests {
                     NoncePrecheckCase, NonceRotationFixture,
                 },
             },
-            bundle_stage::{BundleExecutionError, BundleStage},
+            bundle_stage::{
+                BundleExecutionError, BundleStage, execution_account_locks::ExecutionAccountLocks,
+            },
         },
         solana_cost_model::cost_model::CostModel,
         solana_entry::entry::Entry,
@@ -204,7 +205,12 @@ mod tests {
         let (record_sender, mut record_receiver) = record_channels(false);
         record_receiver.restart(bank.bank_id());
         let committer = Committer::new(None, Some(Arc::new(PrioritizationFeeCache::new(0u64))));
-        let consumer = Consumer::new(committer, TransactionRecorder::new(record_sender), None);
+        let consumer = Consumer::new(
+            committer,
+            TransactionRecorder::new(record_sender),
+            None,
+            ExecutionAccountLocks::default(),
+        );
         (consumer, record_receiver)
     }
 
@@ -258,7 +264,10 @@ mod tests {
         };
         let held = transfer_from_mint();
         let bundle = transfer_from_mint();
-        let batch = bank.prepare_sanitized_batch(&held);
+        // Another executor's batch holds the mint.
+        let batch = consumer
+            .execution_account_locks()
+            .try_lock_batch(&held, [Ok(())].into_iter());
 
         let start = Instant::now();
         let result = process_bundle(&consumer, &bank, &bundle);
@@ -578,7 +587,9 @@ mod tests {
             1,
             genesis_config.hash(),
         )]);
-        let _batch = bank.prepare_sanitized_batch(&held);
+        let _batch = consumer
+            .execution_account_locks()
+            .try_lock_batch(&held, [Ok(())].into_iter());
         let start = Instant::now();
         let output = process_and_record_bundle(
             &consumer,

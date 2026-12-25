@@ -11,13 +11,13 @@
 // state for {A, B, C}, A and B would be incorrect and the entries containing the bundle would be
 // replayed improperly and that leader would have produced an invalid block.
 use {
+    super::execution_account_locks::{ExecutionAccountLocks, account_locks},
     ahash::HashMap,
-    solana_accounts_db::{
-        account_locks::validate_account_locks, accounts::TransactionAccountLocksIterator,
-    },
     solana_pubkey::Pubkey,
     solana_runtime::bank::Bank,
-    solana_runtime_transaction::transaction_with_meta::TransactionWithMeta,
+    solana_runtime_transaction::{
+        transaction_limits::validate_account_count, transaction_with_meta::TransactionWithMeta,
+    },
     std::{
         collections::hash_map::Entry,
         sync::{Arc, Mutex, MutexGuard},
@@ -97,9 +97,16 @@ impl BundleAccountLocks {
 #[derive(Clone, Default)]
 pub struct BundleAccountLocker {
     account_locks: Arc<Mutex<BundleAccountLocks>>,
+    /// Shared by every `Consumer` on the leader, so that executors fed by different schedulers
+    /// never run conflicting batches at the same time.
+    execution_account_locks: ExecutionAccountLocks,
 }
 
 impl BundleAccountLocker {
+    pub fn execution_account_locks(&self) -> &ExecutionAccountLocks {
+        &self.execution_account_locks
+    }
+
     /// used in BankingStage during TransactionBatch construction to ensure that BankingStage
     /// doesn't lock anything currently locked in the BundleAccountLocker
     pub fn account_locks(&self) -> MutexGuard<'_, BundleAccountLocks> {
@@ -147,16 +154,14 @@ impl BundleAccountLocker {
         for tx in transactions {
             if transaction_account_lock_limits
                 .for_version(tx.version())
-                .and_then(|limit| validate_account_locks(tx.account_keys(), limit))
+                .and_then(|limit| validate_account_count(tx.account_keys(), limit))
                 .is_err()
             {
                 return Err(BundleAccountLockerError::LockingError);
             }
         }
 
-        Ok(transactions
-            .iter()
-            .map(|tx| TransactionAccountLocksIterator::new(tx).accounts_with_is_writable()))
+        Ok(transactions.iter().map(account_locks))
     }
 }
 

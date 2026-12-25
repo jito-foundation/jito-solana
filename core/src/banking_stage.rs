@@ -335,6 +335,7 @@ impl BankingStage {
                     self.committer.clone(),
                     self.transaction_recorder.clone(),
                     self.log_messages_bytes_limit,
+                    bundle_account_locker.execution_account_locks().clone(),
                 ),
                 finished_work_sender.clone(),
                 self.poh_recorder.read().unwrap().shared_leader_state(),
@@ -422,6 +423,7 @@ impl BankingStage {
                 self.committer.clone(),
                 self.transaction_recorder.clone(),
                 self.log_messages_bytes_limit,
+                bundle_account_locker.execution_account_locks().clone(),
             );
             let mut worker_metrics = Vec::with_capacity(num_workers);
             for index in 0..num_workers {
@@ -571,6 +573,7 @@ mod external {
                         self.committer.clone(),
                         self.transaction_recorder.clone(),
                         self.log_messages_bytes_limit,
+                        bundle_account_locker.execution_account_locks().clone(),
                     ),
                     allocator,
                     self.poh_recorder.read().unwrap().shared_leader_state(),
@@ -611,6 +614,7 @@ mod external {
                         self.committer.clone(),
                         self.transaction_recorder.clone(),
                         self.log_messages_bytes_limit,
+                        bundle_account_locker.execution_account_locks().clone(),
                     ),
                     allocator,
                     self.poh_recorder.read().unwrap().shared_leader_state(),

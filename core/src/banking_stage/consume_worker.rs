@@ -151,7 +151,8 @@ impl<Tx: TransactionWithMeta> ConsumeWorker<Tx> {
                 all_or_nothing: work.revert_on_error,
             },
             // Greedy checks bundle locks while scheduling. Queued BAM work can overlap
-            // BundleStage after disconnect; Bank account locks prevent conflicting execution.
+            // BundleStage after disconnect; the shared execution account locks prevent
+            // conflicting execution.
             None,
             work.revert_on_error,
             admission_results,
@@ -797,6 +798,7 @@ pub(crate) mod external {
             super::*,
             crate::{
                 banking_stage::{committer::Committer, tests::create_slow_genesis_config},
+                bundle_stage::execution_account_locks::ExecutionAccountLocks,
                 record_channels::{RecordReceiver, record_channels},
                 transaction_recorder::TransactionRecorder,
             },
@@ -1008,7 +1010,8 @@ pub(crate) mod external {
             let (record_sender, record_receiver) = record_channels(false);
             let recorder = TransactionRecorder::new(record_sender);
             let committer = Committer::new(None, None);
-            let consumer = Consumer::new(committer, recorder, None);
+            let consumer =
+                Consumer::new(committer, recorder, None, ExecutionAccountLocks::default());
             let shared_leader_state = SharedLeaderState::new(None);
             let exit = Arc::new(AtomicBool::new(false));
 
@@ -1616,6 +1619,7 @@ pub(crate) mod external {
                     Committer::new(None, None),
                     TransactionRecorder::new(record_sender),
                     None,
+                    ExecutionAccountLocks::default(),
                 ),
                 agave_session.allocator,
                 test_frame.shared_leader_state.clone(),
@@ -1674,6 +1678,7 @@ pub(crate) mod external {
                         Committer::new(None, None),
                         TransactionRecorder::new(record_sender),
                         None,
+                        ExecutionAccountLocks::default(),
                     ),
                     rts_alloc::Allocator::join_from_existing(&test_frame.allocator).unwrap(),
                     test_frame.shared_leader_state.clone(),
@@ -2445,7 +2450,10 @@ mod tests {
                     transaction_state_container::{StateContainer, TransactionStateContainer},
                 },
             },
-            bundle_stage::bundle_account_locker::BundleAccountLocker,
+            bundle_stage::{
+                bundle_account_locker::BundleAccountLocker,
+                execution_account_locks::ExecutionAccountLocks,
+            },
             proxy::block_engine_stage::BlockBuilderFeeInfo,
             record_channels::{RecordReceiver, record_channels},
             tip_manager::{
@@ -2551,7 +2559,7 @@ mod tests {
         let recorder = TransactionRecorder::new(record_sender);
 
         let committer = Committer::new(None, None);
-        let consumer = Consumer::new(committer, recorder, None);
+        let consumer = Consumer::new(committer, recorder, None, ExecutionAccountLocks::default());
         let shared_leader_state = SharedLeaderState::new(None);
 
         let cluster_info = {

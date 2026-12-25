@@ -52,6 +52,7 @@ use {
 pub mod bundle_account_locker;
 mod bundle_consumer;
 mod bundle_storage;
+pub mod execution_account_locks;
 const MAX_BUNDLE_RETRY_DURATION: Duration = Duration::from_millis(40);
 const SLOT_BOUNDARY_CHECK_PERIOD: Duration = Duration::from_millis(10);
 
@@ -271,7 +272,12 @@ impl BundleStage {
             alpenglow_slot_clock,
         );
 
-        let consumer = Consumer::new(committer, transaction_recorder, log_messages_bytes_limit);
+        let consumer = Consumer::new(
+            committer,
+            transaction_recorder,
+            log_messages_bytes_limit,
+            bundle_account_locker.execution_account_locks().clone(),
+        );
 
         let block_builder_fee_info = block_builder_fee_info.clone();
         let cluster_info = cluster_info.clone();
@@ -794,7 +800,9 @@ mod tests {
     use {
         super::*,
         crate::{
-            bundle_stage::bundle_storage::tests::insert_tx,
+            bundle_stage::{
+                bundle_storage::tests::insert_tx, execution_account_locks::ExecutionAccountLocks,
+            },
             tip_manager::{
                 TipDistributionAccountConfig, TipManagerConfig, tip_payment::JitoTipPaymentConfig,
             },
@@ -853,6 +861,7 @@ mod tests {
             Committer::new(None, None),
             TransactionRecorder::new(record_sender),
             None,
+            ExecutionAccountLocks::default(),
         );
         (consumer, record_receiver)
     }
@@ -956,14 +965,14 @@ mod tests {
         let tip_manager = jito_tip_manager(leader_keypair.pubkey(), vote_account);
 
         let init_txs = tip_manager.get_initialize_tip_programs_bundle(bank, leader_keypair);
-        let batch = bank.prepare_sanitized_batch(&init_txs);
+        let batch =
+            bank.prepare_unlocked_batch_with_results(&init_txs, init_txs.iter().map(|_| Ok(())));
         let (results, _) = bank.load_execute_and_commit_transactions(
             &batch,
             ExecutionRecordingConfig::new_single_setting(true),
             &mut ExecuteTimings::default(),
             None,
         );
-        drop(batch);
 
         let init_executed_ok = results.iter().all(|r| r.was_executed_successfully());
         assert!(init_executed_ok, "tip program init failed: {results:?}");
@@ -1415,6 +1424,7 @@ mod tests {
             Committer::new(None, None),
             TransactionRecorder::new(record_sender),
             None,
+            ExecutionAccountLocks::default(),
         );
 
         let bank = Bank::new_from_parent(root.clone(), SlotLeader::new_unique(), 1);

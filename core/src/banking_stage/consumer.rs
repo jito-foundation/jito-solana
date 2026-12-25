@@ -6,11 +6,13 @@ use {
         scheduler_messages::MaxAge,
     },
     crate::{
-        bundle_stage::bundle_account_locker::BundleAccountLocker,
+        bundle_stage::{
+            bundle_account_locker::BundleAccountLocker,
+            execution_account_locks::{ExecutionAccountLocks, account_locks},
+        },
         transaction_recorder::{RecordTransactionsTimings, TransactionRecorder},
     },
     smallvec::SmallVec,
-    solana_accounts_db::accounts::TransactionAccountLocksIterator,
     solana_measure::measure_us,
     solana_poh::poh_recorder::PohRecorderError,
     solana_runtime::{
@@ -112,19 +114,27 @@ pub struct Consumer {
     committer: Committer,
     transaction_recorder: TransactionRecorder,
     log_messages_bytes_limit: Option<usize>,
+    execution_account_locks: ExecutionAccountLocks,
 }
 
 impl Consumer {
+    /// Every `Consumer` executing on the same bank must share `execution_account_locks`.
     pub fn new(
         committer: Committer,
         transaction_recorder: TransactionRecorder,
         log_messages_bytes_limit: Option<usize>,
+        execution_account_locks: ExecutionAccountLocks,
     ) -> Self {
         Self {
             committer,
             transaction_recorder,
             log_messages_bytes_limit,
+            execution_account_locks,
         }
+    }
+
+    pub fn execution_account_locks(&self) -> &ExecutionAccountLocks {
+        &self.execution_account_locks
     }
 
     #[cfg(test)]
@@ -266,8 +276,10 @@ impl Consumer {
         // Once accounts are locked, other threads cannot encode transactions that will modify the
         // same account state.
         let l_bundle_account_locker = bundle_account_locker.map(|locker| locker.account_locks());
-        let (batch, lock_us) = measure_us!(
-            bank.prepare_sanitized_batch_with_results(
+        let ((execution_locks, batch), lock_us) = measure_us!({
+            // Other executors on this bank don't share this batch's scheduler, and the bank
+            // doesn't lock accounts, so lock this batch's accounts against them here.
+            let execution_locks = self.execution_account_locks.try_lock_batch(
                 txs,
                 transaction_qos_cost_results
                     .iter()
@@ -285,29 +297,32 @@ impl Consumer {
                             let Some(l_bundle_account_locker) = &l_bundle_account_locker else {
                                 return Ok(());
                             };
-                            if TransactionAccountLocksIterator::new(tx)
-                                .accounts_with_is_writable()
-                                .any(|(acc, writable)| {
-                                    l_bundle_account_locker.conflicts(acc, writable)
-                                })
-                            {
+                            if account_locks(tx).any(|(acc, writable)| {
+                                l_bundle_account_locker.conflicts(acc, writable)
+                            }) {
                                 return Err(TransactionError::AccountInUse);
                             }
                             Ok(())
                         }
                         Err(err) => Err(err.clone()),
                     }),
-            )
-        );
-        drop(l_bundle_account_locker);
+            );
+            drop(l_bundle_account_locker);
+            let batch = bank.prepare_unlocked_batch_with_results(
+                txs,
+                execution_locks.results().iter().cloned(),
+            );
+            (execution_locks, batch)
+        });
 
-        // retryable_txs includes WouldExceedMaxBlockCostLimit, WouldExceedMaxAccountCostLimit,
-        // WouldExceedMaxVoteCostLimit and WouldExceedMaxAccountDataCostLimit
+        // retryable_txs includes AccountInUse, WouldExceedMaxBlockCostLimit,
+        // WouldExceedMaxAccountCostLimit, WouldExceedMaxVoteCostLimit
+        // and WouldExceedMaxAccountDataCostLimit
         let execute_and_commit_transactions_output =
             self.execute_and_commit_transactions(bank, &batch, flags, revert_on_error);
 
         // Once the accounts are new transactions can enter the pipeline to process them
-        let (_, unlock_us) = measure_us!(drop(batch));
+        let (_, unlock_us) = measure_us!(drop(execution_locks));
 
         let ExecuteAndCommitTransactionsOutput {
             ref commit_transactions_result,
@@ -326,9 +341,10 @@ impl Consumer {
         );
 
         debug!(
-            "bank: {} validate: {}us txs_len: {}",
+            "bank: {} lock: {}us unlock: {}us txs_len: {}",
             bank.slot(),
-            validate_us,
+            lock_us,
+            unlock_us,
             txs.len(),
         );
 
@@ -358,11 +374,7 @@ impl Consumer {
             .filter_map(|(index, res)| match res {
                 // following are retryable errors
                 Err(TransactionError::AccountInUse) => {
-                    // Batches are unlocked, so a lock conflict means a bug elsewhere.
-                    error!(
-                        "Unexpected AccountInUse in unlocked batch for slot {}",
-                        bank.slot()
-                    );
+                    // Another executor or a locked bundle holds the accounts.
                     error_counters.account_in_use += 1;
                     Some(RetryableIndex {
                         index,
@@ -783,7 +795,7 @@ mod tests {
         record_receiver.restart(bank.bank_id());
 
         let committer = Committer::new(transaction_status_sender, None);
-        let consumer = Consumer::new(committer, recorder, None);
+        let consumer = Consumer::new(committer, recorder, None, ExecutionAccountLocks::default());
 
         TestFrame {
             mint_keypair,
@@ -805,7 +817,7 @@ mod tests {
         record_receiver.restart(bank.bank_id());
 
         let committer = Committer::new(None, None);
-        let consumer = Consumer::new(committer, recorder, None);
+        let consumer = Consumer::new(committer, recorder, None, ExecutionAccountLocks::default());
         consumer.process_and_record_transactions(&bank, &transactions)
     }
 
@@ -1309,6 +1321,63 @@ mod tests {
         assert!(commit_transactions_result.is_ok());
         // Duplicate transactions are not retryable.
         assert_eq!(retryable_transaction_indexes, Vec::<_>::new());
+    }
+
+    #[test]
+    fn test_process_and_record_transactions_retries_accounts_held_by_another_executor() {
+        let TestFrame {
+            mint_keypair,
+            bank,
+            bank_forks: _bank_forks,
+            record_receiver: _record_receiver,
+            consumer,
+        } = setup_test(None);
+
+        let [free, held] = [Pubkey::new_unique(), Pubkey::new_unique()];
+        let transactions = sanitize_transactions(vec![
+            system_transaction::transfer(&mint_keypair, &free, 1, bank.last_blockhash()),
+            system_transaction::transfer(&mint_keypair, &held, 1, bank.last_blockhash()),
+        ]);
+        let other_batch = sanitize_transactions(vec![system_transaction::transfer(
+            &Keypair::new(),
+            &held,
+            1,
+            bank.last_blockhash(),
+        )]);
+        let other_locks = consumer
+            .execution_account_locks()
+            .try_lock_batch(&other_batch, [Ok(())].into_iter());
+
+        let output = consumer
+            .process_and_record_transactions(&bank, &transactions)
+            .execute_and_commit_transactions_output;
+        assert_matches!(
+            output.commit_transactions_result.unwrap().as_slice(),
+            [
+                CommitTransactionDetails::Committed { .. },
+                CommitTransactionDetails::NotCommitted(TransactionError::AccountInUse),
+            ]
+        );
+        assert_eq!(
+            output.retryable_transaction_indexes,
+            vec![RetryableIndex::new(1, true)]
+        );
+        assert_eq!(bank.get_balance(&held), 0);
+
+        // The retry commits once the other executor is done, and leaves nothing locked.
+        drop(other_locks);
+        let output = consumer
+            .process_and_record_transactions(&bank, &transactions[1..])
+            .execute_and_commit_transactions_output;
+        assert_matches!(
+            output.commit_transactions_result.unwrap().as_slice(),
+            [CommitTransactionDetails::Committed { .. }]
+        );
+        assert_eq!(bank.get_balance(&held), 1);
+        let relocked = consumer
+            .execution_account_locks()
+            .try_lock_batch(&transactions, [Ok(()), Ok(())].into_iter());
+        assert_eq!(relocked.results(), &[Ok(()), Ok(())]);
     }
 
     #[test]
@@ -1895,6 +1964,7 @@ mod tests {
             Committer::new(None, None),
             TransactionRecorder::new(record_sender),
             None,
+            ExecutionAccountLocks::default(),
         );
         let ProcessTransactionBatchOutput {
             cost_model_throttled_transactions_count: _cost_model_throttled_transactions_count,
