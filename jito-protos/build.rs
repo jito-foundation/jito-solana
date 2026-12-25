@@ -30,5 +30,6 @@ fn main() -> Result<(), std::io::Error> {
         .bytes(".bam_types.MultipleAtomicTxnBatch.mss_padding")
         .server_mod_attribute(".", "#[allow(clippy::default_trait_access)]")
         .server_mod_attribute(".", "#[allow(clippy::mixed_attributes_style)]")
+        .include_file("mod.rs")
         .compile_protos(&protos, &["protos", "bam-protos"])
 }
