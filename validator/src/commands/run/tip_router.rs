@@ -4,7 +4,7 @@ mod implementation {
         clap::{Arg, ArgMatches},
         jito_tip_router_snapshot_service::{
             config::{TipRouterSnapshotConfig, cli},
-            notification_filter::TipRouterEpochBoundaryFilter,
+            notification_filter,
             service::TipRouterSnapshotService,
         },
         solana_rpc::optimistically_confirmed_bank_tracker::{
@@ -30,9 +30,9 @@ mod implementation {
     ) -> Option<ServiceSetup> {
         let config = cli::config_from_matches(matches)?;
 
-        let (sender, receiver) = BankNotificationSender::channel_with_filter(
+        let (sender, receiver) = BankNotificationSender::channel(
             "tip-router-snapshot-service",
-            TipRouterEpochBoundaryFilter,
+            Some(notification_filter::should_forward),
         );
         senders.push(sender);
 
