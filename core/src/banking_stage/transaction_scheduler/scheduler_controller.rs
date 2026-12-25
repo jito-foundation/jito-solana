@@ -261,7 +261,7 @@ where
             self.timing_metrics
                 .maybe_report_and_reset_slot(new_leader_slot);
 
-            self.receive_completed(&decision)?;
+            self.receive_completed()?;
             // bank_id alone (not slot) detects the transition: it's globally unique,
             // so a bank replaced mid-slot during a sad leader handover still yields
             // a new bank_id and correctly triggers a transition here.
@@ -408,11 +408,8 @@ where
                     return Ok(0);
                 }
                 let scheduling_budget = if self.bam_controller {
-                    SchedulingBudget {
-                        compute_units: u64::MAX,
-                        allocated_accounts_data_size: u64::MAX,
-                        entry_bytes: u64::MAX,
-                    }
+                    // `BamScheduler` ignores the budget.
+                    SchedulingBudget::default()
                 } else {
                     cost_pacer
                         .expect("cost pacer must be set for Consume")
@@ -564,14 +561,9 @@ where
     }
 
     /// Receives completed transactions from the workers and updates metrics.
-    fn receive_completed(
-        &mut self,
-        decision: &BufferedPacketsDecision,
-    ) -> Result<(), SchedulerError> {
-        let ((num_transactions, num_retryable), receive_completed_time_us) = measure_us!(
-            self.scheduler
-                .receive_completed(&mut self.container, decision)?
-        );
+    fn receive_completed(&mut self) -> Result<(), SchedulerError> {
+        let ((num_transactions, num_retryable), receive_completed_time_us) =
+            measure_us!(self.scheduler.receive_completed(&mut self.container)?);
 
         self.count_metrics.update(|count_metrics| {
             count_metrics.num_finished += num_transactions;
@@ -589,7 +581,16 @@ where
         &mut self,
         decision: &BufferedPacketsDecision,
     ) -> Result<ReceivingStats, DisconnectedError> {
-        let decision = self.tpu_receive_decision(decision);
+        // While BAM schedules, the TPU controller only buffers. `ForwardAndHold` buffers
+        // the same way but blocks on an empty channel instead of spinning.
+        let decision = match decision {
+            BufferedPacketsDecision::Consume(_) | BufferedPacketsDecision::Hold
+                if !self.bam_controller && !self.scheduling_enabled() =>
+            {
+                &BufferedPacketsDecision::ForwardAndHold
+            }
+            decision => decision,
+        };
         self.receive_and_buffer
             .receive_and_buffer_packets(&mut self.container, decision)
     }
@@ -649,25 +650,6 @@ where
         let bam_connected = BamConnectionState::from(self.bam_enabled.load(Ordering::Acquire))
             == BamConnectionState::Connected;
         self.bam_controller == bam_connected
-    }
-
-    /// While BAM schedules, the TPU controller only buffers. `ForwardAndHold` buffers
-    /// the same way but blocks on an empty channel instead of spinning.
-    fn tpu_receive_decision<'a>(
-        &self,
-        decision: &'a BufferedPacketsDecision,
-    ) -> &'a BufferedPacketsDecision {
-        if !self.bam_controller
-            && !self.scheduling_enabled()
-            && matches!(
-                decision,
-                BufferedPacketsDecision::Consume(_) | BufferedPacketsDecision::Hold
-            )
-        {
-            &BufferedPacketsDecision::ForwardAndHold
-        } else {
-            decision
-        }
     }
 }
 
@@ -1121,7 +1103,7 @@ mod tests {
             .decision_maker
             .make_consume_or_forward_decision();
         assert!(matches!(decision, BufferedPacketsDecision::Consume(_)));
-        assert!(scheduler_controller.receive_completed(&decision).is_ok());
+        assert!(scheduler_controller.receive_completed().is_ok());
 
         test_receive_all(scheduler_controller, &decision);
         let now = Instant::now();
@@ -1566,7 +1548,7 @@ mod tests {
         assert!(matches!(decision, BufferedPacketsDecision::Consume(_)));
 
         // BAM scheduling must also work without a cost pacer.
-        controller.receive_completed(&decision).unwrap();
+        controller.receive_completed().unwrap();
         let now = Instant::now();
 
         for (seq_id, state) in [

@@ -2440,7 +2440,6 @@ mod tests {
             bam_dependencies::{TipProcessingDependencies, TipProgramsError},
             banking_stage::{
                 committer::Committer,
-                decision_maker::BufferedPacketsDecision,
                 qos_service::QosService,
                 scheduler_messages::{MaxAge, TransactionBatchId},
                 tests::{create_slow_genesis_config_with_leader, sanitize_transactions},
@@ -3310,10 +3309,7 @@ mod tests {
                     std::thread::yield_now();
                 }
             };
-        let decision = BufferedPacketsDecision::Consume(bank.clone());
-        scheduler
-            .receive_completed(&mut container, &decision)
-            .unwrap();
+        scheduler.receive_completed(&mut container).unwrap();
         set_builder(Pubkey::default());
         for _ in 0..2 {
             assert_eq!(schedule(&mut scheduler, &mut container), 0);
@@ -3362,14 +3358,11 @@ mod tests {
             });
             // Return later work first. Neither worker may admit locally on the replacement.
             let returned_work = second_work.take().into_iter().chain(std::iter::once(work));
-            let decision = BufferedPacketsDecision::Consume(frame.bank.clone());
             for returned in returned_work {
                 worker.consume(returned).unwrap();
                 assert_eq!(block_costs(&frame.bank), (0, 0));
                 assert!(frame.record_receiver.try_recv().is_err());
-                scheduler
-                    .receive_completed(&mut container, &decision)
-                    .unwrap();
+                scheduler.receive_completed(&mut container).unwrap();
                 if scheduler.has_in_flight_transactions() {
                     assert_eq!(schedule(&mut scheduler, &mut container), 0,);
                     // Reconnection changes metadata while another old admission is outstanding.
@@ -3398,7 +3391,6 @@ mod tests {
             second_work =
                 reconnect_between_workers.then(|| worker.consume_receiver.try_recv().unwrap());
         }
-        let decision = BufferedPacketsDecision::Consume(frame.bank.clone());
         for (index, work) in std::iter::once(work).chain(second_work).enumerate() {
             if index > 0 {
                 assert!(scheduler.has_in_flight_transactions());
@@ -3424,9 +3416,7 @@ mod tests {
                 tips.block_builder_fee_info.load().block_builder
             );
             worker.consumed_sender.send(finished).unwrap();
-            scheduler
-                .receive_completed(&mut container, &decision)
-                .unwrap();
+            scheduler.receive_completed(&mut container).unwrap();
         }
         assert_eq!(block_costs(&bank).1, 0);
         if replacement_succeeds.is_some() {
@@ -3477,10 +3467,7 @@ mod tests {
             Some((worker.consumer.clone(), tips.clone())),
         );
         let mut container = TransactionStateContainer::with_capacity(4);
-        let decision = BufferedPacketsDecision::Consume(bank.clone());
-        scheduler
-            .receive_completed(&mut container, &decision)
-            .unwrap();
+        scheduler.receive_completed(&mut container).unwrap();
         let schedule = |scheduler: &mut BamScheduler<_>,
                         container: &mut TransactionStateContainer<_>| {
             scheduler
@@ -3566,9 +3553,7 @@ mod tests {
                 worker.consume(work).unwrap(),
                 ProcessingStatus::Processed
             ));
-            scheduler
-                .receive_completed(&mut container, &decision)
-                .unwrap();
+            scheduler.receive_completed(&mut container).unwrap();
             assert_eq!(frame.record_receiver.drain().count(), 1);
         }
 
@@ -3613,9 +3598,7 @@ mod tests {
         assert!(matches!(&finished.extra_info.as_ref().unwrap()[0],
             TransactionResult::Committed(result) if result.execution_success));
         worker.consumed_sender.send(finished).unwrap();
-        scheduler
-            .receive_completed(&mut container, &decision)
-            .unwrap();
+        scheduler.receive_completed(&mut container).unwrap();
         let records: Vec<_> = frame.record_receiver.drain().collect();
         assert_eq!(records.len(), 1);
         assert_eq!(records[0].transactions[0].signatures[0], signature);
@@ -3646,9 +3629,7 @@ mod tests {
                 worker.consume(work).unwrap(),
                 ProcessingStatus::Processed
             ));
-            scheduler
-                .receive_completed(&mut container, &decision)
-                .unwrap();
+            scheduler.receive_completed(&mut container).unwrap();
             assert_eq!(block_costs(&bank).1, 0);
             assert_eq!(frame.record_receiver.drain().count(), 2);
         }
