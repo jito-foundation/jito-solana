@@ -73,7 +73,7 @@ inactive. Override by feature public key:
 
   ```toml
   [features.activate_at_epoch]
-  "FLh2kvwNhDNN6kkQrwdDQ4p5FrgdqxnwykgMUryABRwT" = 3  # fast leader handover
+  "FExvq8oXh3wk3n4vDzLQUFhYWzbyiyhrKSQDmNfucoBN" = 3  # fast leader handover
   ```
 
 - `slots_per_epoch`: optional fixed epoch length (a multiple of 4, at least 32, no

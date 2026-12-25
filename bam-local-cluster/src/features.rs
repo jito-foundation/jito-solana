@@ -195,7 +195,6 @@ impl ResolvedFeatures {
         for id in [
             agave_feature_set::alpenglow::id(),
             agave_feature_set::vote_state_v4::id(),
-            agave_feature_set::remaining_compute_units_syscall_enabled::id(),
         ] {
             ensure!(
                 states.get(&id) == Some(&FeatureState::Active),
