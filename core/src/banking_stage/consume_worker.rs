@@ -3287,7 +3287,6 @@ mod tests {
             container
                 .insert_new_batch(
                     [(tx, MaxAge::MAX)].into_iter().collect(),
-                    u64::MAX - index as u64,
                     false,
                     bank.slot(),
                     index as u32,
@@ -3489,7 +3488,6 @@ mod tests {
                 container
                     .insert_new_batch(
                         [(transaction, MaxAge::MAX)].into_iter().collect(),
-                        u64::MAX - u64::from(seq_id),
                         false,
                         bank.slot(),
                         seq_id,

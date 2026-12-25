@@ -2252,7 +2252,7 @@ mod tests {
         .collect();
         let mut container = TransactionStateContainer::with_capacity(8);
         container
-            .insert_new_batch(txns_max_age, u64::MAX, true, leader_slot, 71)
+            .insert_new_batch(txns_max_age, true, leader_slot, 71)
             .unwrap();
         container
             .insert_new_batch(
@@ -2262,7 +2262,6 @@ mod tests {
                 )]
                 .into_iter()
                 .collect(),
-                u64::MAX - 1,
                 false,
                 leader_slot,
                 72,
@@ -2424,7 +2423,7 @@ mod tests {
         for (seq_id, batch) in [(71, None), (72, None), (73, Some(control))] {
             if let Some(batch) = batch {
                 container
-                    .insert_new_batch(batch, u64::MAX, true, leader_slot, seq_id)
+                    .insert_new_batch(batch, true, leader_slot, seq_id)
                     .unwrap();
             }
             bam_scheduler.receive_completed(&mut container).unwrap();

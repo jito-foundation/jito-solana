@@ -1580,7 +1580,10 @@ mod tests {
         let ids = (0..2)
             .map(|seq_id| {
                 let id = controller.container.pop().unwrap();
-                assert_eq!(controller.container.get_batch(id.id).unwrap().3, seq_id);
+                assert_eq!(
+                    controller.container.get_batch(id.id).unwrap().seq_id,
+                    seq_id
+                );
                 id
             })
             .collect::<Vec<_>>();
