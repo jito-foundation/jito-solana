@@ -55,6 +55,7 @@ use {
     },
     solana_svm::transaction_error_metrics::TransactionErrorMetrics,
     solana_svm_transaction::svm_message::SVMMessage,
+    solana_transaction::simple_vote_transaction_checker::is_simple_vote_transaction_impl,
     std::{
         sync::{
             Arc,
@@ -66,8 +67,7 @@ use {
 };
 
 type PrevalidationResult = Result<(usize, bool, u32, u64), (Reason, u32)>;
-type PacketVerificationResult =
-    Result<(SanitizedTransactionView<Bytes>, bool), PacketVerificationError>;
+type PacketVerificationResult = Result<SanitizedTransactionView<Bytes>, PacketVerificationError>;
 type ParsedTransactions = SmallVec<
     [(RuntimeTransaction<ResolvedTransactionView<Bytes>>, MaxAge); MAX_PACKETS_PER_BUNDLE],
 >;
@@ -84,40 +84,6 @@ fn deserialization_error(index: usize, reason: DeserializationErrorReason) -> Re
         index: index as u32,
         reason: reason as i32,
     })
-}
-
-/// Agave removed this helper from `solana_perf::sigverify` when TPU ingestion stopped
-/// classifying votes (anza-xyz/agave#16842). BAM still rejects simple vote transactions.
-fn is_simple_vote_transaction_view<D: AsRef<[u8]>>(view: &SanitizedTransactionView<D>) -> bool {
-    // vote could have 1 or 2 sigs; zero sig has already been excluded by sanitization.
-    if view.num_signatures() > 2 {
-        return false;
-    }
-
-    // simple vote should only be legacy message
-    if !matches!(view.version(), TransactionVersion::Legacy) {
-        return false;
-    }
-
-    // skip if has more than 1 instruction
-    if view.num_instructions() != 1 {
-        return false;
-    }
-
-    let mut instructions = view.instructions_iter();
-    let Some(instruction) = instructions.next() else {
-        return false;
-    };
-    if instructions.next().is_some() {
-        return false;
-    }
-
-    let program_id_index = usize::from(instruction.program_id_index);
-    let Some(program_id) = view.static_account_keys().get(program_id_index) else {
-        return false;
-    };
-
-    *program_id == solana_sdk_ids::vote::id()
 }
 
 pub struct BamReceiveAndBuffer {
@@ -382,25 +348,25 @@ impl BamReceiveAndBuffer {
         // Checks mirror `precheck_transaction` in receive_and_buffer.rs. Checks 0-3 stop at the
         // first failure. Checks 4-6 then run in order on the transactions that passed, with one
         // bank call for the batch, so the earliest failing transaction is still reported.
-        let mut failure: Option<(Reason, ReceivingStats)> = None;
+        let mut failure = None;
+        let mut failure_stats = ReceivingStats::default();
         for (index, verified_packet) in verified_batch.iter_mut().enumerate() {
-            let Ok((view, is_simple_vote_transaction)) =
+            let Ok(view) =
                 core::mem::replace(verified_packet, Err(PacketVerificationError::Consumed))
             else {
                 unreachable!("signature failures are handled before parsing");
             };
 
             // Check 0: Reject vote transactions
-            if is_simple_vote_transaction {
-                failure = Some((
-                    deserialization_error(
-                        index,
-                        DeserializationErrorReason::VoteTransactionFailure,
-                    ),
-                    ReceivingStats {
-                        num_dropped_on_parsing_and_sanitization: 1,
-                        ..Default::default()
-                    },
+            if is_simple_vote_transaction_impl(
+                view.signatures(),
+                matches!(view.version(), TransactionVersion::Legacy),
+                view.program_instructions_iter().map(|(id, _)| id),
+            ) {
+                failure_stats.num_dropped_on_parsing_and_sanitization = 1;
+                failure = Some(deserialization_error(
+                    index,
+                    DeserializationErrorReason::VoteTransactionFailure,
                 ));
                 break;
             }
@@ -417,22 +383,18 @@ impl BamReceiveAndBuffer {
                 Ok(translated) => translated,
                 // Duplicate keys fail runtime construction as a sanitize error first.
                 Err(PacketHandlingError::LockValidation) => {
-                    failure = Some((
-                        transaction_error(index, TransactionErrorReason::TooManyAccountLocks),
-                        ReceivingStats {
-                            num_dropped_on_lock_validation: 1,
-                            ..Default::default()
-                        },
+                    failure_stats.num_dropped_on_lock_validation = 1;
+                    failure = Some(transaction_error(
+                        index,
+                        TransactionErrorReason::TooManyAccountLocks,
                     ));
                     break;
                 }
                 Err(_) => {
-                    failure = Some((
-                        deserialization_error(index, DeserializationErrorReason::SanitizeError),
-                        ReceivingStats {
-                            num_dropped_on_parsing_and_sanitization: 1,
-                            ..Default::default()
-                        },
+                    failure_stats.num_dropped_on_parsing_and_sanitization = 1;
+                    failure = Some(deserialization_error(
+                        index,
+                        DeserializationErrorReason::SanitizeError,
                     ));
                     break;
                 }
@@ -443,13 +405,8 @@ impl BamReceiveAndBuffer {
                 measure_us!(view.transaction_configuration(&working_bank.feature_set));
             metrics.fee_budget_extraction_us += duration_us;
             if let Err(err) = result {
-                failure = Some((
-                    transaction_error(index, convert_txn_error_to_proto(err)),
-                    ReceivingStats {
-                        num_dropped_on_compute_budget: 1,
-                        ..Default::default()
-                    },
-                ));
+                failure_stats.num_dropped_on_compute_budget = 1;
+                failure = Some(transaction_error(index, convert_txn_error_to_proto(err)));
                 break;
             }
 
@@ -533,8 +490,8 @@ impl BamReceiveAndBuffer {
             }
         }
 
-        if let Some((reason, stats)) = failure {
-            return (Err(reason), stats);
+        if let Some(reason) = failure {
+            return (Err(reason), failure_stats);
         }
         drop(txns);
         (Ok(txns_max_age), stats)
@@ -682,9 +639,7 @@ impl BamReceiveAndBuffer {
                     if !verify_transaction_view_signatures(&view) {
                         return Err(PacketVerificationError::Failed);
                     }
-
-                    let is_simple_vote_transaction = is_simple_vote_transaction_view(&view);
-                    Ok((view, is_simple_vote_transaction))
+                    Ok(view)
                 })
                 .collect_into_vec(verification_results);
         });
@@ -919,52 +874,22 @@ impl SigverifyMetrics {
             return;
         }
 
+        let verify_us = |p| self.verify_batches_pp_us_hist.percentile(p).unwrap_or(0);
+        let packets_len = |p| self.batch_packets_len_hist.percentile(p).unwrap_or(0);
         datapoint_info!(
             "bam-receive-and-buffer_sigverify-stats",
             ("total_verify_time_us", self.total_verify_time_us, i64),
             ("total_packets_verified", self.total_packets_verified, i64),
             ("total_batches_verified", self.total_batches_verified, i64),
             ("oversized", self.oversized_packets, i64),
-            (
-                "verify_batches_pp_us_p50",
-                self.verify_batches_pp_us_hist.percentile(50.0).unwrap_or(0),
-                i64
-            ),
-            (
-                "verify_batches_pp_us_p75",
-                self.verify_batches_pp_us_hist.percentile(75.0).unwrap_or(0),
-                i64
-            ),
-            (
-                "verify_batches_pp_us_p90",
-                self.verify_batches_pp_us_hist.percentile(90.0).unwrap_or(0),
-                i64
-            ),
-            (
-                "verify_batches_pp_us_p99",
-                self.verify_batches_pp_us_hist.percentile(99.0).unwrap_or(0),
-                i64
-            ),
-            (
-                "batch_packets_len_p50",
-                self.batch_packets_len_hist.percentile(50.0).unwrap_or(0),
-                i64
-            ),
-            (
-                "batch_packets_len_p75",
-                self.batch_packets_len_hist.percentile(75.0).unwrap_or(0),
-                i64
-            ),
-            (
-                "batch_packets_len_p90",
-                self.batch_packets_len_hist.percentile(90.0).unwrap_or(0),
-                i64
-            ),
-            (
-                "batch_packets_len_p99",
-                self.batch_packets_len_hist.percentile(99.0).unwrap_or(0),
-                i64
-            ),
+            ("verify_batches_pp_us_p50", verify_us(50.0), i64),
+            ("verify_batches_pp_us_p75", verify_us(75.0), i64),
+            ("verify_batches_pp_us_p90", verify_us(90.0), i64),
+            ("verify_batches_pp_us_p99", verify_us(99.0), i64),
+            ("batch_packets_len_p50", packets_len(50.0), i64),
+            ("batch_packets_len_p75", packets_len(75.0), i64),
+            ("batch_packets_len_p90", packets_len(90.0), i64),
+            ("batch_packets_len_p99", packets_len(99.0), i64),
         );
     }
 
