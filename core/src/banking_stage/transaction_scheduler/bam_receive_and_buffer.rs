@@ -486,9 +486,9 @@ impl BamReceiveAndBuffer {
             if is_blacklisted {
                 stats.num_dropped_on_filter_key += 1;
                 return (
-                    Err(transaction_error(
+                    Err(deserialization_error(
                         index,
-                        TransactionErrorReason::SanitizeFailure,
+                        DeserializationErrorReason::FilterFailure,
                     )),
                     stats,
                 );
@@ -1825,9 +1825,9 @@ pub(crate) mod tests {
 
         assert_eq!(
             result.err(),
-            Some(transaction_error(
+            Some(deserialization_error(
                 0,
-                TransactionErrorReason::SanitizeFailure
+                DeserializationErrorReason::FilterFailure
             ))
         );
         assert_eq!(stats.num_dropped_on_filter_key, 1);
