@@ -656,7 +656,7 @@ impl StandardBroadcastRun {
                 Some(message) => message,
                 None => receiver.recv_timeout(Duration::from_secs(1))?,
             };
-            if message.0.bank_id() != skipped_bank_id {
+            if message.bank.bank_id() != skipped_bank_id {
                 // FIFO input keeps messages for a bank contiguous.
                 self.carryover_message = Some(message);
                 self.skipped_bank_id = None;
@@ -1424,10 +1424,11 @@ mod test {
         let mut write_batch = blockstore.get_write_batch();
         let mut process_slot_start = |bank: Arc<Bank>| {
             working_sender
-                .send((
-                    bank.clone(),
-                    (RecorderMessage::SlotStart, bank.tick_height()),
-                ))
+                .send(WorkingBankMessage {
+                    bank,
+                    message: RecorderMessage::SlotStart,
+                    is_last_in_slot: false,
+                })
                 .unwrap();
             run.run(
                 &leader_keypair,
@@ -1445,10 +1446,11 @@ mod test {
 
         let tick = create_ticks(1, 0, genesis_config.hash()).pop().unwrap();
         working_sender
-            .send((
-                skipped_bank,
-                (tick.into(), skipped_parent.tick_height() + 1),
-            ))
+            .send(WorkingBankMessage {
+                bank: skipped_bank,
+                message: tick.into(),
+                is_last_in_slot: false,
+            })
             .unwrap();
         process_slot_start(replacement_bank).unwrap();
 
@@ -1469,11 +1471,14 @@ mod test {
         let (working_sender, working_receiver) = bounded(1024);
         let mut pinnable_slice = blockstore.new_pinnable_slice();
         let mut write_batch = blockstore.get_write_batch();
-        let mut tick_height = bank.tick_height();
         // Returns how long this call coalesced, and how many times coalescing hit its deadline.
-        let mut process = |message: RecorderMessage, tick_height: u64| {
+        let mut process = |message: RecorderMessage| {
             working_sender
-                .send((bank.clone(), (message, tick_height)))
+                .send(WorkingBankMessage {
+                    bank: bank.clone(),
+                    message,
+                    is_last_in_slot: false,
+                })
                 .unwrap();
             let before = run.process_shreds_stats;
             run.run(
@@ -1500,14 +1505,14 @@ mod test {
             )
         };
 
-        process(RecorderMessage::SlotStart, tick_height);
+        process(RecorderMessage::SlotStart);
         let marker = VersionedBlockMarker::from_update_parent(
             solana_entry::block_component::UpdateParentV1 {
                 new_parent_slot: parent_bank.slot(),
                 new_parent_block_id: parent_bank.block_id().unwrap(),
             },
         );
-        process(RecorderMessage::Marker(marker), tick_height);
+        process(RecorderMessage::Marker(marker));
 
         // Entries after the marker coalesce on the replacement deadline, not the normal 50 ms.
         // Only the coalescing is timed, since slow builds take longer than 50 ms to shred. One
@@ -1515,9 +1520,8 @@ mod test {
         let normal = Duration::from_millis(50);
         let mut fastest = Duration::MAX;
         for _ in 0..10 {
-            tick_height += 1;
             let tick = create_ticks(1, 0, genesis_config.hash()).pop().unwrap();
-            let (coalesced, deadline_exits) = process(tick.into(), tick_height);
+            let (coalesced, deadline_exits) = process(tick.into());
             assert_eq!(deadline_exits, 1);
             fastest = fastest.min(coalesced);
             if fastest < normal {

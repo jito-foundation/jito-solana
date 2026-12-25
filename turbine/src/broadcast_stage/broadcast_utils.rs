@@ -425,17 +425,17 @@ mod tests {
             1,
         ));
         let bank2 = Arc::new(Bank::new_from_parent(bank0, SlotLeader::default(), 2));
-        assert!(bank1.max_tick_height() > LAST_TICK_HEIGHT);
         let (s, r) = bounded(1024);
         let entry = Entry::new(&genesis_config.hash(), 1, vec![tx]);
 
         // Queues `entry` once per bank, receives one batch, and returns how long that took.
         let recv = |banks: &[&Arc<Bank>], replacement_slot: Option<Slot>| -> Duration {
             for bank in banks {
-                s.send((
-                    Arc::clone(bank),
-                    (RecorderMessage::Entry(entry.clone()), LAST_TICK_HEIGHT),
-                ))
+                s.send(WorkingBankMessage {
+                    bank: Arc::clone(bank),
+                    message: RecorderMessage::Entry(entry.clone()),
+                    is_last_in_slot: false,
+                })
                 .unwrap();
             }
             let mut stats = ProcessShredsStats::default();
