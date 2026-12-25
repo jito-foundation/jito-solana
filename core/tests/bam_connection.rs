@@ -699,17 +699,18 @@ mod bam_manager_tests {
 
         wait_for_bam_connection(&manager.bam_enabled).await;
 
-        let new_identity = Keypair::new();
-        {
+        let update_identity = |identity: &Keypair| {
             let notifiers = manager.identity_notifiers.read().unwrap();
             let (_, notifier) = (&*notifiers)
                 .into_iter()
                 .find(|(updater_type, _)| **updater_type == KeyUpdaterType::BamConnection)
                 .expect("BAM identity notifier should be registered");
             notifier
-                .update_key(&new_identity)
+                .update_key(identity)
                 .expect("BAM identity update should succeed");
-        }
+        };
+        let new_identity = Keypair::new();
+        update_identity(&new_identity);
 
         assert!(
             wait_for(Duration::from_secs(2), || {
@@ -719,7 +720,18 @@ mod bam_manager_tests {
             "bam_enabled should flip to disconnected immediately after identity change"
         );
 
+        let latest_identity = Keypair::new();
+        update_identity(&latest_identity);
         manager.cluster_info.set_keypair(Arc::new(new_identity));
+        assert!(
+            !wait_for(Duration::from_millis(500), || {
+                bam_state(&manager.bam_enabled) != BamConnectionState::Disconnected
+            })
+            .await,
+            "an identity replaced during the wait should not reconnect"
+        );
+
+        manager.cluster_info.set_keypair(Arc::new(latest_identity));
 
         wait_for_bam_connection(&manager.bam_enabled).await;
     }

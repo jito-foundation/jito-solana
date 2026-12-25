@@ -31,7 +31,6 @@ use {
     },
     solana_clock::Epoch,
     solana_cluster_type::ClusterType,
-    solana_gossip::cluster_info::ClusterInfo,
     solana_ledger::leader_schedule_cache::LeaderScheduleCache,
     solana_poh::poh_recorder::PohRecorder,
     solana_pubkey::Pubkey,
@@ -209,7 +208,7 @@ impl BamManager {
                 Some(connection) => connection,
                 None => {
                     // Disconnected: wait for identity to settle before a new BAM auth handshake.
-                    if Self::handle_identity_change(&pending_identity, &dependencies, &exit, true) {
+                    if Self::handle_identity_change(&pending_identity, &dependencies, false) {
                         continue;
                     }
 
@@ -324,7 +323,7 @@ impl BamManager {
                     connection.url()
                 );
                 Some("unhealthy")
-            } else if Self::handle_identity_change(&pending_identity, &dependencies, &exit, false) {
+            } else if Self::handle_identity_change(&pending_identity, &dependencies, true) {
                 Some("identity_changed")
             } else if connect_url.as_deref() != Some(connection.url()) {
                 Self::set_bam_disconnected(&dependencies);
@@ -436,37 +435,27 @@ impl BamManager {
             })
     }
 
+    /// Returns whether an identity change is pending. BAM stays disconnected until cluster info
+    /// shows the new identity, so the auth proof isn't signed with the old one.
     fn handle_identity_change(
         pending_identity: &ArcSwap<Option<Pubkey>>,
         dependencies: &BamDependencies,
-        exit: &AtomicBool,
-        wait_for_identity: bool,
+        connected: bool,
     ) -> bool {
-        if pending_identity.load().is_none() {
+        let pending = pending_identity.load_full();
+        let Some(identity) = *pending else {
             return false;
-        }
+        };
 
         Self::set_bam_disconnected(dependencies);
-
-        // When we are still holding a live connection, disconnect first and wait in the
-        // disconnected path before starting a new BAM auth handshake.
-        if !wait_for_identity {
+        if connected {
             info!("BAM identity changed, disconnecting current connection");
-            return true;
-        }
-
-        // Wait until the new identity is set in cluster info as to avoid race conditions
-        // with sending an auth proof w/ the old identity.
-        if Self::wait_for_identity_in_cluster_info(
-            pending_identity,
-            &dependencies.cluster_info,
-            exit,
-            std::time::Duration::from_secs(180),
-        ) {
-            info!("BAM identity changed, reconnecting");
+        } else if dependencies.cluster_info.keypair().pubkey() == identity {
+            info!("BAM: detected new identity {identity} in cluster info, reconnecting");
+            // Keeps an identity set since the load pending.
+            pending_identity.compare_and_swap(&pending, Arc::new(None));
         } else {
-            // Keep BAM disconnected until the new identity is visible.
-            std::thread::sleep(WAIT_TO_RECONNECT_DURATION);
+            std::thread::sleep(std::time::Duration::from_millis(100));
         }
         true
     }
@@ -641,54 +630,6 @@ impl BamManager {
             ("error", error, Option<String>),
         );
         pubkey_sample
-    }
-
-    fn wait_for_identity_in_cluster_info(
-        pending_identity: &ArcSwap<Option<Pubkey>>,
-        cluster_info: &ClusterInfo,
-        exit: &AtomicBool,
-        timeout: std::time::Duration,
-    ) -> bool {
-        let Some(mut requested_identity) = **pending_identity.load() else {
-            return false;
-        };
-
-        let start = std::time::Instant::now();
-        while start.elapsed() < timeout && !exit.load(Ordering::Relaxed) {
-            let pending = pending_identity.load_full();
-            let Some(latest_requested_identity) = *pending else {
-                return false;
-            };
-            if latest_requested_identity != requested_identity {
-                info!(
-                    "BAM: identity updated while waiting ({requested_identity} -> \
-                     {latest_requested_identity}), following latest"
-                );
-                requested_identity = latest_requested_identity;
-            }
-            if cluster_info.keypair().pubkey() == requested_identity {
-                info!("BAM: detected new identity {requested_identity} in cluster info");
-                // Keeps an identity set since the load pending.
-                pending_identity.compare_and_swap(&pending, Arc::new(None));
-                return true;
-            }
-
-            std::thread::sleep(std::time::Duration::from_millis(100));
-        }
-        if exit.load(Ordering::Relaxed) {
-            return false;
-        }
-        warn!(
-            "BAM: timed out waiting for new identity {requested_identity} to appear in cluster \
-             info after {:?}",
-            start.elapsed()
-        );
-        datapoint_warn!(
-            "bam_manager-identity_wait_err",
-            ("identity", requested_identity.to_string(), String),
-            ("timeout_us", timeout.as_micros(), i64)
-        );
-        false
     }
 
     pub fn join(self) -> std::thread::Result<()> {
