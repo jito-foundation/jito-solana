@@ -801,11 +801,10 @@ pub fn execute(
         return Err(format!("unable to create {filename}: {err}").into());
     }
     info!("Validator initialized");
-    let listen_result = validator.listen_for_signals();
+    validator.listen_for_signals()?;
     validator.close();
     tip_router::join(tip_router_service);
     info!("Validator exiting");
-    listen_result?;
 
     Ok(())
 }

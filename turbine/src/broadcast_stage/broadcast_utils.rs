@@ -318,6 +318,14 @@ mod tests {
         solana_transaction::Transaction,
     };
 
+    fn recv_slot_components(
+        receiver: &Receiver<WorkingBankMessage>,
+        carryover: &mut Option<WorkingBankMessage>,
+        stats: &mut ProcessShredsStats,
+    ) -> Result<ReceiveResults> {
+        super::recv_slot_components(receiver, carryover, stats, None)
+    }
+
     fn setup_test() -> (
         GenesisConfig,
         Arc<Bank>,
@@ -397,7 +405,7 @@ mod tests {
         let mut res_entries = vec![];
         let mut is_last_in_slot = false;
         while let Ok(result) =
-            recv_slot_components(&r, &mut None, &mut ProcessShredsStats::default(), None)
+            recv_slot_components(&r, &mut None, &mut ProcessShredsStats::default())
         {
             assert_eq!(result.bank.slot(), bank1.slot());
             is_last_in_slot = result.is_last_in_slot;
@@ -440,7 +448,8 @@ mod tests {
             }
             let mut stats = ProcessShredsStats::default();
             let start = Instant::now();
-            let result = recv_slot_components(&r, &mut None, &mut stats, replacement_slot).unwrap();
+            let result =
+                super::recv_slot_components(&r, &mut None, &mut stats, replacement_slot).unwrap();
             let elapsed = start.elapsed();
 
             // A new slot drops the interrupted slot's entries.
@@ -501,8 +510,7 @@ mod tests {
 
         let mut carryover = None;
         let result =
-            recv_slot_components(&r, &mut carryover, &mut ProcessShredsStats::default(), None)
-                .unwrap();
+            recv_slot_components(&r, &mut carryover, &mut ProcessShredsStats::default()).unwrap();
 
         assert!(!result.is_last_in_slot);
         assert!(matches!(
@@ -567,7 +575,7 @@ mod tests {
         let mut is_last_in_slot = false;
         let mut bank_slot = 0;
         while let Ok(result) =
-            recv_slot_components(&r, &mut None, &mut ProcessShredsStats::default(), None)
+            recv_slot_components(&r, &mut None, &mut ProcessShredsStats::default())
         {
             bank_slot = result.bank.slot();
             is_last_in_slot = result.is_last_in_slot;
@@ -613,8 +621,7 @@ mod tests {
 
         let mut carryover = None;
         let result =
-            recv_slot_components(&r, &mut carryover, &mut ProcessShredsStats::default(), None)
-                .unwrap();
+            recv_slot_components(&r, &mut carryover, &mut ProcessShredsStats::default()).unwrap();
 
         assert!(matches!(
             result.item,
@@ -624,8 +631,7 @@ mod tests {
         assert!(carryover.is_some());
 
         let result =
-            recv_slot_components(&r, &mut carryover, &mut ProcessShredsStats::default(), None)
-                .unwrap();
+            recv_slot_components(&r, &mut carryover, &mut ProcessShredsStats::default()).unwrap();
         assert!(matches!(
             result.item,
             BroadcastItem::Component(BlockComponent::BlockMarker(_))
@@ -675,8 +681,7 @@ mod tests {
 
         // First call should return only entry1
         let result =
-            recv_slot_components(&r, &mut carryover, &mut ProcessShredsStats::default(), None)
-                .unwrap();
+            recv_slot_components(&r, &mut carryover, &mut ProcessShredsStats::default()).unwrap();
         assert!(matches!(
             result.item,
             BroadcastItem::Component(BlockComponent::EntryBatch(ref e)) if e.len() == 1
@@ -688,8 +693,7 @@ mod tests {
 
         // Second call should return the marker
         let result =
-            recv_slot_components(&r, &mut carryover, &mut ProcessShredsStats::default(), None)
-                .unwrap();
+            recv_slot_components(&r, &mut carryover, &mut ProcessShredsStats::default()).unwrap();
         assert!(matches!(
             result.item,
             BroadcastItem::Component(BlockComponent::BlockMarker(_))
@@ -698,8 +702,7 @@ mod tests {
 
         // Third call should return entry2
         let result =
-            recv_slot_components(&r, &mut carryover, &mut ProcessShredsStats::default(), None)
-                .unwrap();
+            recv_slot_components(&r, &mut carryover, &mut ProcessShredsStats::default()).unwrap();
         assert!(matches!(
             result.item,
             BroadcastItem::Component(BlockComponent::EntryBatch(ref e)) if e.len() == 1
@@ -778,8 +781,7 @@ mod tests {
         // Verify that the outer function skips the empty batch and returns the carried-over marker
         // with the marker's own flag.
         let result =
-            recv_slot_components(&r, &mut carryover, &mut ProcessShredsStats::default(), None)
-                .unwrap();
+            recv_slot_components(&r, &mut carryover, &mut ProcessShredsStats::default()).unwrap();
         assert!(matches!(
             result.item,
             BroadcastItem::Component(BlockComponent::BlockMarker(_))
