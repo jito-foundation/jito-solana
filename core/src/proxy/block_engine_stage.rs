@@ -8,7 +8,6 @@ use {
     crate::{
         bam_dependencies::BamConnectionState,
         banking_channels::BankingPacketSender,
-        packet_bundle::PacketBundle,
         proxy::{
             CONNECTION_BACKOFF, CONNECTION_TIMEOUT, METRICS_TICK, ProxyError,
             auth::{AuthInterceptor, auth_client_from_endpoint},
@@ -95,7 +94,7 @@ pub struct BlockEngineStage {
 struct StageContext {
     block_engine_config: Arc<ArcSwap<BlockEngineConfig>>,
     cluster_info: Arc<ClusterInfo>,
-    bundle_tx: Sender<Vec<PacketBundle>>,
+    bundle_tx: Sender<Vec<PacketBatch>>,
     packet_tx: agave_wake_channel::Sender<PacketBatch>,
     banking_packet_sender: BankingPacketSender,
     exit: Arc<AtomicBool>,
@@ -123,7 +122,7 @@ impl BlockEngineStage {
     pub fn new(
         block_engine_config: Arc<ArcSwap<BlockEngineConfig>>,
         // Channel that bundles get piped through.
-        bundle_tx: Sender<Vec<PacketBundle>>,
+        bundle_tx: Sender<Vec<PacketBatch>>,
         // The keypair stored here is used to sign auth challenges.
         cluster_info: Arc<ClusterInfo>,
         // Channel that non-trusted packets get piped through.
@@ -636,11 +635,11 @@ impl BlockEngineStage {
 
     fn handle_block_engine_bundles(
         bundles_response: block_engine::SubscribeBundlesResponse,
-        bundle_sender: &Sender<Vec<PacketBundle>>,
+        bundle_sender: &Sender<Vec<PacketBatch>>,
         block_engine_stats: &mut BlockEngineStageStats,
     ) -> crate::proxy::Result<()> {
         let mut bundle_packets = 0u64;
-        let bundles: Vec<PacketBundle> = bundles_response
+        let bundles: Vec<PacketBatch> = bundles_response
             .bundles
             .into_iter()
             .filter_map(|bundle| {
@@ -650,7 +649,7 @@ impl BlockEngineStage {
                 };
                 let packet_batch = proto_packets_to_batch(inner.packets);
                 bundle_packets += packet_batch.len() as u64;
-                Some(PacketBundle::new(packet_batch))
+                Some(packet_batch)
             })
             .collect();
         block_engine_stats.num_bundles += bundles.len() as u64;
