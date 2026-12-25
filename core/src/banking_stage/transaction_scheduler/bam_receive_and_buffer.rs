@@ -377,6 +377,12 @@ impl BamReceiveAndBuffer {
             }
 
             // Checks 1-2: Load runtime metadata and addresses, then validate account locks.
+            let account_limit = match view.version() {
+                TransactionVersion::Legacy => transaction_account_lock_limits.legacy,
+                TransactionVersion::V0 => transaction_account_lock_limits.v0,
+                TransactionVersion::V1 => transaction_account_lock_limits.v1,
+            };
+            let too_many_accounts = usize::from(view.total_num_accounts()) > account_limit;
             let (result, duration_us) = measure_us!(translate_sanitized_to_runtime_view(
                 view,
                 root_bank,
@@ -386,13 +392,15 @@ impl BamReceiveAndBuffer {
             metrics.resolution_us += duration_us;
             let (view, deactivation_slot) = match result {
                 Ok(translated) => translated,
-                // Duplicate keys fail runtime construction as a sanitize error first.
+                // Lock validation fails on too many accounts or on duplicate ones.
                 Err(PacketHandlingError::LockValidation) => {
                     failure_stats.num_dropped_on_lock_validation = 1;
-                    failure = Some(transaction_error(
-                        index,
-                        TransactionErrorReason::TooManyAccountLocks,
-                    ));
+                    let reason = if too_many_accounts {
+                        TransactionErrorReason::TooManyAccountLocks
+                    } else {
+                        TransactionErrorReason::AccountLoadedTwice
+                    };
+                    failure = Some(transaction_error(index, reason));
                     break;
                 }
                 Err(_) => {
@@ -924,6 +932,9 @@ pub(crate) mod tests {
                 tests::create_slow_genesis_config,
                 transaction_scheduler::transaction_state_container::StateContainer,
             },
+        },
+        agave_feature_set::{
+            increase_tx_v1_account_lock_limit_96, increase_tx_v1_account_lock_limit_128,
         },
         ahash::HashSetExt,
         crossbeam_channel::unbounded,
@@ -1894,6 +1905,50 @@ pub(crate) mod tests {
             )) if reason == DeserializationErrorReason::SanitizeError as i32
         ));
         assert_eq!(receiving_stats.num_dropped_on_parsing_and_sanitization, 1);
+    }
+
+    #[test]
+    fn test_parse_batch_rejects_invalid_account_locks() {
+        let (bank_forks, payer) = test_bank_forks();
+        let root = bank_forks.read().unwrap().root_bank();
+        let mut bank = Bank::new_from_parent(root.clone(), SlotLeader::new_unique(), 1);
+        bank.deactivate_feature(&increase_tx_v1_account_lock_limit_96::id());
+        bank.deactivate_feature(&increase_tx_v1_account_lock_limit_128::id());
+        let limit = bank.get_transaction_account_lock_limits().v1;
+
+        // The payer, the program and the instruction's accounts.
+        let message = |num_accounts: usize| {
+            let accounts = (2..num_accounts)
+                .map(|_| solana_instruction::AccountMeta::new_readonly(Pubkey::new_unique(), false))
+                .collect();
+            v1::Message::try_compile_with_config(
+                &payer.pubkey(),
+                &[Instruction::new_with_bytes(
+                    solana_system_interface::program::ID,
+                    &[],
+                    accounts,
+                )],
+                bank.last_blockhash(),
+                v1::TransactionConfig::empty(),
+            )
+            .unwrap()
+        };
+        let mut duplicate = message(limit);
+        duplicate.account_keys[2] = duplicate.account_keys[1];
+        for (message, expected) in [
+            (
+                message(limit + 1),
+                TransactionErrorReason::TooManyAccountLocks,
+            ),
+            (duplicate, TransactionErrorReason::AccountLoadedTwice),
+        ] {
+            let transaction =
+                VersionedTransaction::try_new(VersionedMessage::V1(message), &[&payer]).unwrap();
+            let batch = batch_with_transaction(&transaction);
+            let (result, stats) = parse_single_batch(batch, (&root, &bank), &HashSet::new(), true);
+            assert_eq!(result.err(), Some(transaction_error(0, expected)));
+            assert_eq!(stats.num_dropped_on_lock_validation, 1);
+        }
     }
 
     #[test]
