@@ -102,10 +102,10 @@ The main boundaries are:
    a tracked parent reuse its worker or written artifact; each distinct child
    is remembered by `(slot, bank_id)`.
 4. **Frozen-bank capture.** The worker captures all bank-dependent inputs from
-   the frozen parent bank. Delegations normally come from a
-   persistent snapshot of the runtime stakes cache; an AccountsDB scan is the
-   fallback when that cache contains no delegations. Expensive aggregation and
-   sorting proceed on owned data after the worker releases the bank.
+   the frozen parent bank. Delegations come from a persistent
+   snapshot of the runtime stakes cache; a cache with no delegations is an
+   error. Expensive aggregation and sorting proceed on owned data after the
+   worker releases the bank.
 5. **Artifact storage.** Workers write fork-specific JSON under `candidates/`.
    Once a boundary child roots and its parent's artifact is written, the service
    atomically publishes that artifact at the output directory's top level and
