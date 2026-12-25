@@ -16,7 +16,6 @@ use {
             bundle_consumer::process_and_record_bundle,
             bundle_storage::{BundleStorage, BundleStorageEntry, BundleStorageError},
         },
-        packet_bundle::VerifiedPacketBundle,
         proxy::block_engine_stage::BlockBuilderFeeInfo,
         tip_manager::TipManager,
         transaction_recorder::TransactionRecorder,
@@ -28,6 +27,7 @@ use {
     smallvec::SmallVec,
     solana_gossip::cluster_info::ClusterInfo,
     solana_measure::measure_us,
+    solana_perf::packet::PacketBatch,
     solana_poh::poh_recorder::PohRecorder,
     solana_pubkey::Pubkey,
     solana_runtime::{
@@ -256,7 +256,7 @@ impl BundleStage {
         poh_recorder: &Arc<RwLock<PohRecorder>>,
         alpenglow_slot_clock: SharedAlpenglowSlotClock,
         transaction_recorder: TransactionRecorder,
-        bundle_receiver: Receiver<VerifiedPacketBundle>,
+        bundle_receiver: Receiver<PacketBatch>,
         transaction_status_sender: Option<TransactionStatusSender>,
         log_messages_bytes_limit: Option<usize>,
         exit: Arc<AtomicBool>,
@@ -312,7 +312,7 @@ impl BundleStage {
     #[allow(clippy::too_many_arguments)]
     fn process_loop(
         sharable_banks: SharableBanks,
-        mut bundle_receiver: Receiver<VerifiedPacketBundle>,
+        mut bundle_receiver: Receiver<PacketBatch>,
         mut decision_maker: DecisionMaker,
         consumer: Consumer,
         exit: Arc<AtomicBool>,
@@ -415,7 +415,7 @@ impl BundleStage {
 
     fn receive_and_buffer_bundles(
         sharable_banks: &SharableBanks,
-        bundle_receiver: &mut Receiver<VerifiedPacketBundle>,
+        bundle_receiver: &mut Receiver<PacketBatch>,
         bundle_storage: &mut BundleStorage,
         blacklisted_accounts: &HashSet<Pubkey>,
         bundle_stage_metrics: &mut BundleStageLoopMetrics,
@@ -432,7 +432,7 @@ impl BundleStage {
             working_bank,
         } = sharable_banks.load();
         for bundle in std::iter::once(bundle).chain(bundle_receiver.try_iter()) {
-            let num_packets = bundle.batch().len();
+            let num_packets = bundle.len();
 
             bundle_stage_metrics.num_bundles_received += 1;
             bundle_stage_metrics.num_packets_received += num_packets as u64;
@@ -825,10 +825,7 @@ mod tests {
         },
         solana_native_token::LAMPORTS_PER_SOL,
         solana_net_utils::SocketAddrSpace,
-        solana_perf::{
-            packet::{BytesPacket, PacketBatch},
-            test_tx::test_tx,
-        },
+        solana_perf::{packet::BytesPacket, test_tx::test_tx},
         solana_program_binaries::{jito_tip_distribution, jito_tip_payment, spl_programs},
         solana_rent::Rent,
         solana_runtime::genesis_utils::create_genesis_config_with_leader_ex,
@@ -1253,7 +1250,7 @@ mod tests {
         bank: Arc<Bank>,
         exit: Arc<AtomicBool>,
         record_receiver: RecordReceiver,
-        bundle_sender: Sender<VerifiedPacketBundle>,
+        bundle_sender: Sender<PacketBatch>,
         bundle_stage: BundleStage,
         _poh_recorder: Arc<RwLock<PohRecorder>>,
         _ledger_path: TempDir,
@@ -1439,22 +1436,13 @@ mod tests {
         let mut bundle_storage = BundleStorage::with_capacity(16);
         let recipient = Pubkey::new_unique();
         let rent_exempt_minimum = bank.rent_collector().rent.minimum_balance(0);
-        bundle_storage
-            .insert_bundle(
-                VerifiedPacketBundle::new(PacketBatch::from(vec![
-                    BytesPacket::from_data(transfer(
-                        &genesis_config_info.mint_keypair,
-                        &recipient,
-                        rent_exempt_minimum,
-                        bank.last_blockhash(),
-                    ))
-                    .unwrap(),
-                ])),
-                &root,
-                &bank,
-                &HashSet::default(),
-            )
-            .unwrap();
+        let transaction = transfer(
+            &genesis_config_info.mint_keypair,
+            &recipient,
+            rent_exempt_minimum,
+            bank.last_blockhash(),
+        );
+        insert_tx(&mut bundle_storage, &root, &bank, &transaction);
 
         // Two polls against the same bank. The second is the one that matters: the first call
         // records the failure, and the bug lets the second one through.
@@ -1579,7 +1567,7 @@ mod tests {
         let kp2 = Keypair::new();
 
         // mint seeds kp1 which transfers to kp2
-        let verified_bundle = VerifiedPacketBundle::new(PacketBatch::from(vec![
+        let verified_bundle = PacketBatch::from(vec![
             BytesPacket::from_data(transfer(
                 &fixture.genesis_config_info.mint_keypair,
                 &kp1.pubkey(),
@@ -1594,7 +1582,7 @@ mod tests {
                 fixture.bank.last_blockhash(),
             ))
             .unwrap(),
-        ]));
+        ]);
         fixture.bundle_sender.send(verified_bundle).unwrap();
 
         let start = Instant::now();
@@ -1632,7 +1620,7 @@ mod tests {
         let kp2 = Keypair::new();
 
         // mint seeds kp1 which transfers to kp2
-        let verified_bundle = VerifiedPacketBundle::new(PacketBatch::from(vec![
+        let verified_bundle = PacketBatch::from(vec![
             BytesPacket::from_data(transfer(
                 &fixture.genesis_config_info.mint_keypair,
                 &kp1.pubkey(),
@@ -1654,7 +1642,7 @@ mod tests {
                 fixture.bank.last_blockhash(),
             ))
             .unwrap(),
-        ]));
+        ]);
 
         fixture.bundle_sender.send(verified_bundle).unwrap();
 
@@ -1679,9 +1667,7 @@ mod tests {
             fixture.bank.last_blockhash(),
         );
 
-        let verified_bundle = VerifiedPacketBundle::new(PacketBatch::from(vec![
-            BytesPacket::from_data(tx.clone()).unwrap(),
-        ]));
+        let verified_bundle = PacketBatch::from(vec![BytesPacket::from_data(tx.clone()).unwrap()]);
 
         fixture.bundle_sender.send(verified_bundle).unwrap();
 
@@ -1695,7 +1681,7 @@ mod tests {
         );
 
         // stick it second in a valid bundle
-        let verified_bundle = VerifiedPacketBundle::new(PacketBatch::from(vec![
+        let verified_bundle = PacketBatch::from(vec![
             BytesPacket::from_data(transfer(
                 &fixture.genesis_config_info.mint_keypair,
                 &kp.pubkey(),
@@ -1704,7 +1690,7 @@ mod tests {
             ))
             .unwrap(),
             BytesPacket::from_data(tx).unwrap(),
-        ]));
+        ]);
         fixture.bundle_sender.send(verified_bundle).unwrap();
 
         let tx_count = recorded_tx_count_for_2s(&fixture.record_receiver);
