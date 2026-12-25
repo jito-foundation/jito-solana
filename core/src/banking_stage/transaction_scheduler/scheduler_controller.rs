@@ -1513,7 +1513,7 @@ mod tests {
         genesis_config.fee_rate_governor = FeeRateGovernor::new(5000, 0);
         let (bank, bank_forks) = Bank::new_with_bank_forks_for_tests(&genesis_config);
 
-        let mut shared_leader_state = SharedLeaderState::new(0, None, None);
+        let mut shared_leader_state = SharedLeaderState::new(None);
         let decision_maker = DecisionMaker::new(
             shared_leader_state.clone(),
             SharedAlpenglowSlotClock::default(),
@@ -1646,12 +1646,7 @@ mod tests {
             banking_packet_sender,
             ..
         } = &mut test_frame;
-        shared_leader_state.store(Arc::new(LeaderState::new(
-            Some(bank.clone()),
-            bank.tick_height(),
-            None,
-            None,
-        )));
+        shared_leader_state.store(Arc::new(LeaderState::new(Some(bank.clone()), None)));
         scheduler_controller
             .bam_enabled
             .store(BamConnectionState::Connected as u8, Ordering::Release);

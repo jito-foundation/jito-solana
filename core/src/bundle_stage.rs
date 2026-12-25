@@ -992,12 +992,11 @@ mod tests {
     }
 
     #[test]
-    fn test_alpenglow_buffering_with_stopped_ticks() {
-        use {solana_clock::DEFAULT_TICKS_PER_SLOT, solana_poh::poh_recorder::SharedLeaderState};
+    fn test_alpenglow_buffering() {
+        use solana_poh::poh_recorder::SharedLeaderState;
 
         let (bank, _bank_forks) = Bank::new_with_bank_forks_for_tests(&GenesisConfig::default());
-        let shared_leader_state =
-            SharedLeaderState::new(0, Some(24 * DEFAULT_TICKS_PER_SLOT), Some((24, 27)));
+        let shared_leader_state = SharedLeaderState::new(Some((24, 27)));
         let clock = SharedAlpenglowSlotClock::default();
         let mut decision_maker = DecisionMaker::new(shared_leader_state, clock.clone());
         // Clock observations arrive after the decision maker is created.
@@ -1010,7 +1009,6 @@ mod tests {
         let cluster_info = cluster_info_for(Arc::new(Keypair::new()));
 
         // Hold before and during our leader window, then drop after it ends.
-        // PoH stays at tick zero throughout, far outside the PoH buffering window.
         for (slot, expected_bundles) in [(20, 1), (24, 1), (28, 0)] {
             clock.update(slot, Instant::now(), Duration::from_millis(200));
             BundleStage::process_buffered_bundles(
@@ -1160,11 +1158,9 @@ mod tests {
             insert_tx(&mut storage, &root, &b1, &tx);
         }
 
-        let mut leader_state = SharedLeaderState::new(0, None, None);
+        let mut leader_state = SharedLeaderState::new(None);
         leader_state.store(Arc::new(LeaderState::new_with_atomic_batches_enabled(
             Some(b1),
-            0,
-            None,
             None,
             false,
         )));
@@ -1199,7 +1195,7 @@ mod tests {
 
         // The replacement bank runs what queued during the provisional bank, except the bundle
         // valid only on the abandoned fork: it fails and is dropped, not retried.
-        leader_state.store(Arc::new(LeaderState::new(Some(b2.clone()), 0, None, None)));
+        leader_state.store(Arc::new(LeaderState::new(Some(b2.clone()), None)));
         process(&mut storage);
         assert_eq!(b2.get_balance(&forked), 0);
         assert_eq!(b2.get_balance(&recipient), 1);

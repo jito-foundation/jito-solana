@@ -329,7 +329,7 @@ mod tests {
         let execute_output = &output.execute_and_commit_transactions_output;
         assert_matches!(
             &execute_output.commit_transactions_result,
-            Err(PohRecorderError::MaxHeightReached)
+            Err(PohRecorderError::RecordRejected)
         );
         assert_eq!(
             execute_output.transaction_counts,
@@ -516,7 +516,7 @@ mod tests {
         } else {
             assert_matches!(
                 commit_transactions_result,
-                Err(PohRecorderError::MaxHeightReached)
+                Err(PohRecorderError::RecordRejected)
             );
             assert_eq!(retryable_transaction_indexes.len(), transactions.len());
             assert!(

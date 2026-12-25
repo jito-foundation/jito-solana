@@ -123,7 +123,7 @@ pub(in crate::banking_stage) fn build_finished_consume_work_extra_info(
     else {
         return vec![
             TransactionResult::NotCommitted(
-                NotCommittedReason::PohTimeout, // Note: ChannelFull, ChannelDisconnected, MaxHeightReached are misreported as PohTimeout
+                NotCommittedReason::PohTimeout, // Note: ChannelFull, ChannelDisconnected, RecordRejected are misreported as PohTimeout
             );
             transaction_count
         ];

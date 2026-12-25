@@ -1122,7 +1122,7 @@ pub(crate) mod tests {
     }
 
     pub(crate) fn set_leader_bank(state: &mut SharedLeaderState, bank: Option<Arc<Bank>>) {
-        state.store(Arc::new(LeaderState::new(bank, 0, None, None)));
+        state.store(Arc::new(LeaderState::new(bank, None)));
     }
 
     fn send_batches(
@@ -1475,7 +1475,7 @@ pub(crate) mod tests {
                 let (bank_forks, mint) = test_bank_forks();
                 let root = bank_forks.read().unwrap().root_bank();
                 let replacement = bank_forks.read().unwrap().working_bank();
-                let mut shared = SharedLeaderState::new(0, None, None);
+                let mut shared = SharedLeaderState::new(None);
                 set_leader_bank(&mut shared, Some(replacement.clone()));
                 let (_exit, mut receiver, mut container, mut responses) =
                     setup_bam_receive_and_buffer(
@@ -1566,7 +1566,7 @@ pub(crate) mod tests {
         bank.register_unique_recent_blockhash_for_test();
         assert_eq!(old_bank.slot(), bank.slot());
         assert_ne!(old_bank.bank_id(), bank.bank_id());
-        let mut shared = SharedLeaderState::new(0, None, None);
+        let mut shared = SharedLeaderState::new(None);
         let parsing_state = shared.clone();
         let sharable_banks = bank_forks.read().unwrap().sharable_banks();
         let select = || {
@@ -1701,10 +1701,10 @@ pub(crate) mod tests {
             .unwrap()
             .insert(provisional)
             .clone_without_scheduler();
-        let shared = SharedLeaderState::new(0, None, None);
+        let shared = SharedLeaderState::new(None);
 
         // BCL has inserted the provisional bank into BankForks, but has not yet
-        // called set_bank_with_atomic_batches_enabled(..., false).
+        // called set_bank_and_send_slot_start(..., false).
         let sharable_banks = bank_forks.read().unwrap().sharable_banks();
         let (selected, enabled) =
             BamReceiveAndBuffer::select_parsing_bank(&sharable_banks, Some(&shared)).unwrap();
@@ -1751,11 +1751,9 @@ pub(crate) mod tests {
                 bank.last_blockhash(),
             ),
         ];
-        let mut shared = SharedLeaderState::new(0, None, None);
+        let mut shared = SharedLeaderState::new(None);
         shared.store(Arc::new(LeaderState::new_with_atomic_batches_enabled(
             Some(bank.clone()),
-            0,
-            None,
             None,
             false,
         )));

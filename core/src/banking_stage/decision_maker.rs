@@ -211,7 +211,7 @@ mod tests {
     fn test_make_atomic_consume_or_forward_decision() {
         let bank = Arc::new(Bank::default_for_tests());
 
-        let mut shared_leader_state = SharedLeaderState::new(0, None, None);
+        let mut shared_leader_state = SharedLeaderState::new(None);
         let decision_maker = DecisionMaker::new(
             shared_leader_state.clone(),
             SharedAlpenglowSlotClock::default(),
@@ -219,7 +219,7 @@ mod tests {
 
         // No active bank.
         shared_leader_state.store(Arc::new(LeaderState::new_with_atomic_batches_enabled(
-            None, 0, None, None, false,
+            None, None, false,
         )));
         assert_matches!(
             decision_maker.make_atomic_consume_or_forward_decision(),
@@ -227,12 +227,7 @@ mod tests {
         );
 
         // Active bank.
-        shared_leader_state.store(Arc::new(LeaderState::new(
-            Some(bank.clone()),
-            0,
-            None,
-            None,
-        )));
+        shared_leader_state.store(Arc::new(LeaderState::new(Some(bank.clone()), None)));
         assert_matches!(
             decision_maker.make_atomic_consume_or_forward_decision(),
             BufferedPacketsDecision::Consume(_)
@@ -240,8 +235,6 @@ mod tests {
 
         shared_leader_state.store(Arc::new(LeaderState::new_with_atomic_batches_enabled(
             Some(bank.clone()),
-            0,
-            None,
             None,
             false,
         )));

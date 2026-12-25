@@ -2640,12 +2640,8 @@ mod tests {
 
     impl TestFrame {
         fn activate_bank(&mut self) {
-            self.shared_leader_state.store(Arc::new(LeaderState::new(
-                Some(self.bank.clone()),
-                self.bank.tick_height(),
-                None,
-                None,
-            )));
+            self.shared_leader_state
+                .store(Arc::new(LeaderState::new(Some(self.bank.clone()), None)));
             self.record_receiver.restart(self.bank.bank_id());
         }
     }

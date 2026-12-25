@@ -1169,7 +1169,10 @@ mod tests {
         let (mut poh_recorder, receiver) = new_test_recorder(&bank, blockstore);
 
         poh_recorder
-            .set_bank_and_send_slot_start(BankWithScheduler::new_without_scheduler(bank.clone()))
+            .set_bank_and_send_slot_start(
+                BankWithScheduler::new_without_scheduler(bank.clone()),
+                true,
+            )
             .unwrap();
         let slot_start = receiver.recv().unwrap();
         assert!(matches!(slot_start.message, RecorderMessage::SlotStart));

@@ -928,7 +928,7 @@ mod tests {
         let (consume_work_sender, consume_work_receiver) = unbounded();
         let (finished_consume_work_sender, finished_consume_work_receiver) = unbounded();
         let (response_sender, response_receiver) = tokio::sync::mpsc::channel(100);
-        let mut shared_leader_state = SharedLeaderState::new(0, None, None);
+        let mut shared_leader_state = SharedLeaderState::new(None);
         set_leader_bank(
             &mut shared_leader_state,
             Some(bank_forks.read().unwrap().working_bank()),
@@ -991,11 +991,9 @@ mod tests {
     fn test_unresolved_bank_behavior() {
         let (bank_forks, _) = test_bank_forks();
         let bank = bank_forks.read().unwrap().working_bank();
-        let mut shared_leader_state = SharedLeaderState::new(0, None, None);
+        let mut shared_leader_state = SharedLeaderState::new(None);
         shared_leader_state.store(Arc::new(LeaderState::new_with_atomic_batches_enabled(
             Some(bank.clone()),
-            0,
-            None,
             None,
             false,
         )));
@@ -1134,7 +1132,7 @@ mod tests {
         );
 
         // A stale Consume decision must not dispatch without an active leader Bank.
-        test.scheduler.shared_leader_state = SharedLeaderState::new(0, None, None);
+        test.scheduler.shared_leader_state = SharedLeaderState::new(None);
         assert_eq!(test.schedule(&mut container), 0);
         assert!(test.consume_work_receiver.try_recv().is_err());
         set_leader_bank(
