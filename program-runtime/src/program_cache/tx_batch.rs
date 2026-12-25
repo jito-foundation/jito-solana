@@ -28,6 +28,8 @@ pub struct ProgramCacheForTxBatch {
     slot: Slot,
     /// Whether any programs were merged into the primary index.
     merged_modified: bool,
+    /// Load missing programs into this cache only, not the global one. Set for bundle simulation.
+    pub skip_global_load: bool,
 }
 
 impl ProgramCacheForTxBatch {
@@ -37,6 +39,7 @@ impl ProgramCacheForTxBatch {
             modified_entries: HashMap::new(),
             slot,
             merged_modified: false,
+            skip_global_load: false,
         }
     }
 
@@ -46,11 +49,6 @@ impl ProgramCacheForTxBatch {
 
     pub fn slot(&self) -> Slot {
         self.slot
-    }
-
-    /// Whether no programs have been extracted into this batch cache yet.
-    pub fn is_empty(&self) -> bool {
-        self.entries.is_empty()
     }
 
     pub fn merged_modified(&self) -> bool {
@@ -116,6 +114,10 @@ impl ProgramCacheForTxBatch {
 
 #[cfg(any(test, feature = "dev-context-only-utils"))]
 impl ProgramCacheForTxBatch {
+    pub fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+
     /// Look up `entries` directly, without the delay visibility rewrite
     /// `find` performs, so a test can see the entry as it was stored.
     pub fn get_entry_for_tests(&self, key: &Pubkey) -> Option<&Arc<ProgramCacheEntry>> {

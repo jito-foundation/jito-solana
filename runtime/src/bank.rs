@@ -102,7 +102,6 @@ use {
     },
     ahash::AHashSet,
     crossbeam_utils::CachePadded,
-    itertools::izip,
     log::*,
     partitioned_epoch_rewards::PartitionedRewardsCalculation,
     rayon::ThreadPool,
@@ -156,7 +155,6 @@ use {
             ebpp::EpochBoundaryPreparation,
             entry::ProgramCacheEntry,
             env::{ProgramRuntimeEnvironment, ProgramRuntimeEnvironments},
-            tx_batch::ProgramCacheForTxBatch,
         },
     },
     solana_pubkey::Pubkey,
@@ -1071,7 +1069,6 @@ impl TxExecutionGuard<'_> {
             timings,
             error_counters,
             processing_config,
-            None,
         )
     }
 
@@ -4245,7 +4242,6 @@ impl Bank {
         timings: &mut ExecuteTimings,
         error_counters: &mut TransactionErrorMetrics,
         processing_config: TransactionProcessingConfig,
-        program_cache_for_tx_batch: Option<&mut ProgramCacheForTxBatch>,
     ) -> LoadAndExecuteTransactionsOutput {
         let sanitized_txs = batch.sanitized_transactions();
 
@@ -4282,28 +4278,15 @@ impl Bank {
             rent: self.rent_collector.rent.clone(),
         };
 
-        let sanitized_output = if let Some(program_cache_for_tx_batch) = program_cache_for_tx_batch
-        {
-            self.transaction_processor
-                .load_and_execute_sanitized_transactions_with_program_cache(
-                    self,
-                    sanitized_txs,
-                    check_results,
-                    &processing_environment,
-                    &processing_config,
-                    program_cache_for_tx_batch,
-                    false,
-                )
-        } else {
-            self.transaction_processor
-                .load_and_execute_sanitized_transactions(
-                    self,
-                    sanitized_txs,
-                    check_results,
-                    &processing_environment,
-                    &processing_config,
-                )
-        };
+        let sanitized_output = self
+            .transaction_processor
+            .load_and_execute_sanitized_transactions(
+                self,
+                sanitized_txs,
+                check_results,
+                &processing_environment,
+                &processing_config,
+            );
 
         // Accumulate the errors returned by the batch processor.
         error_counters.accumulate(&sanitized_output.error_metrics);
