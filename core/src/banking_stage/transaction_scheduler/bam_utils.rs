@@ -27,15 +27,33 @@ pub(crate) fn recover_dependent_nonce_error<'a, Tx: TransactionWithMeta + 'a>(
     mut prior_transactions: impl Iterator<Item = &'a Tx>,
     result: Result<(), TransactionError>,
 ) -> Result<(), TransactionError> {
+    let prior_writes_nonce = result == Err(TransactionError::BlockhashNotFound)
+        && transaction
+            .get_durable_nonce(true)
+            .is_some_and(|nonce_account| {
+                prior_transactions
+                    .any(|prior| writable_accounts(prior).any(|key| key == nonce_account))
+            });
+    if prior_writes_nonce {
+        recover_queued_nonce_error(bank, transaction, result)
+    } else {
+        result
+    }
+}
+
+/// An earlier batch that hasn't run yet may also change the nonce authority. Only for batches that
+/// are checked again, without this allowance, once the batches they conflict with have finished.
+pub(crate) fn recover_queued_nonce_error(
+    bank: &Bank,
+    transaction: &impl TransactionWithMeta,
+    result: Result<(), TransactionError>,
+) -> Result<(), TransactionError> {
     if result != Err(TransactionError::BlockhashNotFound) {
         return result;
     }
     let Some(nonce_account) = transaction.get_durable_nonce(true) else {
         return result;
     };
-    if !prior_transactions.any(|prior| writable_accounts(prior).any(|key| key == nonce_account)) {
-        return result;
-    }
 
     // Execution still needs the committed nonce to be well-sized, match and be advanceable.
     let committed = bank
@@ -206,6 +224,14 @@ pub(crate) mod tests {
                 _ => (1, TransactionErrorReason::BlockhashNotFound),
             };
             Some(transaction_error(index, reason))
+        }
+
+        /// The rejection while earlier batches may still run. A wrong authority isn't one yet.
+        pub fn expected_while_queued(self) -> Option<Reason> {
+            match self {
+                Self::NoPrior | Self::Readonly | Self::Unrelated | Self::Reversed => None,
+                _ => self.expected(),
+            }
         }
     }
 
