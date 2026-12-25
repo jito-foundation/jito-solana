@@ -29,6 +29,9 @@ pub(crate) struct AuthRefreshState {
     access_token: Arc<ArcSwap<Token>>,
     refresh_token: Token,
     identity: Pubkey,
+    url: String,
+    /// Names of the datapoints for generated tokens and a refreshed access token.
+    datapoints: [&'static str; 2],
 }
 
 impl AuthRefreshState {
@@ -45,11 +48,10 @@ impl AuthRefreshState {
         Ok(())
     }
 
-    /// Returns (access token refreshed, tokens regenerated); a regeneration is only the latter.
     pub(crate) async fn maybe_refresh(
         &mut self,
         cluster_info: &ClusterInfo,
-    ) -> crate::proxy::Result<(bool, bool)> {
+    ) -> crate::proxy::Result<()> {
         let refresh_deadline = Utc::now()
             .timestamp()
             .saturating_add_unsigned(REFRESH_WITHIN_S);
@@ -66,7 +68,7 @@ impl AuthRefreshState {
             .map_err(|_| ProxyError::MethodTimeout("generate_auth_tokens".to_string()))??;
             self.access_token.store(Arc::new(new_access_token));
             self.refresh_token = new_refresh_token;
-            Ok((false, true))
+            report_token(self.datapoints[0], &self.url);
         } else if expires_by(&self.access_token.load(), refresh_deadline) {
             let new_access_token = timeout(
                 CONNECTION_TIMEOUT,
@@ -75,11 +77,14 @@ impl AuthRefreshState {
             .await
             .map_err(|_| ProxyError::MethodTimeout("refresh_access_token".to_string()))??;
             self.access_token.store(Arc::new(new_access_token));
-            Ok((true, false))
-        } else {
-            Ok((false, false))
+            report_token(self.datapoints[1], &self.url);
         }
+        Ok(())
     }
+}
+
+fn report_token(datapoint: &'static str, url: &str) {
+    datapoint_info!(datapoint, ("url", url, String), ("count", 1, i64));
 }
 
 fn expires_by(token: &Token, deadline: i64) -> bool {
@@ -112,6 +117,8 @@ impl Interceptor for AuthInterceptor {
 pub(crate) async fn auth_client_from_endpoint(
     endpoint: &Endpoint,
     keypair: &Keypair,
+    url: String,
+    datapoints: [&'static str; 2],
 ) -> crate::proxy::Result<AuthRefreshState> {
     let mut auth_client = AuthServiceClient::new(
         timeout(CONNECTION_TIMEOUT, endpoint.connect())
@@ -125,11 +132,14 @@ pub(crate) async fn auth_client_from_endpoint(
     )
     .await
     .map_err(|_| ProxyError::AuthenticationTimeout)??;
+    report_token(datapoints[0], &url);
     Ok(AuthRefreshState {
         auth_client,
         access_token: Arc::new(ArcSwap::from_pointee(access_token)),
         refresh_token,
         identity: keypair.pubkey(),
+        url,
+        datapoints,
     })
 }
 

@@ -414,53 +414,31 @@ mod tests {
         ))
     }
 
-    fn check_state(
-        brain: &mut FetchStageTpuStateMachine,
-        cluster_info: &ClusterInfo,
-        packet_rx: &agave_wake_channel::Receiver<PacketBatch>,
-        expected: TpuState,
-    ) {
-        assert_eq!(brain.current_tpu_state, expected);
+    fn addr(port: u16) -> SocketAddr {
+        SocketAddr::from(([127, 0, 0, 1], port))
+    }
 
+    fn check_state(test: &TestContext, expected: TpuState) {
+        assert_eq!(test.brain.current_tpu_state, expected);
+
+        let contact_info = test.cluster_info.my_contact_info();
+        assert_eq!(contact_info.tpu(Protocol::QUIC).unwrap(), expected.addr);
         assert_eq!(
-            cluster_info.my_contact_info().tpu(Protocol::QUIC).unwrap(),
-            expected.addr
-        );
-        assert_eq!(
-            cluster_info
-                .my_contact_info()
-                .tpu_forwards(Protocol::QUIC)
-                .unwrap(),
+            contact_info.tpu_forwards(Protocol::QUIC).unwrap(),
             expected.fwd_addr
         );
 
-        check_sending_packet(
-            brain,
-            packet_rx,
-            expected.tpu_type == TpuConnectionType::Original,
-        );
+        check_sending_packet(test, expected.tpu_type == TpuConnectionType::Original);
     }
 
-    fn check_sending_packet(
-        brain: &mut FetchStageTpuStateMachine,
-        packet_rx: &agave_wake_channel::Receiver<PacketBatch>,
-        should_send: bool,
-    ) {
-        let forwarded = || {
-            brain
-                .tpu_packet_sender
-                .packets_forwarded
-                .load(Ordering::Relaxed)
-        };
-        let dropped = || {
-            brain
-                .tpu_packet_sender
-                .packets_dropped
-                .load(Ordering::Relaxed)
-        };
+    fn check_sending_packet(test: &TestContext, should_send: bool) {
+        let packet_rx = &test.packet_rx;
+        let sender = &test.brain.tpu_packet_sender;
+        let forwarded = || sender.packets_forwarded.load(Ordering::Relaxed);
+        let dropped = || sender.packets_dropped.load(Ordering::Relaxed);
         let (packets_forwarded, packets_dropped) = (forwarded(), dropped());
         let pkt = PacketBatch::from(vec![BytesPacket::empty(); 3]);
-        assert!(brain.tpu_packet_sender.try_send(pkt.clone()).is_ok());
+        assert!(sender.try_send(pkt.clone()).is_ok());
         if should_send {
             assert_eq!(packet_rx.try_recv().unwrap(), pkt);
             assert_eq!(forwarded(), packets_forwarded + 3);
@@ -482,6 +460,12 @@ mod tests {
         bam_tpu_info: Arc<ArcSwap<Option<(SocketAddr, SocketAddr)>>>,
         packet_rx: agave_wake_channel::Receiver<PacketBatch>,
         brain: FetchStageTpuStateMachine,
+    }
+
+    impl TestContext {
+        fn set_bam_state(&self, state: BamConnectionState) {
+            self.bam_enabled.store(state as u8, Ordering::Relaxed);
+        }
     }
 
     fn setup_test() -> TestContext {
@@ -520,214 +504,193 @@ mod tests {
 
     #[test]
     fn test_original_to_relayer_and_back_switch() {
-        let TestContext {
-            cluster_info,
-            original_tpu_info: original,
-            packet_rx,
-            mut brain,
-            ..
-        } = setup_test();
+        let mut test = setup_test();
+        let original = test.original_tpu_info;
 
         // Initially should be original and packets should be forwarded
-        check_state(&mut brain, &cluster_info, &packet_rx, original);
+        check_state(&test, original);
 
         // An address set by the admin RPC is kept
-        let admin_fwd_addr: SocketAddr = "127.0.0.1:6101".parse().unwrap();
-        cluster_info.set_tpu_forwards_quic(admin_fwd_addr).unwrap();
-        assert!(brain.state_machine_tick());
+        let admin_fwd_addr = addr(6101);
+        test.cluster_info
+            .set_tpu_forwards_quic(admin_fwd_addr)
+            .unwrap();
+        assert!(test.brain.state_machine_tick());
         let original = TpuState {
             fwd_addr: admin_fwd_addr,
             ..original
         };
-        check_state(&mut brain, &cluster_info, &packet_rx, original);
+        check_state(&test, original);
 
         // Simulate relayer heartbeat
-        let relayer_tpu_addr: SocketAddr = "127.0.0.1:6000".parse().unwrap();
-        let relayer_tpu_fwd_addr: SocketAddr = "127.0.0.1:6001".parse().unwrap();
+        let relayer_tpu_addr = addr(6000);
+        let relayer_tpu_fwd_addr = addr(6001);
         let relayer_heartbeat = Ok((relayer_tpu_addr, relayer_tpu_fwd_addr));
-        assert!(brain.handle_relayer_message(relayer_heartbeat));
+        assert!(test.brain.handle_relayer_message(relayer_heartbeat));
 
         // Should not switch yet (however we should start tracking it and packets should still be forwarded
-        assert!(brain.state_machine_tick());
-        assert!(brain.relayer_info.is_some());
-        check_state(&mut brain, &cluster_info, &packet_rx, original);
+        assert!(test.brain.state_machine_tick());
+        assert!(test.brain.relayer_info.is_some());
+        check_state(&test, original);
 
         // A gap longer than the heartbeat timeout restarts relayer_tpu_enable_delay
         thread::sleep(HEARTBEAT_CHECK_INTERVAL.saturating_mul(2));
-        assert!(brain.handle_relayer_message(relayer_heartbeat));
-        assert!(brain.state_machine_tick());
-        check_state(&mut brain, &cluster_info, &packet_rx, original);
+        assert!(test.brain.handle_relayer_message(relayer_heartbeat));
+        assert!(test.brain.state_machine_tick());
+        check_state(&test, original);
 
         // Heartbeat within the timeout until relayer_tpu_enable_delay has passed
         for _ in 0..10 {
             thread::sleep(TEST_RELAYER_TPU_ENABLE_DELAY / 5);
-            assert!(brain.handle_relayer_message(relayer_heartbeat));
+            assert!(test.brain.handle_relayer_message(relayer_heartbeat));
         }
-        assert!(brain.state_machine_tick());
+        assert!(test.brain.state_machine_tick());
 
         // Should have switched to relayer and packets should NOT be forwarded
         let expected_relayer = TpuState {
             tpu_type: TpuConnectionType::Relayer,
-            addr: SocketAddr::new(relayer_tpu_addr.ip(), relayer_tpu_addr.port() + 6),
-            fwd_addr: SocketAddr::new(relayer_tpu_fwd_addr.ip(), relayer_tpu_fwd_addr.port() + 6),
+            addr: addr(relayer_tpu_addr.port() + 6),
+            fwd_addr: addr(relayer_tpu_fwd_addr.port() + 6),
         };
-        check_state(&mut brain, &cluster_info, &packet_rx, expected_relayer);
+        check_state(&test, expected_relayer);
 
         // An address set by the admin RPC while the relayer TPU is advertised is kept for later
-        let admin_tpu_addr: SocketAddr = "127.0.0.1:6100".parse().unwrap();
-        cluster_info.set_tpu_quic(admin_tpu_addr).unwrap();
-        assert!(brain.state_machine_tick());
-        check_state(&mut brain, &cluster_info, &packet_rx, expected_relayer);
+        let admin_tpu_addr = addr(6100);
+        test.cluster_info.set_tpu_quic(admin_tpu_addr).unwrap();
+        assert!(test.brain.state_machine_tick());
+        check_state(&test, expected_relayer);
 
         // Simulate relayer heartbeat timeout by waiting longer than HEARTBEAT_CHECK_INTERVAL
         thread::sleep(HEARTBEAT_CHECK_INTERVAL.saturating_mul(2));
-        assert!(brain.state_machine_tick());
+        assert!(test.brain.state_machine_tick());
         // Should have switched back to original and packets should be forwarded
         let original = TpuState {
             addr: admin_tpu_addr,
             ..original
         };
-        check_state(&mut brain, &cluster_info, &packet_rx, original);
+        check_state(&test, original);
     }
 
     #[test]
     fn test_original_to_bam_and_back_switch() {
-        let TestContext {
-            cluster_info,
-            bam_enabled,
-            original_tpu_info: original,
-            bam_tpu_info,
-            packet_rx,
-            mut brain,
-            ..
-        } = setup_test();
+        let mut test = setup_test();
+        let original = test.original_tpu_info;
 
         // Initially should be original and packets should be forwarded
-        check_state(&mut brain, &cluster_info, &packet_rx, original);
+        check_state(&test, original);
 
         // Enable BAM and set BAM TPU info
-        bam_enabled.store(BamConnectionState::Connected as u8, Ordering::Relaxed);
-        let bam_tpu_addr: SocketAddr = "127.0.0.1:65529".parse().unwrap();
-        let bam_tpu_fwd_addr: SocketAddr = "127.0.0.1:65529".parse().unwrap();
-        bam_tpu_info.store(Arc::new(Some((bam_tpu_addr, bam_tpu_fwd_addr))));
-        assert!(brain.state_machine_tick());
+        test.set_bam_state(BamConnectionState::Connected);
+        let bam_tpu_addr = addr(65529);
+        let bam_tpu_fwd_addr = addr(65529);
+        test.bam_tpu_info
+            .store(Arc::new(Some((bam_tpu_addr, bam_tpu_fwd_addr))));
+        assert!(test.brain.state_machine_tick());
 
         // Should have switched to BAM and packets should NOT be forwarded
         let expected_bam = TpuState {
             tpu_type: TpuConnectionType::Bam,
-            addr: SocketAddr::new(bam_tpu_addr.ip(), bam_tpu_addr.port() + 6),
-            fwd_addr: SocketAddr::new(bam_tpu_fwd_addr.ip(), bam_tpu_fwd_addr.port() + 6),
+            addr: addr(bam_tpu_addr.port() + 6),
+            fwd_addr: addr(bam_tpu_fwd_addr.port() + 6),
         };
-        check_state(&mut brain, &cluster_info, &packet_rx, expected_bam);
+        check_state(&test, expected_bam);
 
         // Disable BAM
-        bam_enabled.store(BamConnectionState::Disconnected as u8, Ordering::Relaxed);
-        assert!(brain.state_machine_tick());
+        test.set_bam_state(BamConnectionState::Disconnected);
+        assert!(test.brain.state_machine_tick());
 
         // Should have switched back to original and packets should be forwarded
-        check_state(&mut brain, &cluster_info, &packet_rx, original);
+        check_state(&test, original);
     }
 
     #[test]
     fn test_bam_to_relayer_and_back_switch() {
-        let TestContext {
-            cluster_info,
-            bam_enabled,
-            bam_tpu_info,
-            packet_rx,
-            mut brain,
-            ..
-        } = setup_test();
+        let mut test = setup_test();
 
         // Enable BAM and set BAM TPU info
-        bam_enabled.store(BamConnectionState::Connected as u8, Ordering::Relaxed);
-        let bam_tpu_addr: SocketAddr = "127.0.0.1:7000".parse().unwrap();
-        let bam_tpu_fwd_addr: SocketAddr = "127.0.0.1:7001".parse().unwrap();
-        bam_tpu_info.store(Arc::new(Some((bam_tpu_addr, bam_tpu_fwd_addr))));
-        assert!(brain.state_machine_tick());
+        test.set_bam_state(BamConnectionState::Connected);
+        let bam_tpu_addr = addr(7000);
+        let bam_tpu_fwd_addr = addr(7001);
+        test.bam_tpu_info
+            .store(Arc::new(Some((bam_tpu_addr, bam_tpu_fwd_addr))));
+        assert!(test.brain.state_machine_tick());
 
         // Should be BAM and packets should NOT be forwarded
         let expected_bam = TpuState {
             tpu_type: TpuConnectionType::Bam,
-            addr: SocketAddr::new(bam_tpu_addr.ip(), bam_tpu_addr.port() + 6),
-            fwd_addr: SocketAddr::new(bam_tpu_fwd_addr.ip(), bam_tpu_fwd_addr.port() + 6),
+            addr: addr(bam_tpu_addr.port() + 6),
+            fwd_addr: addr(bam_tpu_fwd_addr.port() + 6),
         };
-        check_state(&mut brain, &cluster_info, &packet_rx, expected_bam);
+        check_state(&test, expected_bam);
 
         // Simulate relayer heartbeat
-        let relayer_tpu_addr: SocketAddr = "127.0.0.1:7002".parse().unwrap();
-        let relayer_tpu_fwd_addr: SocketAddr = "127.0.0.1:7003".parse().unwrap();
+        let relayer_tpu_addr = addr(7002);
+        let relayer_tpu_fwd_addr = addr(7003);
         let relayer_heartbeat = Ok((relayer_tpu_addr, relayer_tpu_fwd_addr));
-        assert!(brain.handle_relayer_message(relayer_heartbeat));
+        assert!(test.brain.handle_relayer_message(relayer_heartbeat));
 
         // Heartbeat past relayer_tpu_enable_delay; should still not switch since BAM is connected
         for _ in 0..10 {
             thread::sleep(TEST_RELAYER_TPU_ENABLE_DELAY / 5);
-            assert!(brain.handle_relayer_message(relayer_heartbeat));
+            assert!(test.brain.handle_relayer_message(relayer_heartbeat));
         }
-        assert!(brain.state_machine_tick());
-        check_state(&mut brain, &cluster_info, &packet_rx, expected_bam);
+        assert!(test.brain.state_machine_tick());
+        check_state(&test, expected_bam);
 
         // Disable BAM
-        bam_enabled.store(BamConnectionState::Disconnected as u8, Ordering::Relaxed);
-        assert!(brain.state_machine_tick());
+        test.set_bam_state(BamConnectionState::Disconnected);
+        assert!(test.brain.state_machine_tick());
 
         // Should have switched to relayer and packets should NOT be forwarded
         let expected_relayer = TpuState {
             tpu_type: TpuConnectionType::Relayer,
-            addr: SocketAddr::new(relayer_tpu_addr.ip(), relayer_tpu_addr.port() + 6),
-            fwd_addr: SocketAddr::new(relayer_tpu_fwd_addr.ip(), relayer_tpu_fwd_addr.port() + 6),
+            addr: addr(relayer_tpu_addr.port() + 6),
+            fwd_addr: addr(relayer_tpu_fwd_addr.port() + 6),
         };
-        check_state(&mut brain, &cluster_info, &packet_rx, expected_relayer);
+        check_state(&test, expected_relayer);
 
         // A BAM session shorter than relayer_tpu_enable_delay returns straight to the relayer
-        bam_enabled.store(BamConnectionState::Connected as u8, Ordering::Relaxed);
-        assert!(brain.state_machine_tick());
-        check_state(&mut brain, &cluster_info, &packet_rx, expected_bam);
-        bam_enabled.store(BamConnectionState::Disconnected as u8, Ordering::Relaxed);
-        assert!(brain.state_machine_tick());
-        check_state(&mut brain, &cluster_info, &packet_rx, expected_relayer);
+        test.set_bam_state(BamConnectionState::Connected);
+        assert!(test.brain.state_machine_tick());
+        check_state(&test, expected_bam);
+        test.set_bam_state(BamConnectionState::Disconnected);
+        assert!(test.brain.state_machine_tick());
+        check_state(&test, expected_relayer);
     }
 
     #[test]
     fn test_bam_gossip_failure_reverts_state() {
-        use std::{net::SocketAddr, str::FromStr};
-
-        let TestContext {
-            bam_enabled,
-            bam_tpu_info,
-            packet_rx,
-            mut brain,
-            ..
-        } = setup_test();
-        let bad_bam_tpu_info = Arc::new(Some((
-            SocketAddr::from_str("0.0.0.0:0").unwrap(),
-            SocketAddr::from_str("0.0.0.0:0").unwrap(),
-        )));
+        let mut test = setup_test();
+        let unspecified = SocketAddr::from(([0, 0, 0, 0], 0));
+        let bad_bam_tpu_info = Arc::new(Some((unspecified, unspecified)));
 
         // A failed switch away from Original keeps forwarding packets.
-        bam_enabled.store(BamConnectionState::Connected as u8, Ordering::Relaxed);
-        bam_tpu_info.store(bad_bam_tpu_info.clone());
-        assert!(!brain.state_machine_tick());
-        check_sending_packet(&mut brain, &packet_rx, true);
+        test.set_bam_state(BamConnectionState::Connected);
+        test.bam_tpu_info.store(bad_bam_tpu_info.clone());
+        assert!(!test.brain.state_machine_tick());
+        check_sending_packet(&test, true);
 
         // Enable BAM and set a valid BAM TPU info
-        bam_enabled.store(BamConnectionState::Connected as u8, Ordering::Relaxed);
-        let bam_tpu_addr: SocketAddr = "127.0.0.1:7000".parse().unwrap();
-        let bam_tpu_fwd_addr: SocketAddr = "127.0.0.1:7001".parse().unwrap();
-        bam_tpu_info.store(Arc::new(Some((bam_tpu_addr, bam_tpu_fwd_addr))));
-        assert!(brain.state_machine_tick());
-        assert_eq!(brain.current_tpu_state.tpu_type, TpuConnectionType::Bam);
+        test.set_bam_state(BamConnectionState::Connected);
+        let bam_tpu_addr = addr(7000);
+        let bam_tpu_fwd_addr = addr(7001);
+        test.bam_tpu_info
+            .store(Arc::new(Some((bam_tpu_addr, bam_tpu_fwd_addr))));
+        assert!(test.brain.state_machine_tick());
+        assert_eq!(
+            test.brain.current_tpu_state.tpu_type,
+            TpuConnectionType::Bam
+        );
 
         // Now set a bad BAM TPU info that will cause gossip to fail
-        bam_tpu_info.store(bad_bam_tpu_info);
+        test.bam_tpu_info.store(bad_bam_tpu_info);
 
         // The state machine should attempt to switch, fail gossip, and revert to previous state
-        let prev_state = brain.current_tpu_state;
-        let result = brain.state_machine_tick();
+        let prev_state = test.brain.current_tpu_state;
+        let result = test.brain.state_machine_tick();
         assert!(!result, "Should return false on gossip failure");
         assert_eq!(
-            brain.current_tpu_state, prev_state,
+            test.brain.current_tpu_state, prev_state,
             "State should revert to previous on gossip failure"
         );
     }

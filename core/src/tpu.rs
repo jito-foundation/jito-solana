@@ -19,7 +19,9 @@ use {
             spawn_forwarding_stage,
         },
         proxy::{
-            block_engine_stage::{BlockBuilderFeeInfo, BlockEngineConfig, BlockEngineStage},
+            block_engine_stage::{
+                BlockBuilderFeeInfo, BlockEngineConfig, BlockEngineStage, StageContext,
+            },
             fetch_stage_manager::{FetchStageManager, TpuPacketSender},
             relayer_stage::{RelayerConfig, RelayerStage},
         },
@@ -252,17 +254,17 @@ impl Tpu {
         let (unverified_bundle_sender, unverified_bundle_receiver) = bounded(1024);
         let bam_enabled = Arc::new(AtomicU8::new(BamConnectionState::Disconnected as u8));
 
-        let block_engine_stage = BlockEngineStage::new(
+        let block_engine_stage = BlockEngineStage::new(StageContext {
             block_engine_config,
-            unverified_bundle_sender,
-            cluster_info.clone(),
-            packet_sender.clone(),
-            transaction_sender.clone(),
-            exit.clone(),
-            &block_builder_fee_info,
-            shred_receivers.shredstream.clone(),
-            bam_enabled.clone(),
-        );
+            cluster_info: cluster_info.clone(),
+            bundle_tx: unverified_bundle_sender,
+            packet_tx: packet_sender.clone(),
+            banking_packet_sender: transaction_sender.clone(),
+            exit: exit.clone(),
+            block_builder_fee_info: block_builder_fee_info.clone(),
+            shredstream_receiver_address: shred_receivers.shredstream.clone(),
+            bam_enabled: bam_enabled.clone(),
+        });
         let (verified_bundle_sender, verified_bundle_receiver) = bounded(1024);
         let bundle_sigverify_stage = BundleSigverifyStage::new(
             sigverify_threadpool,
