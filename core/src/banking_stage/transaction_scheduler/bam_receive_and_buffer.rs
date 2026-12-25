@@ -383,13 +383,29 @@ impl BamReceiveAndBuffer {
                 TransactionVersion::V1 => transaction_account_lock_limits.v1,
             };
             let too_many_accounts = usize::from(view.total_num_accounts()) > account_limit;
-            let (result, duration_us) = measure_us!(translate_sanitized_to_runtime_view(
-                view,
-                root_bank,
-                transaction_account_lock_limits,
-                None,
-            ));
+            // Load the addresses here because the translation doesn't say why a lookup failed. It
+            // rejects too many accounts before looking any up.
+            let (result, duration_us) = measure_us!(
+                (!too_many_accounts)
+                    .then(|| root_bank.load_addresses_for_view(&view))
+                    .transpose()
+                    .map(|addresses| translate_sanitized_to_runtime_view(
+                        view,
+                        root_bank,
+                        transaction_account_lock_limits,
+                        addresses,
+                    ))
+            );
             metrics.resolution_us += duration_us;
+            let result = match result {
+                Ok(result) => result,
+                Err(err) => {
+                    failure_stats.num_dropped_on_parsing_and_sanitization = 1;
+                    let reason = convert_txn_error_to_proto(err.into());
+                    failure = Some(transaction_error(index, reason));
+                    break;
+                }
+            };
             let (view, deactivation_slot) = match result {
                 Ok(translated) => translated,
                 // Lock validation fails on too many accounts or on duplicate ones.
@@ -941,13 +957,15 @@ pub(crate) mod tests {
         jito_protos::proto::bam_types::{
             AtomicTxnBatchResult, NotCommitted, atomic_txn_batch_result,
         },
+        solana_account::AccountSharedData,
+        solana_address_lookup_table_interface::state::{AddressLookupTable, LookupTableMeta},
         solana_compute_budget_interface::ComputeBudgetInstruction,
         solana_hash::Hash,
         solana_instruction::Instruction,
         solana_keypair::Keypair,
         solana_leader_schedule::SlotLeader,
         solana_ledger::genesis_utils::GenesisConfigInfo,
-        solana_message::{Message, VersionedMessage, v1},
+        solana_message::{AddressLookupTableAccount, Message, VersionedMessage, v0, v1},
         solana_poh::poh_recorder::LeaderState,
         solana_pubkey::Pubkey,
         solana_runtime::{bank::Bank, bank_forks::BankForks},
@@ -956,7 +974,10 @@ pub(crate) mod tests {
         solana_signer::Signer,
         solana_system_transaction::transfer,
         solana_transaction::{Transaction, versioned::VersionedTransaction},
-        std::sync::{RwLock, atomic::AtomicU8},
+        std::{
+            borrow::Cow,
+            sync::{RwLock, atomic::AtomicU8},
+        },
     };
 
     pub(crate) fn test_bank_forks() -> (Arc<RwLock<BankForks>>, Keypair) {
@@ -2043,5 +2064,72 @@ pub(crate) mod tests {
             let failure = results.pop().unwrap().err();
             assert_eq!(failure, expected.map(|reason| (reason, 7)));
         }
+    }
+
+    #[test_case::test_case(false, false, 0, Some(TransactionErrorReason::AddressLookupTableNotFound); "missing")]
+    #[test_case::test_case(false, true, 0, Some(TransactionErrorReason::AddressLookupTableNotFound); "not_rooted_yet")]
+    #[test_case::test_case(true, true, 1, Some(TransactionErrorReason::InvalidAddressLookupTableIndex); "bad_index")]
+    #[test_case::test_case(true, true, 0, None; "resolves")]
+    fn test_parse_batch_reports_lookup_failures(
+        on_root: bool,
+        on_working: bool,
+        lookup_index: u8,
+        expected: Option<TransactionErrorReason>,
+    ) {
+        let (bank_forks, payer) = test_bank_forks();
+        // A table's addresses are usable only after the slot that added them, slot 0 here.
+        let root = child_bank(&bank_forks.read().unwrap().root_bank(), 1);
+        let recipient = Pubkey::new_unique();
+        let table = AddressLookupTableAccount {
+            key: Pubkey::new_unique(),
+            addresses: vec![recipient],
+        };
+        let data = AddressLookupTable {
+            meta: LookupTableMeta::default(),
+            addresses: Cow::Borrowed(&table.addresses),
+        }
+        .serialize_for_tests()
+        .unwrap();
+        let account = AccountSharedData::new_with_data(
+            1_000_000_000,
+            data,
+            &solana_sdk_ids::address_lookup_table::id(),
+        );
+        if on_root {
+            root.store_account(&table.key, &account);
+        }
+        let bank = child_bank(&root, 2);
+        if on_working {
+            bank.store_account(&table.key, &account);
+        }
+
+        let mut message = v0::Message::try_compile(
+            &payer.pubkey(),
+            &[solana_system_interface::instruction::transfer(
+                &payer.pubkey(),
+                &recipient,
+                1,
+            )],
+            &[table],
+            bank.last_blockhash(),
+        )
+        .unwrap();
+        message.address_table_lookups[0].writable_indexes = vec![lookup_index];
+        let transaction =
+            VersionedTransaction::try_new(VersionedMessage::V0(message), &[&payer]).unwrap();
+        let (result, stats) = parse_single_batch(
+            batch_with_transaction(&transaction),
+            (&root, &bank),
+            &HashSet::new(),
+            true,
+        );
+        assert_eq!(
+            stats.num_dropped_on_parsing_and_sanitization,
+            usize::from(expected.is_some())
+        );
+        assert_eq!(
+            result.err(),
+            expected.map(|reason| transaction_error(0, reason))
+        );
     }
 }
