@@ -199,8 +199,6 @@ impl RelayerStage {
                 _ = metrics_and_auth_tick.tick() => {
                     relayer_stats = RelayerStageStats::default();
 
-                    auth_refresh_state.validate_identity(cluster_info.id())?;
-
                     if global_relayer_config.load().as_ref() != local_relayer_config {
                         return Err(ProxyError::RelayerConfigChanged);
                     }

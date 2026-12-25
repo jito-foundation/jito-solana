@@ -41,25 +41,20 @@ impl AuthRefreshState {
         }
     }
 
-    pub(crate) fn validate_identity(&self, identity: Pubkey) -> crate::proxy::Result<()> {
-        if identity != self.identity {
-            return Err(ProxyError::ValidatorIdentityChanged);
-        }
-        Ok(())
-    }
-
+    /// Fails if the validator's identity is no longer the one the tokens were issued to.
     pub(crate) async fn maybe_refresh(
         &mut self,
         cluster_info: &ClusterInfo,
     ) -> crate::proxy::Result<()> {
+        let keypair = cluster_info.keypair();
+        if keypair.pubkey() != self.identity {
+            return Err(ProxyError::ValidatorIdentityChanged);
+        }
         let refresh_deadline = Utc::now()
             .timestamp()
             .saturating_add_unsigned(REFRESH_WITHIN_S);
 
         if expires_by(&self.refresh_token, refresh_deadline) {
-            let keypair = cluster_info.keypair();
-            // Close the identity-rotation race between the outer check and reauthentication.
-            self.validate_identity(keypair.pubkey())?;
             let (new_access_token, new_refresh_token) = timeout(
                 CONNECTION_TIMEOUT,
                 generate_auth_tokens(&mut self.auth_client, keypair.as_ref()),

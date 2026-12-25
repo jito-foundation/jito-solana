@@ -399,8 +399,6 @@ impl BlockEngineStage {
                 _ = metrics_and_auth_tick.tick() => {
                     block_engine_stats = BlockEngineStageStats::default();
 
-                    auth_refresh_state.validate_identity(ctx.cluster_info.id())?;
-
                     if ctx.block_engine_config.load().as_ref() != local_config {
                         return Err(ProxyError::BlockEngineConfigChanged);
                     }
