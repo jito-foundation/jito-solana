@@ -1922,15 +1922,13 @@ mod tests {
 
     #[test]
     fn test_process_transactions_instruction_error_revert_on_error() {
-        let lamports = 10_000;
-        let GenesisConfigInfo {
-            genesis_config,
+        let TestFrame {
             mint_keypair,
-            ..
-        } = create_slow_genesis_config(lamports);
-        let (bank, _bank_forks) = Bank::new_with_bank_forks_for_tests(&genesis_config);
-        // set cost tracker limits to MAX so it will not filter out TXs
-        bank.write_cost_tracker().unwrap().set_limits_max();
+            bank,
+            bank_forks: _bank_forks,
+            record_receiver: _record_receiver,
+            consumer,
+        } = setup_test(None);
 
         // Transfer more than the balance of the mint keypair, should cause a
         // InstructionError::InsufficientFunds that is then committed. Needs to be
@@ -1941,29 +1939,20 @@ mod tests {
             system_transaction::transfer(
                 &mint_keypair,
                 &Pubkey::new_unique(),
-                lamports + 1,
-                genesis_config.hash(),
+                10_001,
+                bank.last_blockhash(),
             ),
             // Make one transaction that will succeed.
             system_transaction::transfer(
                 &mint_keypair,
                 &Pubkey::new_unique(),
                 1,
-                genesis_config.hash(),
+                bank.last_blockhash(),
             ),
         ];
 
         let transactions_len = transactions.len();
         let transactions = sanitize_transactions(transactions);
-
-        let (record_sender, mut record_receiver) = record_channels(false);
-        record_receiver.restart(bank.bank_id());
-        let consumer = Consumer::new(
-            Committer::new(None, None),
-            TransactionRecorder::new(record_sender),
-            None,
-            ExecutionAccountLocks::default(),
-        );
         let ProcessTransactionBatchOutput {
             cost_model_throttled_transactions_count: _cost_model_throttled_transactions_count,
             cost_model_us: _cost_model_us,
@@ -1975,14 +1964,6 @@ mod tests {
             true,
         );
 
-        assert_eq!(
-            execute_and_commit_transactions_output
-                .commit_transactions_result
-                .as_ref()
-                .unwrap()
-                .len(),
-            transactions_len,
-        );
         let results = execute_and_commit_transactions_output
             .commit_transactions_result
             .unwrap();

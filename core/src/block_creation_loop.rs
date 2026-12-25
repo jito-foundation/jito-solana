@@ -1856,10 +1856,6 @@ mod tests {
     #[test]
     fn test_leader_bank_skips_stale_identity_and_recovers() {
         test_stale_identity_and_recovery(false);
-    }
-
-    #[test]
-    fn test_fast_leader_handover_skips_stale_identity_and_recovers() {
         test_stale_identity_and_recovery(true);
     }
 

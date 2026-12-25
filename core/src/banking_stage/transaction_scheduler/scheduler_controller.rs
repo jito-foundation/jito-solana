@@ -1482,7 +1482,7 @@ mod tests {
         use crate::banking_stage::transaction_scheduler::{
             bam_receive_and_buffer::{
                 BamReceiveAndBuffer,
-                tests::{set_leader_bank, transfer_batch},
+                tests::{send_batches, set_leader_bank, transfer_batch},
             },
             bam_scheduler::BamScheduler,
         };
@@ -1559,12 +1559,10 @@ mod tests {
         .enumerate()
         {
             bam_enabled.store(state as u8, Ordering::Release);
-            bundle_sender
-                .send(jito_protos::proto::bam_types::MultipleAtomicTxnBatch {
-                    batches: vec![transfer_batch(&mint_keypair, &bank, seq_id as u32)],
-                    mss_padding: vec![0; 3072].into(),
-                })
-                .unwrap();
+            send_batches(
+                &bundle_sender,
+                [transfer_batch(&mint_keypair, &bank, seq_id as u32)],
+            );
             controller.receive_and_buffer.wait_for_parsed_batches(1);
             controller.receive_and_buffer_packets(&decision).unwrap();
             assert_eq!(
@@ -1601,12 +1599,7 @@ mod tests {
         );
 
         // A disconnect while leader drops queued batches and counts them as cleared.
-        bundle_sender
-            .send(jito_protos::proto::bam_types::MultipleAtomicTxnBatch {
-                batches: vec![transfer_batch(&mint_keypair, &bank, 2)],
-                mss_padding: vec![0; 3072].into(),
-            })
-            .unwrap();
+        send_batches(&bundle_sender, [transfer_batch(&mint_keypair, &bank, 2)]);
         controller.receive_and_buffer.wait_for_parsed_batches(1);
         controller.receive_and_buffer_packets(&decision).unwrap();
         bam_enabled.store(BamConnectionState::Disconnected as u8, Ordering::Release);
