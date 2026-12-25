@@ -73,7 +73,7 @@ corresponding on-chain accounts exist and are valid.
 ```mermaid
 flowchart LR
     P[Replay/root producers] --> B[Bank notification broadcaster]
-    B --> F[TipRouterEpochBoundaryFilter]
+    B --> F[Epoch boundary filter]
     F -->|Frozen boundary child| S[Snapshot service thread]
     F -->|NewRootedChain| S
     S --> T[Publication tracker]
