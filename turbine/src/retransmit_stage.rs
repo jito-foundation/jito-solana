@@ -421,7 +421,7 @@ fn retransmit_shred(
         return None;
     }
     let mut compute_turbine_peers = Measure::start("turbine_start");
-    let (root_distance, addrs, include_bam_shred_receivers) =
+    let (root_distance, mut addrs, include_bam_shred_receivers) =
         get_retransmit_addrs(&key, slot_leader_cache, socket_addr_space, stats)?;
     compute_turbine_peers.stop();
     stats.compute_turbine_peers_total += compute_turbine_peers.as_us();
@@ -429,12 +429,7 @@ fn retransmit_shred(
         .map(|flags| flags.contains(ShredFlags::LAST_SHRED_IN_SLOT))
         .unwrap_or_default();
     let mut retransmit_time = Measure::start("retransmit_to");
-    let mut turbine_addrs = Vec::with_capacity(addrs.len());
-    for addr in addrs.iter() {
-        if !turbine_addrs.contains(addr) {
-            turbine_addrs.push(*addr);
-        }
-    }
+    let num_addrs = addrs.len();
     let num_shred_receiver_addresses = shred_receiver_addresses
         .len()
         .min(MAX_SHRED_RECEIVER_ADDRESSES);
@@ -465,21 +460,16 @@ fn retransmit_shred(
                 .take(num_shred_receiver_addresses),
         )
     {
-        if !turbine_addrs.contains(&addr) && !external_addrs.contains(&addr) {
+        if !addrs.contains(&addr) && !external_addrs.contains(&addr) {
             external_addrs.push(addr);
         }
     }
-    let num_addrs = turbine_addrs.len();
     let num_nodes = match socket {
         RetransmitSocket::Xdp(sender) => {
             let mut sent = num_addrs;
-            let mut send_addrs =
-                Vec::with_capacity(turbine_addrs.len().saturating_add(external_addrs.len()));
-            send_addrs.extend(turbine_addrs.iter().copied());
-            send_addrs.extend(external_addrs.iter().copied());
-            if !send_addrs.is_empty()
-                && let Err(e) =
-                    sender.try_send(key.index() as usize, send_addrs, shred.bytes.clone())
+            addrs.extend(external_addrs);
+            if !addrs.is_empty()
+                && let Err(e) = sender.try_send(key.index() as usize, addrs, shred.bytes)
             {
                 // External shred receivers are intentionally not included in retransmit stats.
                 log::warn!("xdp channel full: {e:?}");
@@ -489,23 +479,18 @@ fn retransmit_shred(
             sent
         }
         RetransmitSocket::Socket(socket) => {
-            let sent = if turbine_addrs.is_empty() {
-                0usize
-            } else {
-                match multi_target_send(socket, &shred, &turbine_addrs) {
-                    Ok(num_sent) => num_sent,
-                    Err(SendPktsError::IoError(ioerr)) => {
-                        error!(
-                            "retransmit_to multi_target_send error: {ioerr:?}, {num_addrs} \
-                             destinations"
-                        );
-                        0
-                    }
+            let sent = match multi_target_send(socket, &shred, &addrs) {
+                Ok(num_sent) => num_sent,
+                Err(SendPktsError::IoError(ioerr)) => {
+                    error!(
+                        "retransmit_to multi_target_send error: {ioerr:?}, {num_addrs} \
+                         destinations"
+                    );
+                    0
                 }
             };
-            if !external_addrs.is_empty()
-                && let Err(SendPktsError::IoError(ioerr)) =
-                    multi_target_send(external_sender_socket, &shred, &external_addrs)
+            if let Err(SendPktsError::IoError(ioerr)) =
+                multi_target_send(external_sender_socket, &shred, &external_addrs)
             {
                 warn!(
                     "retransmit_to external multi_target_send error: {ioerr:?}, {} destinations",
