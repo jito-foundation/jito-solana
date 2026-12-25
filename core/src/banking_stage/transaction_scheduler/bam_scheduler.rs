@@ -4,7 +4,7 @@
 ///
 use {
     super::{
-        scheduler::{Scheduler, SchedulingSummary},
+        scheduler::{Scheduler, SchedulingBudget, SchedulingSummary},
         scheduler_error::SchedulerError,
         transaction_priority_id::TransactionPriorityId,
         transaction_state_container::StateContainer,
@@ -732,7 +732,7 @@ impl<Tx: TransactionWithMeta> Scheduler<Tx> for BamScheduler<Tx> {
         &mut self,
         container: &mut S,
         _slot: Slot,
-        _budget: u64,
+        _budget: SchedulingBudget,
     ) -> Result<SchedulingSummary, SchedulerError> {
         let starting_queue_size = container.queue_size();
         let starting_buffer_size = container.buffer_size();
@@ -880,7 +880,7 @@ mod tests {
                     },
                     bam_scheduler::{BamScheduler, MAX_PACKETS_PER_BUNDLE, NUM_BAM_WORKERS},
                     bam_utils::transaction_error,
-                    scheduler::Scheduler,
+                    scheduler::{Scheduler, SchedulingBudget},
                     transaction_state_container::{StateContainer, TransactionStateContainer},
                 },
             },
@@ -1025,7 +1025,9 @@ mod tests {
             &BufferedPacketsDecision::Consume(bank.clone()),
         );
 
-        test.scheduler.schedule(&mut container, 0, 0).unwrap();
+        test.scheduler
+            .schedule(&mut container, 0, SchedulingBudget::default())
+            .unwrap();
         assert_eq!(container.queue_size(), 2);
         assert!(test.consume_work_receiver.try_recv().is_err());
         assert!(test.response_receiver.try_recv().is_err());
@@ -1041,7 +1043,9 @@ mod tests {
         assert_eq!(test.scheduler.slot, Some(bank.slot()));
         assert_eq!(container.queue_size(), 2);
 
-        test.scheduler.schedule(&mut container, 0, 0).unwrap();
+        test.scheduler
+            .schedule(&mut container, 0, SchedulingBudget::default())
+            .unwrap();
         assert_eq!(container.queue_size(), 0);
         let atomic_work = test.consume_work_receiver.try_recv().unwrap();
         let non_atomic_work = test.consume_work_receiver.try_recv().unwrap();
@@ -1453,7 +1457,7 @@ mod tests {
     impl TestScheduler {
         fn schedule(&mut self, container: &mut TransactionStateContainer<Tx>) -> usize {
             self.scheduler
-                .schedule(container, 0, 0)
+                .schedule(container, 0, SchedulingBudget::default())
                 .unwrap()
                 .num_scheduled
         }
@@ -1711,7 +1715,9 @@ mod tests {
         let decision = BufferedPacketsDecision::Consume(bank.clone());
         test.receive_completed(&mut container, &decision);
 
-        test.scheduler.schedule(&mut container, 0, 0).unwrap();
+        test.scheduler
+            .schedule(&mut container, 0, SchedulingBudget::default())
+            .unwrap();
         let mut high_work = test.consume_work_receiver.try_recv().unwrap();
         let high_info = &test.scheduler.inflight_batch_info[&high_work.batch_id];
         assert_eq!(high_info.seq_id, 0);
@@ -1735,7 +1741,9 @@ mod tests {
         assert!(matches!(result, Committed(_)));
 
         // Only after the earlier reservation settles can the lower-priority work be dispatched.
-        test.scheduler.schedule(&mut container, 0, 0).unwrap();
+        test.scheduler
+            .schedule(&mut container, 0, SchedulingBudget::default())
+            .unwrap();
         let mut low_work = test.consume_work_receiver.try_recv().unwrap();
         let low_info = &test.scheduler.inflight_batch_info[&low_work.batch_id];
         assert_eq!(low_info.seq_id, 1);
@@ -1762,7 +1770,9 @@ mod tests {
         let estimate = estimated_cost(&bank);
         set_block_cost_limit(&bank, estimate * second_batch_size as u64 + estimate / 2);
 
-        test.scheduler.schedule(&mut container, 0, 0).unwrap();
+        test.scheduler
+            .schedule(&mut container, 0, SchedulingBudget::default())
+            .unwrap();
         let mut work_a = test.consume_work_receiver.try_recv().unwrap();
         assert!(!test.scheduler.pending_admission.is_empty());
         // B must roll back any earlier admissions in its batch without touching A's reservation.
@@ -1784,7 +1794,9 @@ mod tests {
 
         // Nothing inflight can cover the shortfall any more, so B is dispatched with the final
         // per-transaction error, exactly as the worker would have produced it.
-        test.scheduler.schedule(&mut container, 0, 0).unwrap();
+        test.scheduler
+            .schedule(&mut container, 0, SchedulingBudget::default())
+            .unwrap();
         assert!(test.scheduler.pending_admission.is_empty());
         let work_b = test.consume_work_receiver.try_recv().unwrap();
         assert_eq!(
@@ -1922,7 +1934,9 @@ mod tests {
         let decision = BufferedPacketsDecision::Consume(bank.clone());
         test.receive_completed(&mut container, &decision);
 
-        test.scheduler.schedule(&mut container, 0, 0).unwrap();
+        test.scheduler
+            .schedule(&mut container, 0, SchedulingBudget::default())
+            .unwrap();
         let mut work_a = test.consume_work_receiver.try_recv().unwrap();
         assert!(!test.scheduler.pending_admission.is_empty());
 
@@ -2127,7 +2141,9 @@ mod tests {
         // Old work returned with its admission attached must drain before C can dispatch.
         for (work, remaining) in [(work_a, 1), (work_b, 0)] {
             test.receive_completed(&mut container, &decision);
-            test.scheduler.schedule(&mut container, 0, 0).unwrap();
+            test.scheduler
+                .schedule(&mut container, 0, SchedulingBudget::default())
+                .unwrap();
             assert!(test.consume_work_receiver.try_recv().is_err());
             assert_eq!(test.scheduler.slot, None);
             finish_committed(&mut test, &mut container, &decision, work, 150);
@@ -2142,7 +2158,9 @@ mod tests {
         test.scheduler.tip_retry_at =
             Some((bank_1.bank_id(), Instant::now() + Duration::from_secs(60)));
         test.receive_completed(&mut container, &decision);
-        test.scheduler.schedule(&mut container, 0, 0).unwrap();
+        test.scheduler
+            .schedule(&mut container, 0, SchedulingBudget::default())
+            .unwrap();
         let work_c = test.consume_work_receiver.try_recv().unwrap();
         let admission = work_c.admission.as_ref().unwrap();
         assert_eq!(admission.0.bank_id(), bank_1b.bank_id());
@@ -2161,7 +2179,8 @@ mod tests {
         if disconnected {
             drop(test.consume_work_receiver);
             assert!(matches!(
-                test.scheduler.schedule(&mut container, 0, 0),
+                test.scheduler
+                    .schedule(&mut container, 0, SchedulingBudget::default()),
                 Err(super::SchedulerError::DisconnectedSendChannel(_))
             ));
             assert_eq!(block_cost_and_in_flight(&bank), (0, 0));
@@ -2170,7 +2189,9 @@ mod tests {
             return;
         }
 
-        test.scheduler.schedule(&mut container, 0, 0).unwrap();
+        test.scheduler
+            .schedule(&mut container, 0, SchedulingBudget::default())
+            .unwrap();
         let work_a = test.consume_work_receiver.try_recv().unwrap();
         assert_eq!(block_cost_and_in_flight(&bank), (estimate, 1));
 

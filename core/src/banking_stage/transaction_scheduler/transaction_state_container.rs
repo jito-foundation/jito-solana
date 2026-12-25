@@ -386,7 +386,7 @@ impl<Tx: StaticTransactionWithMeta> TransactionStateContainer<Tx> {
                 let entry = self.get_vacant_map_entry();
                 let transaction_id: TransactionId = entry.key();
                 entry.insert(BatchIdOrTransactionState::TransactionState(
-                    TransactionState::new(txn, max_age, priority, 0),
+                    TransactionState::new(txn, max_age, priority, Default::default()),
                 ));
                 transaction_id
             })

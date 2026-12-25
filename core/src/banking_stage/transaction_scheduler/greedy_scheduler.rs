@@ -688,9 +688,12 @@ mod test {
             .send(FinishedConsumeWork {
                 work,
                 retryable_indexes: vec![],
+                extra_info: None,
             })
             .unwrap();
-        scheduler.receive_completed(&mut container).unwrap();
+        scheduler
+            .receive_completed(&mut container, &BufferedPacketsDecision::Hold)
+            .unwrap();
         let summary = scheduler
             .schedule(&mut container, TEST_SLOT, budget)
             .unwrap();
@@ -745,9 +748,12 @@ mod test {
             .send(FinishedConsumeWork {
                 work,
                 retryable_indexes: vec![],
+                extra_info: None,
             })
             .unwrap();
-        scheduler.receive_completed(&mut container).unwrap();
+        scheduler
+            .receive_completed(&mut container, &BufferedPacketsDecision::Hold)
+            .unwrap();
         let summary = scheduler
             .schedule(&mut container, TEST_SLOT, budget)
             .unwrap();
@@ -998,7 +1004,7 @@ mod test {
             .unwrap();
 
         let scheduling_summary = scheduler
-            .schedule(&mut container, TEST_SLOT, u64::MAX)
+            .schedule(&mut container, TEST_SLOT, UNLIMITED_BUDGET)
             .unwrap();
         assert_eq!(scheduling_summary.num_scheduled, 1);
         assert_eq!(collect_work(&work_receivers[0]).1, [vec![1]]);
@@ -1010,7 +1016,7 @@ mod test {
             .lock_bundle(&runtime_tx_2_b, &bank)
             .unwrap();
         let scheduling_summary = scheduler
-            .schedule(&mut container, TEST_SLOT, u64::MAX)
+            .schedule(&mut container, TEST_SLOT, UNLIMITED_BUDGET)
             .unwrap();
         assert_eq!(scheduling_summary.num_scheduled, 1);
         assert_eq!(collect_work(&work_receivers[0]).1, [vec![0]]);

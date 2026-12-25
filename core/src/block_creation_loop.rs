@@ -1547,7 +1547,7 @@ mod tests {
                 scheduler_messages::MaxAge,
                 transaction_scheduler::{
                     bam_scheduler::BamScheduler,
-                    scheduler::Scheduler,
+                    scheduler::{Scheduler, SchedulingBudget},
                     transaction_state_container::{StateContainer, TransactionStateContainer},
                 },
             },
@@ -2284,7 +2284,9 @@ mod tests {
         bam_scheduler
             .receive_completed(&mut container, &optimistic_decision)
             .unwrap();
-        bam_scheduler.schedule(&mut container, 0, u64::MAX).unwrap();
+        bam_scheduler
+            .schedule(&mut container, 0, SchedulingBudget::default())
+            .unwrap();
         assert_eq!(container.queue_size(), 2);
         assert!(consume_work_receiver.try_recv().is_err());
         assert!(response_receiver.try_recv().is_err());
@@ -2433,7 +2435,9 @@ mod tests {
             bam_scheduler
                 .receive_completed(&mut container, &replacement_decision)
                 .unwrap();
-            bam_scheduler.schedule(&mut container, 0, u64::MAX).unwrap();
+            bam_scheduler
+                .schedule(&mut container, 0, SchedulingBudget::default())
+                .unwrap();
 
             let result_deadline = Instant::now() + Duration::from_secs(5);
             let response = loop {

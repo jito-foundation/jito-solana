@@ -2446,7 +2446,7 @@ mod tests {
                 tests::{create_slow_genesis_config_with_leader, sanitize_transactions},
                 transaction_scheduler::{
                     bam_scheduler::{BamScheduler, try_admit_transactions},
-                    scheduler::Scheduler,
+                    scheduler::{Scheduler, SchedulingBudget},
                     transaction_state_container::{StateContainer, TransactionStateContainer},
                 },
             },
@@ -3298,7 +3298,7 @@ mod tests {
         let schedule = |scheduler: &mut BamScheduler<_>,
                         container: &mut TransactionStateContainer<_>| {
             scheduler
-                .schedule(container, bank.slot(), u64::MAX)
+                .schedule(container, bank.slot(), SchedulingBudget::default())
                 .unwrap()
                 .num_scheduled
         };
@@ -3435,7 +3435,11 @@ mod tests {
         assert_eq!(block_costs(&frame.bank).1, 0);
         let settled = block_costs(&frame.bank);
         scheduler
-            .schedule(&mut container, frame.bank.slot(), u64::MAX)
+            .schedule(
+                &mut container,
+                frame.bank.slot(),
+                SchedulingBudget::default(),
+            )
             .unwrap();
         assert_eq!(block_costs(&frame.bank), settled);
         assert!(frame.record_receiver.try_recv().is_err());
@@ -3483,7 +3487,7 @@ mod tests {
         let schedule = |scheduler: &mut BamScheduler<_>,
                         container: &mut TransactionStateContainer<_>| {
             scheduler
-                .schedule(container, bank.slot(), u64::MAX)
+                .schedule(container, bank.slot(), SchedulingBudget::default())
                 .unwrap()
                 .num_scheduled
         };
