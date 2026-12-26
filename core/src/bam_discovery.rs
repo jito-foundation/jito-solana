@@ -43,6 +43,10 @@ const PROBE_ROUND_BUDGET: Duration = Duration::from_secs(10);
 // Avoid probing every poll when no node is usable.
 const PROBE_COOLDOWN: Duration = Duration::from_secs(30);
 
+const REPROBE_INTERVAL: Duration = Duration::from_secs(300);
+const MIN_SWITCH_GAIN_US: u64 = 1_000;
+const SWITCH_COOLDOWN: Duration = Duration::from_secs(600);
+
 const FETCH_TIMEOUT: Duration = Duration::from_secs(5);
 
 const POLL_INTERVAL: Duration = Duration::from_secs(1);
@@ -114,6 +118,13 @@ impl BamUrl {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BamSchedule {
+    Unscheduled,
+    ConnectOnly,
+    CanSwitch,
+}
+
 struct RegistryFollower {
     http_client: reqwest::Client,
     registry_url: String,
@@ -123,6 +134,8 @@ struct RegistryFollower {
     cursor: usize,
     resync_at: Instant,
     probe_at: Instant,
+    reprobe_at: Instant,
+    switch_at: Instant,
     stalled_since: Instant,
     scheduled: bool,
 }
@@ -143,41 +156,54 @@ impl RegistryFollower {
             cursor: 0,
             resync_at: now,
             probe_at: now,
+            reprobe_at: now,
+            switch_at: now,
             stalled_since: now,
             scheduled: true,
         })
     }
 
-    async fn refresh(&mut self, bam_enabled: &AtomicU8, scheduled: bool) {
+    async fn refresh(&mut self, bam_enabled: &AtomicU8) -> Option<Vec<RankedNode>> {
         let now = Instant::now();
-
-        if now >= self.resync_at {
-            if let Some(served) = BamDiscovery::fetch(&self.http_client, &self.registry_url).await
-                && served.nodes != self.registry_nodes
-            {
-                self.registry_nodes = served.nodes;
-                self.ranked.clear();
-                self.cursor = 0;
-                self.probe_at = now;
-            }
-            // Schedule next resync with some added jitter.
+        let served = if now >= self.resync_at {
             self.resync_at =
                 now + rng().random_range(RESYNC_INTERVAL_LIVE / 2..=RESYNC_INTERVAL_LIVE);
+            BamDiscovery::fetch(&self.http_client, &self.registry_url).await
+        } else {
+            None
+        };
+        if !self.start_probe(
+            served,
+            BamDiscovery::connection_state(bam_enabled),
+            Instant::now(),
+        ) {
+            return None;
         }
-        // An unscheduled validator is disconnected by design, not stalled.
-        if scheduled {
-            self.resync_at = BamDiscovery::resync_deadline(
-                BamDiscovery::connection_state(bam_enabled),
-                self.resync_at,
-                now,
-            );
-        }
+        Some(BamDiscovery::probe_and_rank(&self.registry_nodes).await)
+    }
 
-        if self.ranked.is_empty() && !self.registry_nodes.is_empty() && now >= self.probe_at {
-            self.probe_at = now + PROBE_COOLDOWN;
-            self.ranked = BamDiscovery::probe_and_rank(&self.registry_nodes).await;
-            self.cursor = 0;
+    fn start_probe(
+        &mut self,
+        served: Option<ServedNodes>,
+        state: BamConnectionState,
+        now: Instant,
+    ) -> bool {
+        let due = if let Some(served) = served
+            && served.nodes != self.registry_nodes
+        {
+            self.registry_nodes = served.nodes;
+            true
+        } else if self.ranked.is_empty() {
+            now >= self.probe_at
+        } else {
+            self.scheduled && state == BamConnectionState::Connected && now >= self.reprobe_at
+        };
+        if !due || self.registry_nodes.is_empty() {
+            return false;
         }
+        self.probe_at = now + PROBE_COOLDOWN;
+        self.reprobe_at = now + rng().random_range(REPROBE_INTERVAL / 2..=REPROBE_INTERVAL);
+        true
     }
 
     // BAM nodes refuse validators that lead no slot this epoch, such as a hot spare before its
@@ -186,13 +212,24 @@ impl RegistryFollower {
     fn select(
         &mut self,
         bam_url: &ArcSwap<Option<String>>,
-        bam_enabled: &AtomicU8,
-        selection_lock: &Mutex<()>,
-        scheduled: bool,
+        state: BamConnectionState,
+        schedule: BamSchedule,
+        round: Option<Vec<RankedNode>>,
+        now: Instant,
     ) {
-        // BamManager goes live under this lock, so it cannot go live between the state read below
-        // and a publish.
-        let _selection = selection_lock.lock().unwrap();
+        let current_url = bam_url.load_full();
+        let mut incumbent = None;
+        if let Some(mut ranked) = round {
+            // A slow incumbent is still a valid measurement, but not a reconnect candidate.
+            incumbent = ranked
+                .iter()
+                .find(|node| Some(node.url.as_str()) == current_url.as_deref())
+                .cloned();
+            ranked.truncate(ranked.partition_point(BamDiscovery::is_usable));
+            self.ranked = ranked;
+            self.cursor = 0;
+        }
+        let scheduled = schedule != BamSchedule::Unscheduled;
         if scheduled != self.scheduled {
             self.scheduled = scheduled;
             if scheduled {
@@ -209,12 +246,25 @@ impl RegistryFollower {
             return;
         }
 
-        let state = BamDiscovery::connection_state(bam_enabled);
-        self.stalled_since = BamDiscovery::stall_since(state, self.stalled_since);
-        let stuck = self.stalled_since.elapsed() >= CONNECT_GRACE;
+        self.resync_at = BamDiscovery::resync_deadline(state, self.resync_at, now);
+        self.stalled_since = BamDiscovery::stall_since(state, self.stalled_since, now);
+        if state == BamConnectionState::Connected
+            && schedule == BamSchedule::CanSwitch
+            && now >= self.switch_at
+            && let (Some(current), Some(best)) = (incumbent, self.ranked.first())
+            && current.rtt_us.saturating_sub(best.rtt_us) >= MIN_SWITCH_GAIN_US
+            && BamDiscovery::publish(bam_url, best)
+        {
+            info!(
+                "BAM discovery switching from {} ({}, {}us) to {} ({}, {}us)",
+                current.url, current.region, current.rtt_us, best.url, best.region, best.rtt_us
+            );
+            self.switch_at = now + SWITCH_COOLDOWN;
+            return;
+        }
 
         // A node can answer the probe and still refuse the scheduler stream.
-        let current_url = bam_url.load_full();
+        let stuck = now.duration_since(self.stalled_since) >= CONNECT_GRACE;
         if stuck && BamDiscovery::on_pick(current_url.as_deref(), &self.ranked, self.cursor) {
             self.cursor = BamDiscovery::advance(self.cursor, self.ranked.len());
             if self.cursor == 0 {
@@ -226,7 +276,7 @@ impl RegistryFollower {
             && let Some(node) = self.ranked.get(self.cursor)
             && BamDiscovery::publish(bam_url, node)
         {
-            self.stalled_since = Instant::now();
+            self.stalled_since = now;
         }
     }
 }
@@ -244,7 +294,7 @@ impl BamDiscovery {
         // Discovery only runs when the configured BAM url points to a registry.
         configured_url: &Option<String>,
         bam_enabled: Arc<AtomicU8>,
-        on_leader_schedule: impl Fn() -> bool + Send + 'static,
+        schedule: impl Fn() -> BamSchedule + Send + 'static,
         runtime: &runtime::Handle,
     ) -> Option<Self> {
         let registry_url = Self::registry_url(configured_url)?;
@@ -259,14 +309,20 @@ impl BamDiscovery {
             let selection_lock = selection_lock.clone();
             async move {
                 loop {
-                    // Fetching and probing can take seconds, so check the schedule again after.
-                    follower.refresh(&bam_enabled, on_leader_schedule()).await;
-                    follower.select(
-                        &selected_url,
-                        &bam_enabled,
-                        &selection_lock,
-                        on_leader_schedule(),
-                    );
+                    let round = follower.refresh(&bam_enabled).await;
+                    let schedule = schedule();
+                    {
+                        // BamManager cannot go live between reading the connection state
+                        // and publishing a new URL under this lock.
+                        let _selection = selection_lock.lock().unwrap();
+                        follower.select(
+                            &selected_url,
+                            Self::connection_state(&bam_enabled),
+                            schedule,
+                            round,
+                            Instant::now(),
+                        );
+                    }
                     tokio::time::sleep(POLL_INTERVAL).await;
                 }
             }
@@ -320,9 +376,9 @@ impl BamDiscovery {
     }
 
     // Preserve the initial failure time across BamManager connection retries.
-    fn stall_since(state: BamConnectionState, stalled_since: Instant) -> Instant {
+    fn stall_since(state: BamConnectionState, stalled_since: Instant, now: Instant) -> Instant {
         if Self::is_live(state) {
-            Instant::now()
+            now
         } else {
             stalled_since
         }
@@ -461,7 +517,6 @@ impl BamDiscovery {
             ("responded", ranked.len() as i64, i64),
             ("usable", usable as i64, i64),
         );
-        ranked.truncate(usable);
         ranked
     }
 
@@ -661,7 +716,7 @@ mod tests {
         .cycle()
         .take(20)
         .fold(began, |since, state| {
-            BamDiscovery::stall_since(*state, since)
+            BamDiscovery::stall_since(*state, since, Instant::now())
         });
 
         assert_eq!(stalled_since, began);
@@ -689,8 +744,9 @@ mod tests {
     #[test]
     fn test_stall_clears_once_the_session_is_live() {
         let began = Instant::now().checked_sub(CONNECT_GRACE).unwrap();
-        let cleared = BamDiscovery::stall_since(BamConnectionState::Connected, began);
-        assert!(cleared > began && cleared.elapsed() < CONNECT_GRACE);
+        let now = Instant::now();
+        let cleared = BamDiscovery::stall_since(BamConnectionState::Connected, began, now);
+        assert_eq!(cleared, now);
     }
 
     #[test_case("https://registry.jito.wtf/nodes", true ; "path is a node list")]
@@ -725,7 +781,7 @@ mod tests {
         let discovery = BamDiscovery::new(
             &configured.map(str::to_owned),
             Arc::new(AtomicU8::new(BamConnectionState::Disconnected as u8)),
-            || true,
+            || BamSchedule::CanSwitch,
             runtime.handle(),
         );
 
@@ -739,7 +795,7 @@ mod tests {
         let discovery = BamDiscovery::new(
             &Some("http://127.0.0.1:1/nodes".to_string()),
             Arc::new(AtomicU8::new(BamConnectionState::Disconnected as u8)),
-            || true,
+            || BamSchedule::CanSwitch,
             runtime.handle(),
         )
         .unwrap();
@@ -804,20 +860,137 @@ mod tests {
     fn select_after_failed_connect(
         follower: &mut RegistryFollower,
         bam_url: &ArcSwap<Option<String>>,
-        scheduled: bool,
+        schedule: BamSchedule,
     ) -> Option<String> {
-        follower.stalled_since = Instant::now().checked_sub(CONNECT_GRACE).unwrap();
         follower.select(
             bam_url,
-            &AtomicU8::new(BamConnectionState::Disconnected as u8),
-            &Mutex::new(()),
-            scheduled,
+            BamConnectionState::Disconnected,
+            schedule,
+            None,
+            follower.stalled_since + CONNECT_GRACE,
         );
         (*bam_url.load_full()).clone()
     }
 
     const BEST: &str = "https://203.0.113.1:50056";
     const SECOND: &str = "https://203.0.113.2:50056";
+
+    #[test]
+    fn test_probe_deadlines_and_membership_changes() {
+        use BamConnectionState::*;
+        let mut follower = ranked_follower(&[]);
+        let now = Instant::now();
+        let served = |ip| {
+            Some(ServedNodes {
+                generated_at: None,
+                nodes: vec![served_node(ip)],
+            })
+        };
+        assert!(!follower.start_probe(None, Disconnected, now));
+        assert!(follower.start_probe(served("203.0.113.1"), Disconnected, now));
+        assert!(!follower.start_probe(None, Connected, now + Duration::from_secs(29)));
+        let retry = now + Duration::from_secs(30);
+        assert!(follower.start_probe(None, Connected, retry));
+        follower.ranked = vec![ranked_node("203.0.113.1")];
+        let due = follower.reprobe_at;
+        assert!((Duration::from_secs(150)..=Duration::from_secs(300)).contains(&(due - retry)));
+        assert!(!follower.start_probe(None, Connected, due - Duration::from_millis(1)));
+        for state in [
+            Disconnected,
+            Connecting,
+            DrainingBlockEngine,
+            BlockEngineDrained,
+        ] {
+            assert!(!follower.start_probe(None, state, due));
+        }
+        assert!(follower.start_probe(served("203.0.113.1"), Connected, due));
+        assert!(!follower.start_probe(served("203.0.113.1"), Connected, due));
+        assert!(follower.start_probe(served("203.0.113.2"), Connected, due));
+    }
+
+    fn probe_round(gain_us: u64) -> Vec<RankedNode> {
+        let best = ranked_node("203.0.113.1");
+        let mut current = ranked_node("203.0.113.2");
+        current.rtt_us += gain_us;
+        vec![best, current]
+    }
+
+    #[test]
+    fn test_only_switch_on_fresh_connected_measurements() {
+        use {BamConnectionState::*, BamSchedule::*};
+        let mut follower = ranked_follower(&["203.0.113.1", "203.0.113.2"]);
+        let url = ArcSwap::from_pointee(Some(SECOND.to_owned()));
+        let now = Instant::now();
+        for state in [
+            Disconnected,
+            Connecting,
+            DrainingBlockEngine,
+            BlockEngineDrained,
+        ] {
+            follower.select(&url, state, CanSwitch, Some(probe_round(5_000)), now);
+            assert_eq!(url.load().as_deref(), Some(SECOND));
+        }
+        follower.select(&url, Connected, ConnectOnly, Some(probe_round(5_000)), now);
+        assert_eq!(url.load().as_deref(), Some(SECOND));
+        follower.select(&url, Connected, CanSwitch, None, now);
+        assert_eq!(url.load().as_deref(), Some(SECOND));
+        for round in [
+            vec![],
+            vec![ranked_node("203.0.113.1")],
+            probe_round(0),
+            probe_round(999),
+        ] {
+            follower.select(&url, Connected, CanSwitch, Some(round), now);
+            assert_eq!(url.load().as_deref(), Some(SECOND));
+        }
+        follower.select(&url, Connected, CanSwitch, Some(probe_round(1_000)), now);
+        assert_eq!(url.load().as_deref(), Some(BEST));
+    }
+
+    #[test]
+    fn test_slow_incumbent_can_be_replaced_but_not_reselected() {
+        let mut follower = ranked_follower(&["203.0.113.1", "203.0.113.2"]);
+        let url = ArcSwap::from_pointee(Some(SECOND.to_owned()));
+        follower.select(
+            &url,
+            BamConnectionState::Connected,
+            BamSchedule::CanSwitch,
+            Some(probe_round(30_000)),
+            Instant::now(),
+        );
+        assert_eq!(url.load().as_deref(), Some(BEST));
+        assert_eq!(
+            select_after_failed_connect(&mut follower, &url, BamSchedule::CanSwitch).as_deref(),
+            Some(BEST)
+        );
+    }
+
+    #[test]
+    fn test_failed_switch_falls_back_without_bypassing_cooldown() {
+        use {BamConnectionState::*, BamSchedule::*};
+        let mut follower = ranked_follower(&["203.0.113.1", "203.0.113.2"]);
+        let url = ArcSwap::from_pointee(Some(SECOND.to_owned()));
+        let now = Instant::now();
+        let mut round = probe_round(10_000);
+        round[1].region = "ams".to_owned();
+        for (seconds, state, schedule, fresh, expected) in [
+            (0, Connected, CanSwitch, true, BEST),
+            (19, Connecting, ConnectOnly, false, BEST),
+            (20, Disconnected, ConnectOnly, false, SECOND),
+            (599, Connected, CanSwitch, true, SECOND),
+            (600, Connected, CanSwitch, false, SECOND),
+            (600, Connected, CanSwitch, true, BEST),
+        ] {
+            follower.select(
+                &url,
+                state,
+                schedule,
+                fresh.then(|| round.clone()),
+                now + Duration::from_secs(seconds),
+            );
+            assert_eq!(url.load().as_deref(), Some(expected), "after {seconds}s");
+        }
+    }
 
     #[test]
     fn test_selection_follows_the_leader_schedule() {
@@ -828,14 +1001,14 @@ mod tests {
 
         // An unscheduled validator publishes nothing and stays on the best node.
         for _ in 0..5 {
-            assert_eq!(select(false), None);
+            assert_eq!(select(BamSchedule::Unscheduled), None);
         }
-        assert_eq!(select(true).as_deref(), Some(BEST));
-        assert_eq!(select(true).as_deref(), Some(SECOND));
+        assert_eq!(select(BamSchedule::ConnectOnly).as_deref(), Some(BEST));
+        assert_eq!(select(BamSchedule::ConnectOnly).as_deref(), Some(SECOND));
 
         // Leaving the schedule drops the pick and rewinds to the best node.
-        assert_eq!(select(false), None);
-        assert_eq!(select(true).as_deref(), Some(BEST));
+        assert_eq!(select(BamSchedule::Unscheduled), None);
+        assert_eq!(select(BamSchedule::ConnectOnly).as_deref(), Some(BEST));
     }
 
     #[tokio::test]
