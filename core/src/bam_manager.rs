@@ -20,7 +20,7 @@ use {
             BamConnection, MAX_DURATION_BETWEEN_NODE_HEARTBEATS, WAIT_TO_RECONNECT_DURATION,
         },
         bam_dependencies::{BamConnectionState, BamDependencies, BamOutboundMessage},
-        bam_discovery::{BamDiscovery, BamUrl},
+        bam_discovery::{BamDiscovery, BamSchedule, BamUrl},
         proxy::{block_engine_stage::BlockBuilderFeeInfo, error_chain},
     },
     arc_swap::ArcSwap,
@@ -29,7 +29,7 @@ use {
         bam_api::ConfigResponse,
         bam_types::{LeaderState, Socket},
     },
-    solana_clock::Epoch,
+    solana_clock::{Epoch, Slot},
     solana_cluster_type::ClusterType,
     solana_gossip::cluster_info::ClusterInfo,
     solana_ledger::leader_schedule_cache::LeaderScheduleCache,
@@ -46,6 +46,9 @@ use {
 const RUNTIME_SHUTDOWN_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(1);
 
 const STALE_ATTEMPT_POLL_INTERVAL: std::time::Duration = std::time::Duration::from_millis(10);
+
+// At 200ms per slot, allow 40 slots for node admission, 100 for failover, and 10 for slack.
+const SWITCH_GUARD_SLOTS: Slot = 150;
 
 /// Reports a failed connect when its node or error changes, else at most once a minute.
 #[derive(Default)]
@@ -177,6 +180,7 @@ impl BamManager {
                 let cluster_info = dependencies.cluster_info.clone();
                 let leader_schedule_cache = dependencies.leader_schedule_cache.clone();
                 let sharable_banks = dependencies.sharable_banks.clone();
+                let leader_state = shared_leader_state.clone();
                 let follow_url = latest_bam_url.as_ref().as_ref().map(|configured| {
                     Self::resolve_bam_url(configured, sharable_banks.working().cluster_type())
                 });
@@ -184,10 +188,13 @@ impl BamManager {
                     &follow_url,
                     dependencies.bam_enabled.clone(),
                     move || {
-                        Self::on_leader_schedule(
+                        let bank = sharable_banks.working();
+                        Self::discovery_schedule(
                             &leader_schedule_cache,
-                            sharable_banks.working().epoch(),
+                            bank.epoch(),
+                            bank.slot(),
                             &cluster_info.id(),
+                            leader_state.load().working_bank().is_some(),
                         )
                     },
                     runtime.handle(),
@@ -446,6 +453,29 @@ impl BamManager {
             );
         }
         resolved.to_string()
+    }
+
+    fn discovery_schedule(
+        cache: &LeaderScheduleCache,
+        epoch: Epoch,
+        slot: Slot,
+        identity: &Pubkey,
+        active_bank: bool,
+    ) -> BamSchedule {
+        if !Self::on_leader_schedule(cache, epoch, identity) {
+            return BamSchedule::Unscheduled;
+        }
+        // A missing schedule across an epoch boundary cannot rule out a leader slot.
+        if active_bank
+            || (slot..=slot.saturating_add(SWITCH_GUARD_SLOTS)).any(|slot| {
+                cache
+                    .slot_leader_at(slot, None)
+                    .is_none_or(|leader| leader.id == *identity)
+            })
+        {
+            return BamSchedule::ConnectOnly;
+        }
+        BamSchedule::CanSwitch
     }
 
     // Matches the check BAM nodes run when a validator authenticates.
@@ -757,6 +787,40 @@ mod tests {
             bank.epoch() + 100,
             &leader
         ));
+    }
+
+    #[test]
+    fn test_switch_guard_includes_current_slot_and_crosses_epochs() {
+        use {
+            solana_epoch_schedule::EpochSchedule,
+            solana_leader_schedule::{LeaderSchedule, SlotLeader},
+            std::num::NonZeroUsize,
+        };
+        let mut genesis = create_genesis_config(10_000);
+        genesis.genesis_config.epoch_schedule = EpochSchedule::custom(256, 256, false);
+        let bank = Bank::new_for_tests(&genesis.genesis_config);
+        let cache = LeaderScheduleCache::new_from_bank(&bank);
+        let leader = SlotLeader::new_unique();
+        // The validator leads slots 0 and 260.
+        for (epoch, index) in [(0, 0), (1, 4)] {
+            let mut slots = vec![SlotLeader::new_unique(); 256];
+            slots[index] = leader;
+            let schedule = LeaderSchedule::new_from_schedule(slots, NonZeroUsize::MIN);
+            cache
+                .cached_schedules
+                .write()
+                .unwrap()
+                .0
+                .insert(epoch, Arc::new(schedule));
+        }
+        let check =
+            |slot, active| BamManager::discovery_schedule(&cache, 0, slot, &leader.id, active);
+        assert_eq!(check(0, false), BamSchedule::ConnectOnly);
+        assert_eq!(check(109, false), BamSchedule::CanSwitch);
+        assert_eq!(check(109, true), BamSchedule::ConnectOnly);
+        assert_eq!(check(110, false), BamSchedule::ConnectOnly);
+        cache.cached_schedules.write().unwrap().0.remove(&1);
+        assert_eq!(check(109, false), BamSchedule::ConnectOnly);
     }
 
     #[test]
