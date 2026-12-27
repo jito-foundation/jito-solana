@@ -76,7 +76,20 @@ type ParsedTransactions = SmallVec<
 enum PacketVerificationError {
     Oversized,
     Failed,
+    InvalidSignature,
     Consumed,
+}
+
+/// The reply for the first packet that failed verification, if any.
+fn verification_failure(results: &[PacketVerificationResult]) -> Option<Reason> {
+    results.iter().enumerate().find_map(|(index, result)| {
+        Some(match result.as_ref().err()? {
+            PacketVerificationError::InvalidSignature => {
+                transaction_error(index, TransactionErrorReason::SignatureFailure)
+            }
+            _ => deserialization_error(index, DeserializationErrorReason::SanitizeError),
+        })
+    })
 }
 
 fn deserialization_error(index: usize, reason: DeserializationErrorReason) -> Reason {
@@ -250,17 +263,9 @@ impl BamReceiveAndBuffer {
 
                         // Every packet in the batch went through sigverify.
                         metrics.sigverify_metrics.total_packets_verified += packet_count;
-                        if let Some(index) =
-                            verified_batch.iter().position(|result| result.is_err())
-                        {
+                        if let Some(reason) = verification_failure(verified_batch) {
                             stats.num_dropped_on_parsing_and_sanitization += 1;
-                            return Err((
-                                deserialization_error(
-                                    index,
-                                    DeserializationErrorReason::SanitizeError,
-                                ),
-                                seq_id,
-                            ));
+                            return Err((reason, seq_id));
                         }
 
                         metrics.sigverify_metrics.total_batches_verified += 1;
@@ -372,22 +377,46 @@ impl BamReceiveAndBuffer {
             }
 
             // Checks 1-2: Load runtime metadata and addresses, then validate account locks.
-            let (result, duration_us) = measure_us!(translate_sanitized_to_runtime_view(
-                view,
-                root_bank,
-                transaction_account_lock_limits,
-                None,
-            ));
+            let account_limit = match view.version() {
+                TransactionVersion::Legacy => transaction_account_lock_limits.legacy,
+                TransactionVersion::V0 => transaction_account_lock_limits.v0,
+                TransactionVersion::V1 => transaction_account_lock_limits.v1,
+            };
+            let too_many_accounts = usize::from(view.total_num_accounts()) > account_limit;
+            // Load the addresses here because the translation doesn't say why a lookup failed. It
+            // rejects too many accounts before looking any up.
+            let (result, duration_us) = measure_us!(
+                (!too_many_accounts)
+                    .then(|| root_bank.load_addresses_for_view(&view))
+                    .transpose()
+                    .map(|addresses| translate_sanitized_to_runtime_view(
+                        view,
+                        root_bank,
+                        transaction_account_lock_limits,
+                        addresses,
+                    ))
+            );
             metrics.resolution_us += duration_us;
+            let result = match result {
+                Ok(result) => result,
+                Err(err) => {
+                    failure_stats.num_dropped_on_parsing_and_sanitization = 1;
+                    let reason = convert_txn_error_to_proto(err.into());
+                    failure = Some(transaction_error(index, reason));
+                    break;
+                }
+            };
             let (view, deactivation_slot) = match result {
                 Ok(translated) => translated,
-                // Duplicate keys fail runtime construction as a sanitize error first.
+                // Lock validation fails on too many accounts or on duplicate ones.
                 Err(PacketHandlingError::LockValidation) => {
                     failure_stats.num_dropped_on_lock_validation = 1;
-                    failure = Some(transaction_error(
-                        index,
-                        TransactionErrorReason::TooManyAccountLocks,
-                    ));
+                    let reason = if too_many_accounts {
+                        TransactionErrorReason::TooManyAccountLocks
+                    } else {
+                        TransactionErrorReason::AccountLoadedTwice
+                    };
+                    failure = Some(transaction_error(index, reason));
                     break;
                 }
                 Err(_) => {
@@ -481,9 +510,9 @@ impl BamReceiveAndBuffer {
             if is_blacklisted {
                 stats.num_dropped_on_filter_key += 1;
                 return (
-                    Err(transaction_error(
+                    Err(deserialization_error(
                         index,
-                        TransactionErrorReason::SanitizeFailure,
+                        DeserializationErrorReason::FilterFailure,
                     )),
                     stats,
                 );
@@ -637,7 +666,7 @@ impl BamReceiveAndBuffer {
                         return Err(PacketVerificationError::Failed);
                     };
                     if !verify_transaction_view_signatures(&view) {
-                        return Err(PacketVerificationError::Failed);
+                        return Err(PacketVerificationError::InvalidSignature);
                     }
                     Ok(view)
                 })
@@ -920,18 +949,23 @@ pub(crate) mod tests {
                 transaction_scheduler::transaction_state_container::StateContainer,
             },
         },
+        agave_feature_set::{
+            increase_tx_v1_account_lock_limit_96, increase_tx_v1_account_lock_limit_128,
+        },
         ahash::HashSetExt,
         crossbeam_channel::unbounded,
         jito_protos::proto::bam_types::{
             AtomicTxnBatchResult, NotCommitted, atomic_txn_batch_result,
         },
+        solana_account::AccountSharedData,
+        solana_address_lookup_table_interface::state::{AddressLookupTable, LookupTableMeta},
         solana_compute_budget_interface::ComputeBudgetInstruction,
         solana_hash::Hash,
         solana_instruction::Instruction,
         solana_keypair::Keypair,
         solana_leader_schedule::SlotLeader,
         solana_ledger::genesis_utils::GenesisConfigInfo,
-        solana_message::{Message, VersionedMessage, v1},
+        solana_message::{AddressLookupTableAccount, Message, VersionedMessage, v0, v1},
         solana_poh::poh_recorder::LeaderState,
         solana_pubkey::Pubkey,
         solana_runtime::{bank::Bank, bank_forks::BankForks},
@@ -940,7 +974,10 @@ pub(crate) mod tests {
         solana_signer::Signer,
         solana_system_transaction::transfer,
         solana_transaction::{Transaction, versioned::VersionedTransaction},
-        std::sync::{RwLock, atomic::AtomicU8},
+        std::{
+            borrow::Cow,
+            sync::{RwLock, atomic::AtomicU8},
+        },
     };
 
     pub(crate) fn test_bank_forks() -> (Arc<RwLock<BankForks>>, Keypair) {
@@ -1176,15 +1213,8 @@ pub(crate) mod tests {
                             .by_ref()
                             .take(packet_count)
                             .collect::<Vec<_>>();
-                        if let Some(index) = batch_results.iter().position(|result| result.is_err())
-                        {
-                            return Err((
-                                deserialization_error(
-                                    index,
-                                    DeserializationErrorReason::SanitizeError,
-                                ),
-                                seq_id,
-                            ));
+                        if let Some(reason) = verification_failure(&batch_results) {
+                            return Err((reason, seq_id));
                         }
                         Ok((batch_results, revert_on_error, seq_id, max_schedule_slot))
                     },
@@ -1827,9 +1857,9 @@ pub(crate) mod tests {
 
         assert_eq!(
             result.err(),
-            Some(transaction_error(
+            Some(deserialization_error(
                 0,
-                TransactionErrorReason::SanitizeFailure
+                DeserializationErrorReason::FilterFailure
             ))
         );
         assert_eq!(stats.num_dropped_on_filter_key, 1);
@@ -1899,6 +1929,50 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn test_parse_batch_rejects_invalid_account_locks() {
+        let (bank_forks, payer) = test_bank_forks();
+        let root = bank_forks.read().unwrap().root_bank();
+        let mut bank = Bank::new_from_parent(root.clone(), SlotLeader::new_unique(), 1);
+        bank.deactivate_feature(&increase_tx_v1_account_lock_limit_96::id());
+        bank.deactivate_feature(&increase_tx_v1_account_lock_limit_128::id());
+        let limit = bank.get_transaction_account_lock_limits().v1;
+
+        // The payer, the program and the instruction's accounts.
+        let message = |num_accounts: usize| {
+            let accounts = (2..num_accounts)
+                .map(|_| solana_instruction::AccountMeta::new_readonly(Pubkey::new_unique(), false))
+                .collect();
+            v1::Message::try_compile_with_config(
+                &payer.pubkey(),
+                &[Instruction::new_with_bytes(
+                    solana_system_interface::program::ID,
+                    &[],
+                    accounts,
+                )],
+                bank.last_blockhash(),
+                v1::TransactionConfig::empty(),
+            )
+            .unwrap()
+        };
+        let mut duplicate = message(limit);
+        duplicate.account_keys[2] = duplicate.account_keys[1];
+        for (message, expected) in [
+            (
+                message(limit + 1),
+                TransactionErrorReason::TooManyAccountLocks,
+            ),
+            (duplicate, TransactionErrorReason::AccountLoadedTwice),
+        ] {
+            let transaction =
+                VersionedTransaction::try_new(VersionedMessage::V1(message), &[&payer]).unwrap();
+            let batch = batch_with_transaction(&transaction);
+            let (result, stats) = parse_single_batch(batch, (&root, &bank), &HashSet::new(), true);
+            assert_eq!(result.err(), Some(transaction_error(0, expected)));
+            assert_eq!(stats.num_dropped_on_lock_validation, 1);
+        }
+    }
+
+    #[test]
     fn nonce_rotation_intake_prechecks() {
         use {
             super::super::bam_utils::tests::{
@@ -1948,5 +2022,114 @@ pub(crate) mod tests {
                 assert_eq!(stats.num_dropped_on_age, 0);
             }
         }
+    }
+
+    #[test]
+    fn test_batch_verify_reports_bad_signatures() {
+        let transaction = transfer(&Keypair::new(), &Pubkey::new_unique(), 1, Hash::default());
+        let valid = wincode::serialize(&transaction).unwrap();
+        let mut bad_signature = valid.clone();
+        // The first signature follows its one-byte count.
+        bad_signature[1] ^= 1;
+        let truncated = valid[..valid.len() - 1].to_vec();
+        for (data, expected) in [
+            (valid.clone(), None),
+            (
+                bad_signature,
+                Some(transaction_error(
+                    1,
+                    TransactionErrorReason::SignatureFailure,
+                )),
+            ),
+            (
+                truncated,
+                Some(deserialization_error(
+                    1,
+                    DeserializationErrorReason::SanitizeError,
+                )),
+            ),
+        ] {
+            let batch = AtomicTxnBatch {
+                seq_id: 7,
+                packets: [valid.clone(), data]
+                    .map(|data| Packet {
+                        data: data.into(),
+                        ..revert_on_error_packet()
+                    })
+                    .to_vec(),
+                max_schedule_slot: Slot::MAX,
+            };
+            let mut metrics = BamReceiveAndBufferMetrics::default();
+            let (mut results, _) = run_batch_verify(vec![batch], 0, &mut metrics);
+            let failure = results.pop().unwrap().err();
+            assert_eq!(failure, expected.map(|reason| (reason, 7)));
+        }
+    }
+
+    #[test_case::test_case(false, false, 0, Some(TransactionErrorReason::AddressLookupTableNotFound); "missing")]
+    #[test_case::test_case(false, true, 0, Some(TransactionErrorReason::AddressLookupTableNotFound); "not_rooted_yet")]
+    #[test_case::test_case(true, true, 1, Some(TransactionErrorReason::InvalidAddressLookupTableIndex); "bad_index")]
+    #[test_case::test_case(true, true, 0, None; "resolves")]
+    fn test_parse_batch_reports_lookup_failures(
+        on_root: bool,
+        on_working: bool,
+        lookup_index: u8,
+        expected: Option<TransactionErrorReason>,
+    ) {
+        let (bank_forks, payer) = test_bank_forks();
+        // A table's addresses are usable only after the slot that added them, slot 0 here.
+        let root = child_bank(&bank_forks.read().unwrap().root_bank(), 1);
+        let recipient = Pubkey::new_unique();
+        let table = AddressLookupTableAccount {
+            key: Pubkey::new_unique(),
+            addresses: vec![recipient],
+        };
+        let data = AddressLookupTable {
+            meta: LookupTableMeta::default(),
+            addresses: Cow::Borrowed(&table.addresses),
+        }
+        .serialize_for_tests()
+        .unwrap();
+        let account = AccountSharedData::new_with_data(
+            1_000_000_000,
+            data,
+            &solana_sdk_ids::address_lookup_table::id(),
+        );
+        if on_root {
+            root.store_account(&table.key, &account);
+        }
+        let bank = child_bank(&root, 2);
+        if on_working {
+            bank.store_account(&table.key, &account);
+        }
+
+        let mut message = v0::Message::try_compile(
+            &payer.pubkey(),
+            &[solana_system_interface::instruction::transfer(
+                &payer.pubkey(),
+                &recipient,
+                1,
+            )],
+            &[table],
+            bank.last_blockhash(),
+        )
+        .unwrap();
+        message.address_table_lookups[0].writable_indexes = vec![lookup_index];
+        let transaction =
+            VersionedTransaction::try_new(VersionedMessage::V0(message), &[&payer]).unwrap();
+        let (result, stats) = parse_single_batch(
+            batch_with_transaction(&transaction),
+            (&root, &bank),
+            &HashSet::new(),
+            true,
+        );
+        assert_eq!(
+            stats.num_dropped_on_parsing_and_sanitization,
+            usize::from(expected.is_some())
+        );
+        assert_eq!(
+            result.err(),
+            expected.map(|reason| transaction_error(0, reason))
+        );
     }
 }
