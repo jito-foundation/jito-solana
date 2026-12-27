@@ -160,7 +160,7 @@ impl BlockEngineStage {
         local_block_engine_config: &BlockEngineConfig,
     ) -> crate::proxy::Result<()> {
         if ctx.bam_enabled.load(Ordering::Acquire) > BamConnectionState::Connecting as u8 {
-            tokio::time::sleep(Duration::from_millis(1000)).await;
+            Self::wait_while_bam_connected(ctx, local_block_engine_config).await;
             return Ok(());
         }
 
@@ -215,27 +215,7 @@ impl BlockEngineStage {
         endpoint: Endpoint,
         local_block_engine_config: &BlockEngineConfig,
     ) -> crate::proxy::Result<()> {
-        let endpoints = Self::get_block_engine_endpoints(&endpoint).await?;
-        let candidates = Self::probe_and_rank_endpoints(endpoints.regioned_endpoints).await;
-        let candidates = if candidates.is_empty() {
-            let Some(global) = endpoints.global_endpoint else {
-                return Err(ProxyError::BlockEngineEndpointError(
-                    "Block engine configuration failed: no reachable endpoints found".to_owned(),
-                ));
-            };
-
-            ahash::HashMap::from_iter([(
-                global.block_engine_url,
-                (
-                    Self::resolve_shredstream_receiver_address(
-                        &global.shredstream_receiver_address,
-                    ),
-                    u64::MAX,
-                ),
-            )])
-        } else {
-            candidates
-        };
+        let candidates = Self::find_candidates(&endpoint, local_block_engine_config).await?;
 
         // try connecting to best block engine
         let endpoint_count = candidates.len();
@@ -299,6 +279,80 @@ impl BlockEngineStage {
         Err(ProxyError::BlockEngineEndpointError(format!(
             "autoconfig failed: all {endpoint_count} candidate endpoints failed to connect",
         )))
+    }
+
+    /// Returns within a second of BAM leaving. Connecting to a Block Engine is what sets the
+    /// Shredstream address, so if BAM connected first, this looks the address up instead.
+    async fn wait_while_bam_connected(ctx: &StageContext, config: &BlockEngineConfig) {
+        const LOOKUP_INTERVAL: Duration = Duration::from_secs(60);
+
+        let bam_leaves = async {
+            while ctx.bam_enabled.load(Ordering::Acquire) > BamConnectionState::Connecting as u8
+                && ctx.block_engine_config.load().as_ref() == config
+                && !ctx.exit.load(Ordering::Relaxed)
+            {
+                sleep(Duration::from_secs(1)).await;
+            }
+        };
+        let look_up_address = async {
+            while ctx.shredstream_receiver_address.load().is_none() {
+                match Self::find_shredstream_receiver_address(config).await {
+                    Ok(address) => {
+                        info!("Shredstream socket while BAM is connected: {address:?}");
+                        ctx.shredstream_receiver_address.store(Arc::new(address));
+                    }
+                    Err(e) => {
+                        report_proxy_error(e, "block engine", "block_engine_stage-proxy_error")
+                    }
+                }
+                sleep(LOOKUP_INTERVAL).await;
+            }
+            std::future::pending::<()>().await
+        };
+        tokio::select! {
+            () = bam_leaves => {}
+            () = look_up_address => {}
+        }
+    }
+
+    /// The Shredstream address of the lowest-latency Block Engine that has one.
+    async fn find_shredstream_receiver_address(
+        config: &BlockEngineConfig,
+    ) -> crate::proxy::Result<Option<SocketAddr>> {
+        let endpoint = Self::get_endpoint(&config.block_engine_url)?;
+        Ok(Self::find_candidates(&endpoint, config)
+            .await?
+            .into_values()
+            .filter_map(|(address, latency_us)| Some((latency_us, address?)))
+            .min()
+            .map(|(_latency_us, address)| address))
+    }
+
+    /// The reachable regional Block Engines, or the global one if there are none or autoconfig is
+    /// off.
+    async fn find_candidates(
+        endpoint: &Endpoint,
+        config: &BlockEngineConfig,
+    ) -> crate::proxy::Result<ahash::HashMap<String, (Option<SocketAddr>, u64)>> {
+        let endpoints = Self::get_block_engine_endpoints(endpoint).await?;
+        if !config.disable_block_engine_autoconfig {
+            let candidates = Self::probe_and_rank_endpoints(endpoints.regioned_endpoints).await;
+            if !candidates.is_empty() {
+                return Ok(candidates);
+            }
+        }
+        let Some(global) = endpoints.global_endpoint else {
+            return Err(ProxyError::BlockEngineEndpointError(
+                "Block engine configuration failed: no reachable endpoints found".to_owned(),
+            ));
+        };
+        Ok(ahash::HashMap::from_iter([(
+            global.block_engine_url,
+            (
+                Self::resolve_shredstream_receiver_address(&global.shredstream_receiver_address),
+                u64::MAX,
+            ),
+        )]))
     }
 
     fn map_bam_enabled(bam_enabled: &Arc<AtomicU8>, err: ProxyError) -> ProxyError {
@@ -732,7 +786,151 @@ impl BlockEngineStage {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use {
+        super::*,
+        crate::banking_channels::channel_for_test,
+        block_engine::{
+            BlockBuilderFeeInfoResponse, GetBlockEngineEndpointResponse, SubscribeBundlesRequest,
+            SubscribeBundlesResponse, SubscribePacketsRequest, SubscribePacketsResponse,
+            block_engine_validator_server::{BlockEngineValidator, BlockEngineValidatorServer},
+        },
+        solana_gossip::contact_info::ContactInfo,
+        solana_keypair::Keypair,
+        solana_net_utils::SocketAddrSpace,
+        solana_signer::Signer,
+        test_case::test_case,
+        tonic::{Request, Response, Status, transport::Server},
+    };
+
+    /// Lists its endpoints and refuses everything else.
+    struct EndpointServer(GetBlockEngineEndpointResponse);
+
+    #[tonic::async_trait]
+    impl BlockEngineValidator for EndpointServer {
+        type SubscribePacketsStream = tokio_stream::Empty<Result<SubscribePacketsResponse, Status>>;
+        type SubscribeBundlesStream = tokio_stream::Empty<Result<SubscribeBundlesResponse, Status>>;
+
+        async fn subscribe_packets(
+            &self,
+            _request: Request<SubscribePacketsRequest>,
+        ) -> Result<Response<Self::SubscribePacketsStream>, Status> {
+            Err(Status::unimplemented(""))
+        }
+
+        async fn subscribe_bundles(
+            &self,
+            _request: Request<SubscribeBundlesRequest>,
+        ) -> Result<Response<Self::SubscribeBundlesStream>, Status> {
+            Err(Status::unimplemented(""))
+        }
+
+        async fn get_block_builder_fee_info(
+            &self,
+            _request: Request<BlockBuilderFeeInfoRequest>,
+        ) -> Result<Response<BlockBuilderFeeInfoResponse>, Status> {
+            Err(Status::unimplemented(""))
+        }
+
+        async fn get_block_engine_endpoints(
+            &self,
+            _request: Request<GetBlockEngineEndpointRequest>,
+        ) -> Result<Response<GetBlockEngineEndpointResponse>, Status> {
+            Ok(Response::new(self.0.clone()))
+        }
+    }
+
+    fn context_with_bam_connected(config: BlockEngineConfig) -> StageContext {
+        let keypair = Arc::new(Keypair::new());
+        StageContext {
+            block_engine_config: Arc::new(ArcSwap::from_pointee(config)),
+            cluster_info: Arc::new(ClusterInfo::new(
+                ContactInfo::new_localhost(&keypair.pubkey(), 0),
+                keypair,
+                SocketAddrSpace::Unspecified,
+            )),
+            bundle_tx: crossbeam_channel::unbounded().0,
+            packet_tx: agave_wake_channel::unbounded().0,
+            banking_packet_sender: channel_for_test().0,
+            exit: Arc::default(),
+            block_builder_fee_info: Arc::default(),
+            shredstream_receiver_address: Arc::default(),
+            bam_enabled: Arc::new(AtomicU8::new(BamConnectionState::Connected as u8)),
+        }
+    }
+
+    #[test_case(false, "127.0.0.1:2"; "best region")]
+    #[test_case(true, "127.0.0.1:1"; "global without autoconfig")]
+    #[tokio::test]
+    async fn shredstream_address_is_looked_up_while_bam_is_connected(
+        disable_block_engine_autoconfig: bool,
+        expected: &str,
+    ) {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let block_engine_url = format!("http://{}", listener.local_addr().unwrap());
+        let endpoint = |shredstream: &str| BlockEngineEndpoint {
+            block_engine_url: block_engine_url.clone(),
+            shredstream_receiver_address: shredstream.to_string(),
+        };
+        let server =
+            BlockEngineValidatorServer::new(EndpointServer(GetBlockEngineEndpointResponse {
+                global_endpoint: Some(endpoint("127.0.0.1:1")),
+                regioned_endpoints: vec![endpoint("127.0.0.1:2")],
+            }));
+        tokio::spawn(
+            Server::builder()
+                .add_service(server)
+                .serve_with_incoming(tokio_stream::wrappers::TcpListenerStream::new(listener)),
+        );
+        let ctx = context_with_bam_connected(BlockEngineConfig {
+            disable_block_engine_autoconfig,
+            ..config(&block_engine_url)
+        });
+        let config = ctx.block_engine_config.load_full();
+
+        let bam_leaves_once_set = async {
+            while ctx.shredstream_receiver_address.load().is_none() {
+                sleep(Duration::from_millis(10)).await;
+            }
+            ctx.bam_enabled
+                .store(BamConnectionState::Disconnected as u8, Ordering::Release);
+        };
+        let (result, ()) = timeout(CONNECTION_TIMEOUT, async {
+            tokio::join!(
+                BlockEngineStage::connect_auth_and_stream_maybe_autoconfig(&ctx, &config),
+                bam_leaves_once_set
+            )
+        })
+        .await
+        .unwrap();
+        result.unwrap();
+        assert_eq!(
+            **ctx.shredstream_receiver_address.load(),
+            Some(expected.parse().unwrap())
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn hung_shredstream_lookup_does_not_delay_the_fallback_from_bam() {
+        // Never answers.
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let ctx = context_with_bam_connected(config(&url));
+        let config = ctx.block_engine_config.load_full();
+
+        let start = tokio::time::Instant::now();
+        let bam_leaves = async {
+            sleep(Duration::from_millis(1500)).await;
+            ctx.bam_enabled
+                .store(BamConnectionState::Disconnected as u8, Ordering::Release);
+        };
+        let (result, ()) = tokio::join!(
+            BlockEngineStage::connect_auth_and_stream_maybe_autoconfig(&ctx, &config),
+            bam_leaves
+        );
+        result.unwrap();
+        assert!(start.elapsed() < Duration::from_secs(3));
+        assert!(ctx.shredstream_receiver_address.load().is_none());
+    }
 
     fn config(block_engine_url: &str) -> BlockEngineConfig {
         BlockEngineConfig {
