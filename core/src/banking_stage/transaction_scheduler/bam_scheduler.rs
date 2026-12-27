@@ -12,7 +12,7 @@ use {
     crate::{
         bam_dependencies::{BamOutboundMessage, TipProcessingDependencies, TipProgramsError},
         banking_stage::{
-            consumer::Consumer,
+            consumer::{Consumer, SERIALIZED_ENTRIES_OVERHEAD},
             qos_service::QosService,
             scheduler_messages::{
                 ConsumeWork, FinishedConsumeWork, NotCommittedReason, TransactionBatchId,
@@ -409,7 +409,7 @@ impl<Tx: TransactionWithMeta> BamScheduler<Tx> {
 
             // Insertion checked slot expiry; a slot change drains the graph and pending head.
             // Validate borrowed transactions before allocating or acquiring a work object.
-            let check_error = {
+            let not_committed_reason = {
                 let mut txns = SmallVec::<[&Tx; MAX_PACKETS_PER_BUNDLE]>::new();
                 let missing =
                     batch
@@ -423,9 +423,22 @@ impl<Tx: TransactionWithMeta> BamScheduler<Tx> {
                             txns.push(tx);
                             None
                         });
-                missing.or_else(|| self.check_transactions(admission_bank, &txns, false))
+                missing
+                    .or_else(|| self.check_transactions(admission_bank, &txns, false))
+                    .map(|(index, err)| (index, NotCommittedReason::Error(err)))
+                    .or_else(|| {
+                        // Without room for its entry, the batch would execute and then fail to
+                        // record.
+                        let entry_bytes =
+                            txns.iter().fold(SERIALIZED_ENTRIES_OVERHEAD, |bytes, tx| {
+                                bytes + tx.serialized_size() as u64
+                            });
+                        let budget = admission_bank.entry_bytes_budget();
+                        (budget.consumed() + entry_bytes > budget.slot_limit())
+                            .then_some((0, NotCommittedReason::PohTimeout))
+                    })
             };
-            if let Some((index, err)) = check_error {
+            if let Some((index, reason)) = not_committed_reason {
                 self.num_cleaned += 1;
                 self.insertion_to_prio_graph_time.remove(&seq_id);
                 container.remove_by_id(id.id);
@@ -433,7 +446,7 @@ impl<Tx: TransactionWithMeta> BamScheduler<Tx> {
                 send_result(
                     &self.response_sender,
                     seq_id,
-                    Self::not_committed_result(index, NotCommittedReason::Error(err)),
+                    Self::not_committed_result(index, reason),
                 );
                 continue;
             }
@@ -891,6 +904,7 @@ mod tests {
         },
         solana_compute_budget_interface::ComputeBudgetInstruction,
         solana_cost_model::cost_tracker::{CostTrackerError, CostTrackerLimits},
+        solana_entry::entry::Entry,
         solana_hash::Hash,
         solana_keypair::Keypair,
         solana_message::Message,
@@ -1521,6 +1535,59 @@ mod tests {
         }
         test.receive_completed(&mut container);
         (test, container, bank)
+    }
+
+    #[test_case::test_case(1; "single")]
+    #[test_case::test_case(2; "atomic")]
+    fn test_batch_without_entry_room_is_rejected_before_dispatch(batch_len: usize) {
+        for (bytes_short, num_dispatched) in [(0, 1), (1, 0)] {
+            let (bank_forks, _) = test_bank_forks();
+            let bank = bank_forks.read().unwrap().working_bank();
+            let mut test = create_test_scheduler(&bank_forks);
+            test.scheduler.extra_checks_enabled = false;
+            let transactions = std::iter::repeat_with(|| {
+                prioritized_tranfers(&Keypair::new(), [Pubkey::new_unique()], 1000, 0)
+            })
+            .take(batch_len)
+            .collect_vec();
+            let entries = vec![Entry {
+                num_hashes: 0,
+                hash: Hash::default(),
+                transactions: transactions
+                    .iter()
+                    .map(|tx| tx.to_versioned_transaction())
+                    .collect(),
+            }];
+            let entry_bytes = wincode::serialized_size(&entries).unwrap();
+            let budget = bank.entry_bytes_budget();
+            budget
+                .reserve(budget.slot_limit() - entry_bytes + bytes_short)
+                .unwrap();
+            let block_cost = bank.read_cost_tracker().unwrap().block_cost();
+
+            let mut container = TransactionStateContainer::with_capacity(10);
+            insert_admission_batch(&mut container, transactions, 7);
+            test.receive_completed(&mut container);
+            assert_eq!(test.schedule(&mut container), num_dispatched);
+            assert_eq!(test.consume_work_receiver.len(), num_dispatched);
+            if num_dispatched == 0 {
+                assert_eq!(
+                    next_not_committed(&mut test.response_receiver),
+                    (
+                        7,
+                        Reason::SchedulingError(SchedulingError::PohTimeout as i32)
+                    )
+                );
+                assert_eq!(
+                    bank.read_cost_tracker().unwrap().block_cost(),
+                    block_cost,
+                    "a rejected batch must not hold block space"
+                );
+                assert_eq!(container.buffer_size(), 0);
+                assert!(test.scheduler.prio_graph.is_empty());
+            }
+            assert!(test.response_receiver.try_recv().is_err());
+        }
     }
 
     #[test]
