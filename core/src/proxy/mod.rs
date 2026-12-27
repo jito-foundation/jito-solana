@@ -16,7 +16,8 @@ pub mod fetch_stage_manager;
 pub mod relayer_stage;
 
 use {
-    crate::proto_packet_to_packet,
+    crate::{proto_packet_to_packet, tonic_endpoint},
+    reqwest::Url,
     solana_perf::packet::{BytesPacket, PacketBatch},
     std::{
         net::{AddrParseError, SocketAddr},
@@ -25,7 +26,7 @@ use {
         time::Duration,
     },
     thiserror::Error,
-    tonic::{Response, Status},
+    tonic::{Response, Status, transport::Endpoint},
 };
 
 const CONNECTION_TIMEOUT: Duration = Duration::from_secs(10);
@@ -108,6 +109,27 @@ pub enum ProxyError {
 
     #[error("MethodError: code={code}, message={message}")]
     MethodError { code: tonic::Code, message: String },
+}
+
+/// Tonic also accepts a URL without a scheme, which never connects, with an unknown one, which
+/// connects in plain text, or with an invalid port, which it replaces with the default.
+fn parse_url(url: &str) -> result::Result<Url, String> {
+    Url::parse(url)
+        .ok()
+        .filter(|url| matches!(url.scheme(), "http" | "https") && url.port() != Some(0))
+        .ok_or_else(|| format!("expected http(s)://host[:port], got {url}"))
+}
+
+fn endpoint_from_url(url: &str) -> result::Result<Endpoint, String> {
+    tonic_endpoint::endpoint_from_url(parse_url(url)?.as_str()).map_err(|err| error_chain(&err))
+}
+
+/// Checks a relayer or block engine URL argument. An empty one disconnects.
+pub fn validate_url_arg(url: String) -> result::Result<(), String> {
+    if !url.is_empty() {
+        parse_url(&url)?;
+    }
+    Ok(())
 }
 
 /// Runs `start()` on a new thread, in a runtime whose two workers only drive gRPC connections

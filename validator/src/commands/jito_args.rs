@@ -1,4 +1,4 @@
-use clap::Arg;
+use {clap::Arg, solana_core::proxy::validate_url_arg};
 
 pub fn block_engine_url<'a>() -> Arg<'a, 'a> {
     Arg::with_name("block_engine_url")
@@ -9,6 +9,7 @@ pub fn block_engine_url<'a>() -> Arg<'a, 'a> {
              block engine connection.",
         )
         .takes_value(true)
+        .validator(validate_url_arg)
 }
 
 pub fn disable_block_engine_autoconfig<'a>() -> Arg<'a, 'a> {
@@ -37,6 +38,7 @@ pub fn relayer_url<'a>() -> Arg<'a, 'a> {
         .long("relayer-url")
         .help("Relayer url. Set to empty string to disable relayer connection.")
         .takes_value(true)
+        .validator(validate_url_arg)
 }
 
 pub fn relayer_expected_heartbeat_interval_ms<'a>() -> Arg<'a, 'a> {

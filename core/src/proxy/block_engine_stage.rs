@@ -11,9 +11,9 @@ use {
         proxy::{
             CONNECTION_BACKOFF, CONNECTION_TIMEOUT, METRICS_TICK, ProxyError,
             auth::{AuthInterceptor, auth_client_from_endpoint},
-            call_with_timeout, proto_packets_to_batch, report_proxy_error, spawn_runtime_thread,
+            call_with_timeout, endpoint_from_url, proto_packets_to_batch, report_proxy_error,
+            spawn_runtime_thread,
         },
-        tonic_endpoint,
     },
     ahash::HashMapExt,
     arc_swap::ArcSwap,
@@ -135,10 +135,11 @@ impl BlockEngineStage {
 
     async fn start(ctx: StageContext) {
         while !ctx.exit.load(Ordering::Relaxed) {
-            // Wait until a valid config is supplied (either initially or by admin rpc)
+            // Wait until a URL is supplied (either initially or by admin rpc)
             // Use if!/else here to avoid extra CONNECTION_BACKOFF wait on successful termination
             let local_block_engine_config = ctx.block_engine_config.load();
-            if !Self::is_valid_block_engine_config(&local_block_engine_config) {
+            if local_block_engine_config.block_engine_url.is_empty() {
+                warn!("can't connect to block_engine. missing block_engine_url.");
                 ctx.shredstream_receiver_address.store(Arc::new(None));
                 sleep(CONNECTION_BACKOFF).await;
                 continue;
@@ -423,11 +424,7 @@ impl BlockEngineStage {
 
     /// Build an Endpoint from the URL provided
     fn get_endpoint(block_engine_url: &str) -> Result<Endpoint, ProxyError> {
-        tonic_endpoint::endpoint_from_url(block_engine_url).map_err(|_| {
-            ProxyError::BlockEngineEndpointError(format!(
-                "invalid block engine url or tls config: {block_engine_url}",
-            ))
-        })
+        endpoint_from_url(block_engine_url).map_err(ProxyError::BlockEngineEndpointError)
     }
 
     fn rank_candidate_endpoints(
@@ -631,16 +628,12 @@ impl BlockEngineStage {
         sent.then_some(()).ok_or(ProxyError::PacketForwardError)
     }
 
-    pub fn is_valid_block_engine_config(config: &BlockEngineConfig) -> bool {
-        if config.block_engine_url.is_empty() {
-            warn!("can't connect to block_engine. missing block_engine_url.");
-            return false;
+    /// An empty URL is valid and disconnects.
+    pub fn validate_config(config: &BlockEngineConfig) -> crate::proxy::Result<()> {
+        if !config.block_engine_url.is_empty() {
+            Self::get_endpoint(&config.block_engine_url)?;
         }
-        if let Err(e) = Self::get_endpoint(&config.block_engine_url) {
-            error!("can't connect to block engine. error creating block engine endpoint - {e}");
-            return false;
-        }
-        true
+        Ok(())
     }
 
     async fn get_block_engine_endpoints(
@@ -766,16 +759,6 @@ mod tests {
             result,
             Err(ProxyError::BlockEngineConnectionTimeout | ProxyError::MethodTimeout(_))
         ));
-    }
-
-    #[test]
-    fn block_engine_config_validation_uses_runtime_endpoint_builder() {
-        assert!(BlockEngineStage::is_valid_block_engine_config(&config(
-            "https://localhost:443"
-        )));
-        assert!(!BlockEngineStage::is_valid_block_engine_config(&config(
-            "not a valid url"
-        )));
     }
 
     #[test]

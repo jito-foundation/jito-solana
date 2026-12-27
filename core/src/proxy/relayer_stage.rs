@@ -9,13 +9,10 @@
 //!   disconnects and reverts the TPU and TPU forward settings.
 
 use {
-    crate::{
-        proxy::{
-            CONNECTION_BACKOFF, CONNECTION_TIMEOUT, HeartbeatEvent, METRICS_TICK, ProxyError,
-            auth::auth_client_from_endpoint, call_with_timeout, proto_packets_to_batch,
-            report_proxy_error, spawn_runtime_thread,
-        },
-        tonic_endpoint,
+    crate::proxy::{
+        CONNECTION_BACKOFF, CONNECTION_TIMEOUT, HeartbeatEvent, METRICS_TICK, ProxyError,
+        auth::auth_client_from_endpoint, call_with_timeout, endpoint_from_url,
+        proto_packets_to_batch, report_proxy_error, spawn_runtime_thread,
     },
     arc_swap::ArcSwap,
     crossbeam_channel::Sender,
@@ -82,10 +79,10 @@ impl RelayerStage {
         let t_hdl = spawn_runtime_thread("relayer-stage", "solRelayerRt", move || {
             async move {
                 while !exit.load(Ordering::Relaxed) {
-                    // Wait until a valid config is supplied (either initially or by admin rpc)
+                    // Wait until a URL is supplied (either initially or by admin rpc)
                     // Use if!/else here to avoid extra CONNECTION_BACKOFF wait on successful termination
                     let local_relayer_config = relayer_config.load();
-                    if !Self::is_valid_relayer_config(&local_relayer_config) {
+                    if local_relayer_config.relayer_url.is_empty() {
                         sleep(CONNECTION_BACKOFF).await;
                     } else if let Err(e) = Self::connect_auth_and_stream(
                         &local_relayer_config,
@@ -245,30 +242,21 @@ impl RelayerStage {
         Ok(())
     }
 
-    pub fn is_valid_relayer_config(config: &RelayerConfig) -> bool {
+    /// An empty URL is valid and disconnects.
+    pub fn validate_config(config: &RelayerConfig) -> crate::proxy::Result<()> {
         if config.relayer_url.is_empty() {
-            return false;
+            return Ok(());
         }
-        if config.oldest_allowed_heartbeat.is_zero() {
-            error!("can't connect to relayer. oldest allowed heartbeat must be greater than 0.");
-            return false;
+        if config.oldest_allowed_heartbeat.is_zero() || config.expected_heartbeat_interval.is_zero()
+        {
+            return Err(ProxyError::RelayerConnectionError(
+                "heartbeat interval and max failed heartbeats must be greater than 0".to_owned(),
+            ));
         }
-        if config.expected_heartbeat_interval.is_zero() {
-            error!("can't connect to relayer. expected heartbeat interval must be greater than 0.");
-            return false;
-        }
-        if let Err(e) = Self::get_endpoint(&config.relayer_url) {
-            error!("can't connect to relayer. error creating relayer endpoint - {e}");
-            return false;
-        }
-        true
+        Self::get_endpoint(&config.relayer_url).map(|_| ())
     }
 
     fn get_endpoint(relayer_url: &str) -> crate::proxy::Result<Endpoint> {
-        tonic_endpoint::endpoint_from_url(relayer_url).map_err(|_| {
-            ProxyError::RelayerConnectionError(format!(
-                "invalid relayer url or tls config: {relayer_url}"
-            ))
-        })
+        endpoint_from_url(relayer_url).map_err(ProxyError::RelayerConnectionError)
     }
 }
