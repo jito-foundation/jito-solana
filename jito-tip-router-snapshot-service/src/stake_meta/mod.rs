@@ -8,15 +8,13 @@
 //! The output must stay byte-identical to the operator CLI's: NCN consensus
 //! rides on every tip-router operator deriving the same merkle roots from the
 //! same slot. Delegations therefore come from the runtime's stakes cache (the
-//! same source the original in-tree `tip-distributor` used), with the operator
-//! CLI's account scan retained only as a fallback; a parity test pins the two
-//! paths to identical results.
+//! same source the original in-tree `tip-distributor` used).
 
 mod capture;
 
 use {
     borsh::de::BorshDeserialize,
-    capture::{CapturedStakeAccounts, CapturedStakeMetaInputs, CapturedVoter},
+    capture::{CapturedStakeMetaInputs, CapturedVoter},
     jito_priority_fee_distribution_sdk::{
         PriorityFeeDistributionAccount, derive_priority_fee_distribution_account_address,
     },
@@ -47,6 +45,8 @@ pub(crate) enum StakeMetaError {
     CheckedMathError,
     #[error("no vote accounts found at slot {0} in epoch {1}")]
     NoVoteAccounts(u64, u64),
+    #[error("stakes cache has no delegations at slot {0}")]
+    NoStakeDelegations(u64),
 }
 
 /// Maps an on-chain distribution account to its owned `*DistributionMeta` output
@@ -202,7 +202,7 @@ fn build_stake_meta_collection(captured: CapturedStakeMetaInputs) -> StakeMetaCo
         priority_fee_distribution_program_id,
         tip_receiver,
         tip_receiver_fee,
-        stake_accounts,
+        stakes,
         stake_history,
         warmup_cooldown_rate_epoch,
         voters,
@@ -218,29 +218,15 @@ fn build_stake_meta_collection(captured: CapturedStakeMetaInputs) -> StakeMetaCo
         });
     }
 
-    match &stake_accounts {
-        CapturedStakeAccounts::Cached(cached_stakes) => collect_delegations_for_epoch_voters(
-            cached_stakes.stake_delegations().iter(),
-            &stake_history,
-            bank_epoch,
-            warmup_cooldown_rate_epoch,
-            &voter_indexes,
-            &mut voter_delegations,
-        ),
-        CapturedStakeAccounts::Scanned(scanned_stake_accounts) => {
-            collect_delegations_for_epoch_voters(
-                scanned_stake_accounts
-                    .iter()
-                    .map(|(stake_pubkey, stake_account)| (stake_pubkey, stake_account)),
-                &stake_history,
-                bank_epoch,
-                warmup_cooldown_rate_epoch,
-                &voter_indexes,
-                &mut voter_delegations,
-            )
-        }
-    }
-    drop(stake_accounts);
+    collect_delegations_for_epoch_voters(
+        stakes.stake_delegations().iter(),
+        &stake_history,
+        bank_epoch,
+        warmup_cooldown_rate_epoch,
+        &voter_indexes,
+        &mut voter_delegations,
+    );
+    drop(stakes);
     drop(voter_indexes);
 
     let mut stake_metas = Vec::with_capacity(voter_delegations.len());
@@ -414,7 +400,7 @@ pub(crate) mod tests {
         serde_json::json,
         solana_runtime::{
             bank::{Bank, SlotLeader},
-            genesis_utils::create_genesis_config_with_leader,
+            genesis_utils::{create_genesis_config, create_genesis_config_with_leader},
         },
         solana_stake_interface::state::StakeStateV2,
         solana_vote::vote_account::VoteAccount,
@@ -449,6 +435,16 @@ pub(crate) mod tests {
             let account = AccountSharedData::new_with_data(lamports, vec![0; 8], program_id);
             bank.store_account(&tip_account, &account);
         }
+    }
+
+    #[test]
+    fn no_stake_delegations_is_an_error() {
+        let bank = Bank::new_for_tests(&create_genesis_config(1_000_000).genesis_config);
+        let id = Pubkey::new_unique();
+        assert!(matches!(
+            generate_stake_meta_collection(Arc::new(bank), &id, &id, &id),
+            Err(StakeMetaError::NoStakeDelegations(0))
+        ));
     }
 
     #[test]

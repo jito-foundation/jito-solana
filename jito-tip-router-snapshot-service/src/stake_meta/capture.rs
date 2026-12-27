@@ -14,7 +14,6 @@ use {
         TIP_ACCOUNT_SEED_3, TIP_ACCOUNT_SEED_4, TIP_ACCOUNT_SEED_5, TIP_ACCOUNT_SEED_6,
         TIP_ACCOUNT_SEED_7,
     },
-    log::warn,
     solana_account::{AccountSharedData, ReadableAccount},
     solana_clock::Epoch,
     solana_pubkey::Pubkey,
@@ -22,7 +21,7 @@ use {
         bank::Bank,
         stakes::{StakeAccount, Stakes},
     },
-    solana_stake_interface::{self as stake, stake_history::StakeHistory, sysvar::stake_history},
+    solana_stake_interface::{stake_history::StakeHistory, sysvar::stake_history},
 };
 
 pub(super) const TIP_ACCOUNT_SEEDS: [&[u8]; 8] = [
@@ -35,16 +34,6 @@ pub(super) const TIP_ACCOUNT_SEEDS: [&[u8]; 8] = [
     TIP_ACCOUNT_SEED_6,
     TIP_ACCOUNT_SEED_7,
 ];
-
-/// Bank-independent inputs retained while the expensive delegation traversal runs.
-///
-/// `Cached` owns a persistent, structurally-shared snapshot of the runtime's stake
-/// map. It keeps those map nodes alive without retaining the `Bank` or materializing
-/// every `StakeAccount` into a second allocation.
-pub(super) enum CapturedStakeAccounts {
-    Cached(Stakes<StakeAccount>),
-    Scanned(Vec<(Pubkey, StakeAccount)>),
-}
 
 /// Result of one deterministic distribution-account read from the frozen bank.
 pub(super) enum CapturedDistributionAccount {
@@ -74,7 +63,9 @@ pub(super) struct CapturedStakeMetaInputs {
     pub(super) priority_fee_distribution_program_id: Pubkey,
     pub(super) tip_receiver: Pubkey,
     pub(super) tip_receiver_fee: u64,
-    pub(super) stake_accounts: CapturedStakeAccounts,
+    /// Persistent, structurally-shared snapshot of the runtime's stake map. It keeps those map
+    /// nodes alive without retaining the `Bank` or copying every `StakeAccount`.
+    pub(super) stakes: Stakes<StakeAccount>,
     pub(super) stake_history: StakeHistory,
     pub(super) warmup_cooldown_rate_epoch: Option<Epoch>,
     pub(super) voters: Vec<CapturedVoter>,
@@ -97,28 +88,6 @@ fn tip_payment_config(bank: &Bank, config_pubkey: &Pubkey) -> Result<Config, Sta
                 StakeMetaError::AnchorError(String::from("Failed to deserialize config"))
             })
         })
-}
-
-/// Scan delegated stake accounts out of accounts-db, identically to the
-/// operator CLI's `stake_meta_generator`.
-///
-/// Retained as a fallback so that if a future rebase ever changes the stakes
-/// cache semantics (as VAT did for the epoch-stakes accessors), the service
-/// degrades to the operator-CLI-identical scan instead of silently producing
-/// an empty, consensus-divergent stake meta. Agave no longer has account
-/// secondary indexes, so this is a full program scan.
-fn scan_stake_accounts(bank: &Bank) -> Vec<(Pubkey, StakeAccount)> {
-    let stake_program_id = stake::program::id();
-    let Ok(stake_accounts) = bank.get_program_accounts(&stake_program_id);
-
-    stake_accounts
-        .into_iter()
-        .filter_map(|(stake_pubkey, account)| {
-            StakeAccount::try_from(account)
-                .ok()
-                .map(|stake_account| (stake_pubkey, stake_account))
-        })
-        .collect()
 }
 
 /// Capture a validator's distribution account while the frozen bank is available.
@@ -168,16 +137,14 @@ pub(super) fn capture_stake_meta_inputs(
     // Persistent snapshot of delegated stake at this bank's slot. Uses `unfiltered_stakes`
     // today because VAT-filtered epoch stakes can be empty. If a rebase changes semantics,
     // adapt here — not in delegation traversal.
-    let cached_stakes = bank.unfiltered_stakes();
+    let stakes = bank.unfiltered_stakes();
+    // An empty map would silently produce an empty, consensus-divergent stake meta. Agave doesn't
+    // support account scans on a running validator, so there is no other source to fall back to.
+    if stakes.stake_delegations().is_empty() {
+        return Err(StakeMetaError::NoStakeDelegations(bank_slot));
+    }
 
     let stake_history = stake_history(bank);
-
-    let stake_accounts = if cached_stakes.stake_delegations().is_empty() {
-        warn!("stakes cache returned no delegations; falling back to a stake-program account scan");
-        CapturedStakeAccounts::Scanned(scan_stake_accounts(bank))
-    } else {
-        CapturedStakeAccounts::Cached(cached_stakes)
-    };
 
     // Get config PDA
     let (config_pda, _) =
@@ -254,7 +221,7 @@ pub(super) fn capture_stake_meta_inputs(
         priority_fee_distribution_program_id: *priority_fee_distribution_program_id,
         tip_receiver,
         tip_receiver_fee,
-        stake_accounts,
+        stakes,
         stake_history,
         warmup_cooldown_rate_epoch: bank.new_warmup_cooldown_rate_epoch(),
         voters,

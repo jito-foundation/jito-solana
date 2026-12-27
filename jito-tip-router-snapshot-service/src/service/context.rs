@@ -249,7 +249,7 @@ mod tests {
         solana_rpc::optimistically_confirmed_bank_tracker::BankNotification,
         solana_runtime::{
             bank::{Bank, SlotLeader},
-            genesis_utils::create_genesis_config,
+            genesis_utils::create_genesis_config_with_leader,
         },
         std::{sync::Arc, time::Duration},
     };
@@ -267,7 +267,9 @@ mod tests {
         let (completion_sender, completion_receiver) = unbounded();
         let mut context = TipRouterSnapshotServiceContext::new(completion_sender);
 
-        let mut genesis_config = create_genesis_config(1_000_000).genesis_config;
+        let mut genesis_config =
+            create_genesis_config_with_leader(1_000_000, &Pubkey::new_unique(), 10_000_000_000)
+                .genesis_config;
         genesis_config.epoch_schedule = EpochSchedule::custom(32, 32, false);
         let (genesis_bank, _bank_forks) =
             Bank::new_for_tests(&genesis_config).wrap_with_bank_forks_for_tests();
