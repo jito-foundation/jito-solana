@@ -16,7 +16,7 @@ use {
             transaction_scheduler::{
                 bam_scheduler::{MAX_PACKETS_PER_BUNDLE, bounded_histogram},
                 bam_utils::{
-                    convert_txn_error_to_proto, not_committed, recover_dependent_nonce_error,
+                    convert_txn_error_to_proto, not_committed, recover_queued_nonce_error,
                     send_result, transaction_error,
                 },
                 receive_and_buffer::{
@@ -467,11 +467,9 @@ impl BamReceiveAndBuffer {
         for (index, &view) in txns.iter().enumerate() {
             if let Some(result) = check_results.get(index) {
                 // Check 4: Ensure valid blockhash and blockhash is not too old
-                // Prevalidation permits multiple transactions only in an atomic bundle.
-                let result = recover_dependent_nonce_error(
+                let result = recover_queued_nonce_error(
                     working_bank,
                     view,
-                    txns[..index].iter().copied(),
                     result.as_ref().map(|_| ()).map_err(Clone::clone),
                 );
                 if let Err(err) = result {
@@ -2004,8 +2002,9 @@ pub(crate) mod tests {
                     .collect(),
                 max_schedule_slot: Slot::MAX,
             };
+            let num_packets = batch.packets.len();
             let (result, stats) = parse_single_batch(batch, (&root, &bank), &HashSet::new(), true);
-            if let Some(expected) = case.expected() {
+            if let Some(expected) = case.expected_while_queued() {
                 assert_eq!(result.err(), Some(expected), "{case:?}");
                 assert_eq!(
                     stats.num_dropped_on_compute_budget,
@@ -2017,8 +2016,8 @@ pub(crate) mod tests {
                 );
             } else {
                 let parsed = result.unwrap();
-                assert_eq!(parsed.txns_max_age.len(), 2);
-                assert!(parsed.revert_on_error);
+                assert_eq!(parsed.txns_max_age.len(), num_packets);
+                assert_eq!(parsed.revert_on_error, !matches!(case, NoPrior));
                 assert_eq!(stats.num_dropped_on_age, 0);
             }
         }

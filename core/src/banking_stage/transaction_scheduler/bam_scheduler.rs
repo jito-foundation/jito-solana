@@ -21,7 +21,7 @@ use {
             transaction_scheduler::{
                 bam_utils::{
                     convert_txn_error_to_proto, not_committed, recover_dependent_nonce_error,
-                    send_result, transaction_error,
+                    recover_queued_nonce_error, send_result, transaction_error,
                 },
                 scheduler_common::SchedulingCommon,
             },
@@ -224,11 +224,13 @@ impl<Tx: TransactionWithMeta> BamScheduler<Tx> {
         }
     }
 
+    /// `queued` batches may still wait for earlier ones, so they are checked again at dispatch.
     #[inline]
     fn check_transactions(
         &self,
         bank: &Bank,
         txns: &[impl Borrow<Tx>],
+        queued: bool,
     ) -> Option<(usize, TransactionError)> {
         if !self.extra_checks_enabled {
             return None;
@@ -246,13 +248,18 @@ impl<Tx: TransactionWithMeta> BamScheduler<Tx> {
             .enumerate()
             .find_map(|(i, result)| {
                 let result = result.map(|_| ());
-                // Intake admits only atomic multi-transaction batches; singletons have no prefix.
-                let result = recover_dependent_nonce_error(
-                    bank,
-                    txns[i].borrow(),
-                    txns[..i].iter().map(Borrow::borrow),
-                    result,
-                );
+                let result = if queued {
+                    recover_queued_nonce_error(bank, txns[i].borrow(), result)
+                } else {
+                    // Intake admits only atomic multi-transaction batches; singletons have no
+                    // prefix.
+                    recover_dependent_nonce_error(
+                        bank,
+                        txns[i].borrow(),
+                        txns[..i].iter().map(Borrow::borrow),
+                        result,
+                    )
+                };
                 result.err().map(|err| (i, err))
             })
     }
@@ -285,7 +292,7 @@ impl<Tx: TransactionWithMeta> BamScheduler<Tx> {
                 .filter_map(|txn_id| container.get_transaction(*txn_id))
                 .collect::<SmallVec<[&Tx; MAX_PACKETS_PER_BUNDLE]>>();
 
-            if let Some((index, err)) = self.check_transactions(working_bank, &txns) {
+            if let Some((index, err)) = self.check_transactions(working_bank, &txns, true) {
                 drop(txns);
                 container.remove_by_id(next_batch_id.id);
                 self.num_cleaned += 1;
@@ -416,7 +423,7 @@ impl<Tx: TransactionWithMeta> BamScheduler<Tx> {
                             txns.push(tx);
                             None
                         });
-                missing.or_else(|| self.check_transactions(admission_bank, &txns))
+                missing.or_else(|| self.check_transactions(admission_bank, &txns, false))
             };
             if let Some((index, err)) = check_error {
                 self.num_cleaned += 1;
@@ -2077,6 +2084,64 @@ mod tests {
                 Reason::SchedulingError(SchedulingError::OutsideLeaderSlot as i32)
             )
         );
+    }
+
+    #[test_case::test_case(true; "rotation_commits")]
+    #[test_case::test_case(false; "rotation_fails")]
+    fn nonce_rotated_by_an_earlier_batch(commits: bool) {
+        use super::super::bam_utils::tests::NonceRotationFixture;
+        let (mut test, bank) = admission_scheduler();
+        test.scheduler.extra_checks_enabled = true;
+        let fixture = NonceRotationFixture::new(&bank);
+        let rotation = fixture.rotation(&bank, fixture.nonce_account, &fixture.old_authority, true);
+        let transfer = fixture.transfer(&fixture.new_authority, *fixture.nonce.as_hash());
+        let mut container = TransactionStateContainer::with_capacity(16);
+        for (seq_id, tx) in [(1, rotation.clone()), (2, transfer)] {
+            let tx = RuntimeTransaction::from_transaction_for_tests(tx);
+            insert_admission_batch(&mut container, [tx], seq_id);
+        }
+
+        // The transfer waits for the rotation instead of being rejected.
+        test.receive_completed(&mut container);
+        assert_eq!(test.schedule(&mut container), 1);
+        assert!(test.response_receiver.try_recv().is_err());
+
+        let mut work = test.consume_work_receiver.try_recv().unwrap();
+        // Like a worker, settle the admission before executing.
+        drop(work.admission.take());
+        if commits {
+            bank.process_transaction(&rotation).unwrap();
+        }
+        let result = if commits {
+            TransactionResult::Committed(TransactionCommittedResult::default())
+        } else {
+            TransactionResult::NotCommitted(NotCommittedReason::PohTimeout)
+        };
+        test.finished_consume_work_sender
+            .send(FinishedConsumeWork {
+                work,
+                retryable_indexes: vec![],
+                extra_info: Some(vec![result]),
+            })
+            .unwrap();
+        test.receive_completed(&mut container);
+        let (seq_id, _) = next_result(&mut test.response_receiver);
+        assert_eq!(seq_id, 1);
+
+        // The check at dispatch decides on the state the rotation left behind.
+        assert_eq!(test.schedule(&mut container), usize::from(commits));
+        assert_eq!(test.consume_work_receiver.try_recv().is_ok(), commits);
+        if commits {
+            assert!(test.response_receiver.try_recv().is_err());
+        } else {
+            assert_eq!(
+                next_not_committed(&mut test.response_receiver),
+                (
+                    2,
+                    transaction_error(0, TransactionErrorReason::BlockhashNotFound)
+                )
+            );
+        }
     }
 
     #[test_case::test_case(false; "queueing")]
