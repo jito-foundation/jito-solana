@@ -84,6 +84,17 @@ default_cargo_audit_extra_args=(
   # nightly toolchain and Agave pins stable. 3.2.0 only builds it with the `simd_backend`
   # feature, which nothing enables.
   --ignore RUSTSEC-2026-0620
+
+  # Crate:     webpki-roots
+  # Version:   0.26.11
+  # Title:     Bundled root certificates allow trust in distrusted emSign intermediates
+  # Date:      2026-10-19
+  # ID:        RUSTSEC-2026-0381
+  # URL:       https://rustsec.org/advisories/RUSTSEC-2026-0381
+  # Solution:  Upgrade to >=1.0.10
+  # 0.26.11 is a shim that re-exports the 1.x roots, which resolve to
+  # patched 1.0.10; no fixed 0.26 exists.
+  --ignore RUSTSEC-2026-0381
 )
 
 xtask_cargo_audit_extra_args=(

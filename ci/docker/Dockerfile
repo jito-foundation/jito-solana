@@ -1,7 +1,7 @@
 ARG BASE_IMAGE=
 FROM ${BASE_IMAGE}
 
-COPY --from=koalaman/shellcheck:v0.8.0 /bin/shellcheck /usr/local/bin/shellcheck
+COPY --from=koalaman/shellcheck:v0.8.0@sha256:4c4427336d2b4bdb054a1e97396fa2e9ca0c329a1f43f831b99bcaae4ac24fcd /bin/shellcheck /usr/local/bin/shellcheck
 
 ARG \
   RUST_VERSION= \

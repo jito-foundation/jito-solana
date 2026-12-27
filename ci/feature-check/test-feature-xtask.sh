@@ -20,3 +20,6 @@ cargo hack clippy \
 	--ignore-unknown-features \
 	--each-feature \
 	--all-targets
+
+# ci/xtask is its own workspace, so the stable jobs never run its tests.
+cargo test --manifest-path "$here/../xtask/Cargo.toml" --workspace

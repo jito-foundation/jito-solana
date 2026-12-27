@@ -14,14 +14,23 @@ pub struct Record {
     pub mixin: Hash,
     pub transactions: Vec<VersionedTransaction>,
     pub bank_id: BankId,
+    /// Whether transactions from this record may be replayed individually if its bank is
+    /// abandoned during sad leader handover.
+    pub reschedule_on_sad_handover: bool,
 }
 
 impl Record {
-    pub fn new(mixin: Hash, transactions: Vec<VersionedTransaction>, bank_id: BankId) -> Self {
+    pub fn new(
+        mixin: Hash,
+        transactions: Vec<VersionedTransaction>,
+        bank_id: BankId,
+        reschedule_on_sad_handover: bool,
+    ) -> Self {
         Self {
             mixin,
             transactions,
             bank_id,
+            reschedule_on_sad_handover,
         }
     }
 }
@@ -378,6 +387,7 @@ mod tests {
             bank_id,
             transactions: vec![VersionedTransaction::default(); num_transactions],
             mixin: Hash::default(),
+            reschedule_on_sad_handover: true,
         }
     }
 

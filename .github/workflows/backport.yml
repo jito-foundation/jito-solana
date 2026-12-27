@@ -1,0 +1,105 @@
+name: Backport
+
+on:
+  # Not pull_request_target: GitHub blocks it on public repositories by
+  # default. A PR from a fork gets no secrets or write token here; backport
+  # it with workflow_dispatch instead.
+  pull_request:
+    types:
+      - closed
+      - labeled
+  workflow_dispatch:
+    inputs:
+      pull_number:
+        description: 'PR number to backport'
+        required: true
+        type: number
+
+# GITHUB_TOKEN cannot open PRs here: Actions PR creation is disabled.
+permissions:
+  contents: read
+  pull-requests: read
+
+jobs:
+  backport:
+    strategy:
+      matrix:
+        target: [v4.3, v4.4, v4.5, v5.0]
+    if: >
+      github.event_name == 'workflow_dispatch' || (
+        github.event.pull_request.merged == true &&
+        github.event.pull_request.base.ref == 'master' &&
+        !contains(github.event.pull_request.labels.*.name, 'feature-gate')
+      )
+    runs-on: ubuntu-24.04
+
+    steps:
+      - name: Resolve PR metadata
+        id: pr
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          HEAD_REPO: ${{ github.event.pull_request.head.repo.full_name }}
+        run: |
+          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
+            PR_NUMBER="${{ inputs.pull_number }}"
+            LABELS=$(gh pr view "$PR_NUMBER" --repo "${{ github.repository }}" --json labels -q '[.labels[].name]')
+          else
+            PR_NUMBER="${{ github.event.pull_request.number }}"
+            LABELS='${{ toJson(github.event.pull_request.labels.*.name) }}'
+          fi
+          echo "pr_number=$PR_NUMBER" >> "$GITHUB_OUTPUT"
+          if echo "$LABELS" | jq -e 'index("${{ matrix.target }}")' > /dev/null 2>&1; then
+            if [ "${{ github.event_name }}" = "pull_request" ] && [ "$HEAD_REPO" != "${{ github.repository }}" ]; then
+              echo "::error::#$PR_NUMBER is from a fork, so this run has no secrets or write token. Run this workflow manually with pull_number $PR_NUMBER."
+              exit 1
+            fi
+            echo "match=true" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Mint GitHub App token
+        if: steps.pr.outputs.match == 'true'
+        id: app-token
+        uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
+        with:
+          app-id: ${{ secrets.APP_ID }}
+          private-key: ${{ secrets.APP_PRIVATE_KEY }}
+          permission-contents: write
+          permission-pull-requests: write
+          permission-workflows: write
+
+      - name: Check out repository
+        if: steps.pr.outputs.match == 'true'
+        uses: actions/checkout@v6
+        with:
+          # The backport action fetches the PR and the target branch itself.
+          ref: master
+          fetch-depth: 0
+          token: ${{ steps.app-token.outputs.token }}
+
+      - name: Import backport signing key
+        if: steps.pr.outputs.match == 'true'
+        id: import-gpg
+        uses: crazy-max/ghaction-import-gpg@e89d40939c28e39f97cf32126055eeae86ba74ec # v6.3.0
+        with:
+          gpg_private_key: ${{ secrets.GPG_PRIVATE_KEY }}
+          passphrase: ${{ secrets.GPG_PASSPHRASE }}
+          git_config_global: true
+          git_user_signingkey: true
+          git_commit_gpgsign: true
+
+      - name: Create backport PR
+        if: steps.pr.outputs.match == 'true'
+        uses: korthout/backport-action@d07416681cab29bf2661702f925f020aaa962997 # v3.4.1
+        with:
+          github_token: ${{ steps.app-token.outputs.token }}
+          source_pr_number: ${{ steps.pr.outputs.pr_number }}
+          git_committer_name: ${{ steps.import-gpg.outputs.name }}
+          git_committer_email: ${{ steps.import-gpg.outputs.email }}
+          experimental: '{"conflict_resolution":"draft_commit_conflicts"}'
+          label_pattern: ''
+          target_branches: ${{ matrix.target }}
+          pull_title: '${target_branch}: ${pull_title} (backport of #${pull_number})'
+          pull_description: |
+            Backport of #${pull_number} to `${target_branch}`.
+
+            This PR was created automatically from a merged `master` PR labeled `${target_branch}`.

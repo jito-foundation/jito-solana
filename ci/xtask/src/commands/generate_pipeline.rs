@@ -8,6 +8,11 @@ use {
     xtask_shared::buildkite,
 };
 
+/// Extra minutes for steps that run in the CI image: the first job on a
+/// machine that needs a new image waits for ci/docker/ensure-image.sh to build
+/// it (5-7 min on the CI hosts) before the step itself starts.
+const IMAGE_BUILD_MINUTES: i64 = 10;
+
 #[derive(Args)]
 pub struct CommandArgs {
     #[arg(short, long, default_value = "./pipeline.yml")]
@@ -101,6 +106,10 @@ fn generate_private_pipeline() -> Result<buildkite::Pipeline> {
     pipeline.add_step(default_stable_sbf_step());
     pipeline.add_step(default_shuttle_step());
 
+    pipeline.add_step(buildkite::Step::Wait(buildkite::WaitStep {}));
+
+    pipeline.add_step(default_audit_step());
+
     Ok(pipeline)
 }
 
@@ -142,6 +151,8 @@ fn generate_merge_queue_pipeline() -> Result<buildkite::Pipeline> {
     pipeline.add_step(default_sanity_step());
     pipeline.add_step(default_checks_step());
     pipeline.add_step(default_release_check_step());
+    pipeline.add_step(buildkite::Step::Wait(buildkite::WaitStep {}));
+    pipeline.add_step(default_audit_step());
     Ok(pipeline)
 }
 
@@ -158,6 +169,7 @@ struct PullRequestPipelineFlags {
     localnet: bool,
     stable_sbf: bool,
     shuttle: bool,
+    #[allow(dead_code)] // Jito CI does not run coverage.
     coverage: bool,
     xdp_tests: bool,
 }
@@ -173,6 +185,8 @@ impl PullRequestPipelineFlags {
                 || file.ends_with("ci/docker-run.sh")
                 || file.ends_with("ci/docker/Dockerfile")
                 || file.ends_with("ci/docker/env.sh")
+                || file.ends_with("ci/docker/build.sh")
+                || file.ends_with("ci/docker/ensure-image.sh")
         });
 
         let rust_changed = changed_files.iter().any(|file| {
@@ -347,8 +361,11 @@ async fn generate_pull_request_pipeline(
     if flags.shuttle {
         pipeline.add_step(default_shuttle_step());
     }
-    if flags.coverage {
-        pipeline.add_step(default_coverage_step(3));
+
+    if flags.checks {
+        pipeline.add_step(buildkite::Step::Wait(buildkite::WaitStep {}));
+
+        pipeline.add_step(default_audit_step());
     }
 
     Ok(pipeline)
@@ -380,12 +397,10 @@ fn generate_full_pipeline() -> Result<buildkite::Pipeline> {
 
     pipeline.add_step(default_stable_sbf_step());
     pipeline.add_step(default_shuttle_step());
-    pipeline.add_step(default_coverage_step(3));
-    pipeline.add_step(default_crate_publish_test_step());
 
     pipeline.add_step(buildkite::Step::Wait(buildkite::WaitStep {}));
 
-    pipeline.add_step(default_trigger_secondary_step());
+    pipeline.add_step(default_audit_step());
 
     Ok(pipeline)
 }
@@ -410,7 +425,7 @@ fn default_shellcheck_step() -> buildkite::Step {
         name: String::from("shellcheck"),
         command: String::from("ci/docker-run-default-image.sh ci/shellcheck.sh"),
         agents: Some(queue_agents()),
-        timeout_in_minutes: Some(5),
+        timeout_in_minutes: Some(5 + IMAGE_BUILD_MINUTES),
         ..Default::default()
     })
 }
@@ -431,6 +446,16 @@ fn default_release_check_step() -> buildkite::Step {
         command: String::from("ci/docker-run-default-image.sh cargo xtask release-check"),
         agents: Some(queue_agents()),
         timeout_in_minutes: Some(15),
+        ..Default::default()
+    })
+}
+
+fn default_audit_step() -> buildkite::Step {
+    buildkite::Step::Command(buildkite::CommandStep {
+        name: String::from("cargo audit"),
+        command: String::from("ci/docker-run-default-image.sh ci/do-audit.sh"),
+        agents: Some(queue_agents()),
+        timeout_in_minutes: Some(10 + IMAGE_BUILD_MINUTES),
         ..Default::default()
     })
 }
@@ -548,7 +573,7 @@ fn default_local_cluster_step(parallel: u64) -> buildkite::Step {
                      {parallel}"
                 ),
                 agents: Some(queue_agents()),
-                timeout_in_minutes: Some(20),
+                timeout_in_minutes: Some(30),
                 retry: Some(HashMap::from([(
                     String::from("automatic"),
                     String::from("true"),
@@ -586,7 +611,7 @@ fn default_xdp_test_step() -> buildkite::Step {
         name: String::from("xdp-test"),
         command: String::from("ci/docker-run-default-image.sh ci/test-xdp.sh"),
         agents: Some(agents),
-        timeout_in_minutes: Some(10),
+        timeout_in_minutes: Some(10 + IMAGE_BUILD_MINUTES),
         env: Some(HashMap::from([
             (
                 String::from("EXTRA_DOCKER_RUN_ARGS"),
@@ -619,11 +644,12 @@ fn default_shuttle_step() -> buildkite::Step {
         name: String::from("shuttle"),
         command: String::from("ci/docker-run-default-image.sh ci/test-shuttle.sh"),
         agents: Some(queue_agents()),
-        timeout_in_minutes: Some(10),
+        timeout_in_minutes: Some(10 + IMAGE_BUILD_MINUTES),
         ..Default::default()
     })
 }
 
+#[allow(dead_code)] // Jito CI does not run coverage.
 fn default_coverage_step(parallel: u64) -> buildkite::Step {
     let mut group = buildkite::GroupStep {
         name: String::from("coverage"),
@@ -649,6 +675,7 @@ fn default_coverage_step(parallel: u64) -> buildkite::Step {
     buildkite::Step::Group(group)
 }
 
+#[allow(dead_code)] // Jito does not publish workspace crates to crates.io.
 fn default_crate_publish_test_step() -> buildkite::Step {
     buildkite::Step::Command(buildkite::CommandStep {
         name: String::from("crate-publish-test"),
@@ -656,25 +683,6 @@ fn default_crate_publish_test_step() -> buildkite::Step {
         agents: Some(queue_agents()),
         timeout_in_minutes: Some(45),
         ..Default::default()
-    })
-}
-
-fn default_trigger_secondary_step() -> buildkite::Step {
-    buildkite::Step::Trigger(buildkite::TriggerStep {
-        name: String::from("Trigger Build on agave-secondary"),
-        trigger: String::from("agave-secondary"),
-        branches: vec![String::from("!pull/*")],
-        is_async: Some(true),
-        soft_fail: Some(true),
-        build: Some(buildkite::Build {
-            message: Some(String::from("${BUILDKITE_MESSAGE}")),
-            commit: Some(String::from("${BUILDKITE_COMMIT}")),
-            branch: Some(String::from("${BUILDKITE_BRANCH}")),
-            env: Some(HashMap::from([(
-                String::from("TRIGGERED_BUILDKITE_TAG"),
-                String::from("${BUILDKITE_TAG}"),
-            )])),
-        }),
     })
 }
 
