@@ -7,7 +7,6 @@ impl Bank {
         transactions: &[Tx],
         pre_accounts: &Vec<Vec<Pubkey>>,
         post_accounts: &Vec<Vec<Pubkey>>,
-        log_messages_bytes_limit: Option<usize>,
     ) -> Vec<(
         Vec<KeyedAccountSharedData>, /* pre-accounts */
         TransactionSimulationResult, /* post-simulation result, which also contains the accounts */
@@ -65,50 +64,19 @@ impl Bank {
             // shouldn't need to hit the bank unless pre_account isn't in transaction keys
             let accounts_pre_loaded = load_accounts(&account_overrides, pre_accounts);
 
-            let number_of_accounts = transaction.account_keys().len();
+            let simulation_result =
+                self.simulate_transaction_with_overrides(transaction, false, &account_overrides);
+            let is_execution_result_err = simulation_result.result.is_err();
 
-            let batch = self.prepare_unlocked_batch_from_single_tx(transaction);
-
-            let LoadAndExecuteTransactionsOutput {
-                processing_results,
-                balance_collector,
-                ..
-            } = self.load_and_execute_transactions(
-                &batch,
-                MAX_PROCESSING_AGE - MAX_TRANSACTION_FORWARDING_DELAY,
-                &mut ExecuteTimings::default(),
-                &mut TransactionErrorMetrics::default(),
-                TransactionProcessingConfig {
-                    account_overrides: Some(&account_overrides),
-                    log_messages_bytes_limit,
-                    limit_to_load_programs: true,
-                    recording_config: ExecutionRecordingConfig {
-                        enable_cpi_recording: false,
-                        enable_log_recording: true,
-                        enable_return_data_recording: true,
-                        enable_transaction_balance_recording: true,
-                    },
-                    drop_on_failure: true,
-                    all_or_nothing: true,
-                    strict_nonce_size_check: true,
-                    drop_noop_transactions: true,
-                    drop_bail_out_transactions: true,
-                },
-            );
-
-            // Later transactions read these overrides, so write them before the result is consumed.
-            if let Some(Ok(ProcessedTransaction::Executed(executed_tx))) = processing_results.last()
-            {
+            // Later transactions read these overrides. A failed transaction changes nothing.
+            if !is_execution_result_err {
                 account_overrides
                     .accounts
-                    .extend(executed_tx.loaded_transaction.accounts.iter().cloned());
+                    .extend(simulation_result.post_simulation_accounts.iter().cloned());
             }
-            let simulation_result =
-                Self::simulation_result(processing_results, balance_collector, number_of_accounts);
 
             let accounts_post_loaded = load_accounts(&account_overrides, post_accounts);
 
-            let is_execution_result_err = simulation_result.result.is_err();
             simulation_results.push((accounts_pre_loaded, simulation_result, accounts_post_loaded));
 
             // bail out early if the execution result is an error

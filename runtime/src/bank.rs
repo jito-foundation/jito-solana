@@ -4009,14 +4009,29 @@ impl Bank {
         transaction: &impl TransactionWithMeta,
         enable_cpi_recording: bool,
     ) -> TransactionSimulationResult {
+        let account_overrides =
+            self.get_account_overrides_for_simulation(&transaction.account_keys());
+        self.simulate_transaction_with_overrides(
+            transaction,
+            enable_cpi_recording,
+            &account_overrides,
+        )
+    }
+
+    /// Simulates on top of the given account state. Bundle simulation uses this too.
+    fn simulate_transaction_with_overrides(
+        &self,
+        transaction: &impl TransactionWithMeta,
+        enable_cpi_recording: bool,
+        account_overrides: &AccountOverrides,
+    ) -> TransactionSimulationResult {
         let account_keys = transaction.account_keys();
         let number_of_accounts = account_keys.len();
-        let account_overrides = self.get_account_overrides_for_simulation(&account_keys);
         let batch = self.prepare_unlocked_batch_from_single_tx(transaction);
         let mut timings = ExecuteTimings::default();
 
         let LoadAndExecuteTransactionsOutput {
-            processing_results,
+            mut processing_results,
             balance_collector,
             ..
         } = self.load_and_execute_transactions(
@@ -4029,7 +4044,7 @@ impl Bank {
             &mut timings,
             &mut TransactionErrorMetrics::default(),
             TransactionProcessingConfig {
-                account_overrides: Some(&account_overrides),
+                account_overrides: Some(account_overrides),
                 log_messages_bytes_limit: None,
                 limit_to_load_programs: true,
                 recording_config: ExecutionRecordingConfig {
@@ -4048,14 +4063,6 @@ impl Bank {
 
         debug!("simulate_transaction: {timings:?}");
 
-        Self::simulation_result(processing_results, balance_collector, number_of_accounts)
-    }
-
-    fn simulation_result(
-        mut processing_results: Vec<TransactionProcessingResult>,
-        balance_collector: Option<BalanceCollector>,
-        number_of_accounts: usize,
-    ) -> TransactionSimulationResult {
         let processing_result = processing_results
             .pop()
             .unwrap_or(Err(TransactionError::InvalidProgramForExecution));

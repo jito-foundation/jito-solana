@@ -14,7 +14,7 @@ use {
     solana_rpc_client_api::{
         bundles::{
             RpcBundleExecutionError, RpcBundleSimulationSummary, RpcSimulateBundleConfig,
-            SimulationSlotConfig,
+            RpcSimulateBundleTransactionResult, SimulationSlotConfig,
         },
         client_error::{Error as ClientError, ErrorKind as ClientErrorKind},
         config::RpcSimulateTransactionAccountsConfig,
@@ -275,16 +275,28 @@ fn test_chained_transfers_ok(rpc_client: &RpcClient, mint_keypair: &Keypair) {
     );
 }
 
-/// Simulates a bundle whose second transaction fails with `err`; results stop there.
+/// Simulates a bundle whose second transaction fails with `err`; results stop there, and the
+/// failed transaction doesn't change its payer's account. Returns the failed transaction's result.
 fn assert_second_tx_fails(
     rpc_client: &RpcClient,
     transactions: &[Transaction],
     message: &str,
     err: TransactionError,
-) {
+) -> RpcSimulateBundleTransactionResult {
     let bad_tx_signature = transactions[1].signatures[0];
+    let payers: Vec<_> = transactions
+        .iter()
+        .map(|tx| accounts(Base64, &tx.message.account_keys[..1]))
+        .collect();
     let simulate_result = rpc_client
-        .simulate_bundle_with_config(transactions, bundle_config(transactions.len()))
+        .simulate_bundle_with_config(
+            transactions,
+            RpcSimulateBundleConfig {
+                pre_execution_accounts_configs: payers.clone(),
+                post_execution_accounts_configs: payers,
+                ..bundle_config(transactions.len())
+            },
+        )
         .unwrap()
         .value;
 
@@ -298,12 +310,16 @@ fn assert_second_tx_fails(
             tx_signature: Some(bad_tx_signature.to_string())
         }
     );
-    let errs: Vec<_> = simulate_result
-        .transaction_results
-        .into_iter()
-        .map(|result| result.err)
-        .collect();
+    let mut results = simulate_result.transaction_results;
+    let errs: Vec<_> = results.iter().map(|result| result.err.clone()).collect();
     assert_eq!(errs, [None, Some(err)]);
+    let failed = results.pop().unwrap();
+    assert_eq!(failed.pre_execution_accounts.as_ref().unwrap().len(), 1);
+    assert_eq!(
+        failed.pre_execution_accounts,
+        failed.post_execution_accounts
+    );
+    failed
 }
 
 fn test_last_tx_fails(rpc_client: &RpcClient, mint_keypair: &Keypair) {
@@ -320,33 +336,53 @@ fn test_last_tx_fails(rpc_client: &RpcClient, mint_keypair: &Keypair) {
         system_transaction::transfer(mint_keypair, &Pubkey::new_unique(), rent, latest_blockhash),
     ];
 
-    assert_second_tx_fails(
+    let failed = assert_second_tx_fails(
         rpc_client,
         &transactions,
         "This account may not be used to pay transaction fees",
         TransactionError::InvalidAccountForFee,
     );
+    // It never ran, so it has no logs and changes no balances.
+    assert_eq!(failed.logs, Some(vec![]));
+    assert_eq!(failed.units_consumed, Some(0));
+    assert_eq!(failed.fee, None);
+    assert!(failed.pre_balances.is_some());
+    assert_eq!(failed.pre_balances, failed.post_balances);
 }
 
 fn test_program_execution_error(rpc_client: &RpcClient, mint_keypair: &Keypair) {
     let (latest_blockhash, rent) = bundle_transaction_inputs(rpc_client);
 
     let kp = Keypair::new();
+    let funding = rent.saturating_mul(2);
+    // Together the transfers send just over `rent`, and log more than 1,000 bytes.
+    let lamports = rent.saturating_div(11).saturating_add(1);
+    let mut failing = system_transaction::transfer(&kp, &new_rand(), lamports, latest_blockhash);
+    failing.message.instructions = vec![failing.message.instructions[0].clone(); 11];
+    failing.sign(&[&kp], latest_blockhash);
     let transactions = vec![
-        system_transaction::transfer(
-            mint_keypair,
-            &kp.pubkey(),
-            rent.saturating_mul(2),
-            latest_blockhash,
-        ),
-        system_transaction::transfer(&kp, &new_rand(), rent.saturating_add(1), latest_blockhash),
+        system_transaction::transfer(mint_keypair, &kp.pubkey(), funding, latest_blockhash),
+        failing,
     ];
 
-    assert_second_tx_fails(
+    let failed = assert_second_tx_fails(
         rpc_client,
         &transactions,
         "Transaction results in an account (0) with insufficient funds for rent",
         TransactionError::InsufficientFundsForRent { account_index: 0 },
+    );
+    // The transfers finished before the rent check failed, and the fee is still charged.
+    let transfer_logs = [
+        "Program 11111111111111111111111111111111 invoke [1]".to_string(),
+        "Program 11111111111111111111111111111111 success".to_string(),
+    ];
+    assert_eq!(failed.logs, Some(vec![transfer_logs; 11].concat()));
+    assert_eq!(failed.units_consumed, Some(1_650));
+    assert_eq!(failed.fee, Some(5000));
+    assert_eq!(failed.pre_balances, Some(vec![funding, 0, 1]));
+    assert_eq!(
+        failed.post_balances,
+        Some(vec![funding.saturating_sub(5000), 0, 1])
     );
 }
 

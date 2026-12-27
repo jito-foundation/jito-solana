@@ -41,7 +41,6 @@ fn simulate(
         transactions,
         &requested_accounts,
         &requested_accounts,
-        None,
     )
     .into_iter()
     .map(|(_pre_accounts, simulation, _post_accounts)| simulation.result)
