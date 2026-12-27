@@ -110,7 +110,7 @@ pub fn process_and_record_bundle(
         && start.elapsed() < max_bundle_duration
         && consumer
             .execution_account_locks()
-            .try_lock_batch(txs, repeat(Ok(())))
+            .try_lock_batch(bank.bank_id(), txs, repeat(Ok(())))
             .results()
             .contains(&Err(TransactionError::AccountInUse))
     {
@@ -161,6 +161,7 @@ mod tests {
         solana_entry::entry::Entry,
         solana_genesis_config::GenesisConfig,
         solana_keypair::Keypair,
+        solana_leader_schedule::SlotLeader,
         solana_ledger::genesis_utils::{
             GenesisConfigInfo, bootstrap_validator_stake_lamports,
             create_genesis_config_with_leader,
@@ -263,9 +264,11 @@ mod tests {
         let held = transfer_from_mint();
         let bundle = transfer_from_mint();
         // Another executor's batch holds the mint.
-        let batch = consumer
-            .execution_account_locks()
-            .try_lock_batch(&held, [Ok(())].into_iter());
+        let batch = consumer.execution_account_locks().try_lock_batch(
+            bank.bank_id(),
+            &held,
+            [Ok(())].into_iter(),
+        );
 
         let start = Instant::now();
         let result = process_bundle(&consumer, &bank, &bundle);
@@ -299,6 +302,26 @@ mod tests {
             );
             assert_matches!(BundleStage::to_bundle_result(&output), Ok(()));
         });
+    }
+
+    #[test]
+    fn test_bundle_ignores_locks_held_on_another_bank() {
+        let (genesis_config, mint_keypair, bank, _bank_forks) = test_bank();
+        let next_bank = Bank::new_from_parent(bank.clone(), SlotLeader::new_unique(), 1);
+        let (consumer, _record_receiver) = new_test_consumer(&next_bank);
+        let [held, bundle] = [1, 2].map(|lamports| {
+            let hash = genesis_config.hash();
+            sanitize_transactions(vec![transfer(&mint_keypair, &new_rand(), lamports, hash)])
+        });
+
+        // A batch that outlives its slot can't commit, so it must not delay the next one.
+        let _held = consumer.execution_account_locks().try_lock_batch(
+            bank.bank_id(),
+            &held,
+            [Ok(())].into_iter(),
+        );
+        let (results, _) = process_bundle(&consumer, &next_bank, &bundle);
+        assert_matches!(results[..], [CommitTransactionDetails::Committed { .. }]);
     }
 
     #[test]
@@ -585,9 +608,11 @@ mod tests {
             1,
             genesis_config.hash(),
         )]);
-        let _batch = consumer
-            .execution_account_locks()
-            .try_lock_batch(&held, [Ok(())].into_iter());
+        let _batch = consumer.execution_account_locks().try_lock_batch(
+            bank.bank_id(),
+            &held,
+            [Ok(())].into_iter(),
+        );
         let start = Instant::now();
         let output = process_and_record_bundle(
             &consumer,
