@@ -19,7 +19,9 @@ use {
             spawn_forwarding_stage,
         },
         proxy::{
-            block_engine_stage::{BlockBuilderFeeInfo, BlockEngineConfig, BlockEngineStage},
+            block_engine_stage::{
+                BlockBuilderFeeInfo, BlockEngineConfig, BlockEngineStage, StageContext,
+            },
             fetch_stage_manager::{FetchStageManager, TpuPacketSender},
             relayer_stage::{RelayerConfig, RelayerStage},
         },
@@ -155,21 +157,10 @@ impl Tpu {
             vote_forwarding_client: _vote_forwarding_client,
         } = sockets;
 
-        // [----------]
-        // [-- QUIC --] \
-        // [----------]  \____     [-----------------------]     [--------------------]     [------------------]
-        //                    ---- [--- TpuPacketSender ---] --> [-- SigverifyStage --] --> [-- BankingStage --]
-        // [--------------]  /     [-----------------------]     [--------------------]     [------------------]
-        // [-- Vortexor --] /
-        // [--------------]
-        //
-        //                                                 sigverify_stage_*
-
         // Packets from fetch stage and quic server go to sigverify, or are dropped while
         // FetchStageManager advertises a relayer or BAM TPU.
-        let (sigverify_stage_sender, sigverify_stage_receiver) =
-            agave_wake_channel::bounded(TPU_CHANNEL_SIZE);
-        let tpu_packet_sender = TpuPacketSender::new(sigverify_stage_sender.clone());
+        let (packet_sender, packet_receiver) = agave_wake_channel::bounded(TPU_CHANNEL_SIZE);
+        let tpu_packet_sender = TpuPacketSender::new(packet_sender.clone());
         let (forwarded_packet_sender, forwarded_packet_receiver) =
             bounded(TPU_FORWARD_CHANNEL_SIZE);
         let shared_leader_state = poh_recorder.read().unwrap().shared_leader_state();
@@ -241,7 +232,7 @@ impl Tpu {
         let scheduler_priority_floor = Arc::new(SchedulerPriorityFloor::new());
 
         let sigverify_stage = SigVerifyStage::new(
-            sigverify_stage_receiver,
+            packet_receiver,
             transaction_sender.clone(),
             forward_stage_sender.clone(),
             tpu_sigverify_threads,
@@ -263,17 +254,17 @@ impl Tpu {
         let (unverified_bundle_sender, unverified_bundle_receiver) = bounded(1024);
         let bam_enabled = Arc::new(AtomicU8::new(BamConnectionState::Disconnected as u8));
 
-        let block_engine_stage = BlockEngineStage::new(
+        let block_engine_stage = BlockEngineStage::new(StageContext {
             block_engine_config,
-            unverified_bundle_sender,
-            cluster_info.clone(),
-            sigverify_stage_sender.clone(),
-            transaction_sender.clone(),
-            exit.clone(),
-            &block_builder_fee_info,
-            shred_receivers.shredstream.clone(),
-            bam_enabled.clone(),
-        );
+            cluster_info: cluster_info.clone(),
+            bundle_tx: unverified_bundle_sender,
+            packet_tx: packet_sender.clone(),
+            banking_packet_sender: transaction_sender.clone(),
+            exit: exit.clone(),
+            block_builder_fee_info: block_builder_fee_info.clone(),
+            shredstream_receiver_address: shred_receivers.shredstream.clone(),
+            bam_enabled: bam_enabled.clone(),
+        });
         let (verified_bundle_sender, verified_bundle_receiver) = bounded(1024);
         let bundle_sigverify_stage = BundleSigverifyStage::new(
             sigverify_threadpool,
@@ -297,7 +288,7 @@ impl Tpu {
             relayer_config,
             cluster_info.clone(),
             heartbeat_tx,
-            sigverify_stage_sender,
+            packet_sender,
             exit.clone(),
         );
         let bundle_account_locker = BundleAccountLocker::default();
@@ -327,6 +318,12 @@ impl Tpu {
         // structurally so changing the shared URL cannot activate BAM in external-scheduler mode.
         let bam_dependencies = scheduler_bindings.is_none().then_some(bam_dependencies);
 
+        let tip_dependencies = TipProcessingDependencies {
+            tip_manager,
+            block_builder_fee_info,
+            cluster_info: cluster_info.clone(),
+            bundle_account_locker: bundle_account_locker.clone(),
+        };
         let banking_stage = BankingStage::new_num_threads(
             block_production_method,
             poh_recorder.clone(),
@@ -343,14 +340,8 @@ impl Tpu {
             prioritization_fee_cache.clone(),
             filter_keys.clone(),
             scheduler_priority_floor,
-            bundle_account_locker.clone(),
-            Some(TipProcessingDependencies {
-                tip_manager: tip_manager.clone(),
-                block_builder_fee_info: block_builder_fee_info.clone(),
-                cluster_info: cluster_info.clone(),
-                bundle_account_locker: bundle_account_locker.clone(),
-            }),
-            bam_dependencies.clone(),
+            bundle_account_locker,
+            bam_dependencies.clone().zip(Some(tip_dependencies.clone())),
         );
 
         #[cfg(unix)]
@@ -377,7 +368,6 @@ impl Tpu {
         );
 
         let bundle_stage = BundleStage::new(
-            cluster_info,
             bank_forks.clone(),
             poh_recorder,
             alpenglow_slot_clock,
@@ -386,9 +376,7 @@ impl Tpu {
             transaction_status_sender,
             log_messages_bytes_limit,
             exit.clone(),
-            tip_manager,
-            bundle_account_locker,
-            &block_builder_fee_info,
+            tip_dependencies,
             bam_enabled,
             prioritization_fee_cache.clone(),
             filter_keys.iter().copied().collect::<AHashSet<_>>(),

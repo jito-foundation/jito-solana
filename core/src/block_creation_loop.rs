@@ -1543,7 +1543,6 @@ mod tests {
                 committer::Committer,
                 consume_worker::ConsumeWorker,
                 consumer::Consumer,
-                decision_maker::BufferedPacketsDecision,
                 scheduler_messages::MaxAge,
                 transaction_scheduler::{
                     bam_scheduler::BamScheduler,
@@ -1857,10 +1856,6 @@ mod tests {
     #[test]
     fn test_leader_bank_skips_stale_identity_and_recovers() {
         test_stale_identity_and_recovery(false);
-    }
-
-    #[test]
-    fn test_fast_leader_handover_skips_stale_identity_and_recovers() {
         test_stale_identity_and_recovery(true);
     }
 
@@ -2253,7 +2248,7 @@ mod tests {
         .collect();
         let mut container = TransactionStateContainer::with_capacity(8);
         container
-            .insert_new_batch(txns_max_age, u64::MAX, true, leader_slot, 71)
+            .insert_new_batch(txns_max_age, true, leader_slot, 71)
             .unwrap();
         container
             .insert_new_batch(
@@ -2263,7 +2258,6 @@ mod tests {
                 )]
                 .into_iter()
                 .collect(),
-                u64::MAX - 1,
                 false,
                 leader_slot,
                 72,
@@ -2280,10 +2274,7 @@ mod tests {
             shared_leader_state.clone(),
             None,
         );
-        let optimistic_decision = BufferedPacketsDecision::Consume(optimistic_bank);
-        bam_scheduler
-            .receive_completed(&mut container, &optimistic_decision)
-            .unwrap();
+        bam_scheduler.receive_completed(&mut container).unwrap();
         bam_scheduler
             .schedule(&mut container, 0, SchedulingBudget::default())
             .unwrap();
@@ -2418,7 +2409,6 @@ mod tests {
         );
         let worker_handle = thread::spawn(move || worker.run().unwrap());
 
-        let replacement_decision = BufferedPacketsDecision::Consume(new_bank.clone());
         let control_recipient = Pubkey::new_unique();
         let control = [(
             runtime_transfer(&mint_keypair, control_recipient, recent_blockhash),
@@ -2429,21 +2419,17 @@ mod tests {
         for (seq_id, batch) in [(71, None), (72, None), (73, Some(control))] {
             if let Some(batch) = batch {
                 container
-                    .insert_new_batch(batch, u64::MAX, true, leader_slot, seq_id)
+                    .insert_new_batch(batch, true, leader_slot, seq_id)
                     .unwrap();
             }
-            bam_scheduler
-                .receive_completed(&mut container, &replacement_decision)
-                .unwrap();
+            bam_scheduler.receive_completed(&mut container).unwrap();
             bam_scheduler
                 .schedule(&mut container, 0, SchedulingBudget::default())
                 .unwrap();
 
             let result_deadline = Instant::now() + Duration::from_secs(5);
             let response = loop {
-                bam_scheduler
-                    .receive_completed(&mut container, &replacement_decision)
-                    .unwrap();
+                bam_scheduler.receive_completed(&mut container).unwrap();
                 if let Ok(response) = response_receiver.try_recv() {
                     break response;
                 }

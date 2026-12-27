@@ -1,5 +1,6 @@
 #![cfg(test)]
 mod bank_creation_notifications;
+mod jito;
 use {
     super::{
         test_utils::{goto_end_of_slot, update_vote_account_timestamp},
@@ -168,7 +169,7 @@ fn create_genesis_config_no_tx_fee_no_rent(lamports: u64) -> (GenesisConfig, Key
     )
 }
 
-pub(super) fn create_genesis_config_no_tx_fee(lamports: u64) -> (GenesisConfig, Keypair) {
+fn create_genesis_config_no_tx_fee(lamports: u64) -> (GenesisConfig, Keypair) {
     // genesis_config creates config with default fee rate and default rent
     // override to set fee rate to zero.
     let (mut genesis_config, mint_keypair) = create_genesis_config(lamports);
@@ -1908,10 +1909,7 @@ fn new_from_parent(parent: Arc<Bank>) -> Bank {
     Bank::new_from_parent(parent, SlotLeader::default(), slot)
 }
 
-pub(super) fn new_from_parent_with_fork_next_slot(
-    parent: Arc<Bank>,
-    fork: &RwLock<BankForks>,
-) -> Arc<Bank> {
+fn new_from_parent_with_fork_next_slot(parent: Arc<Bank>, fork: &RwLock<BankForks>) -> Arc<Bank> {
     let slot = parent.slot() + 1;
     Bank::new_from_parent_with_bank_forks(fork, parent, SlotLeader::default(), slot)
 }

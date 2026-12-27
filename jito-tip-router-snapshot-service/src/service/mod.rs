@@ -146,13 +146,11 @@ impl TipRouterSnapshotService {
 mod tests {
     use {
         super::publication_state::SnapshotPublicationTracker,
-        crate::notification_filter::TipRouterEpochBoundaryFilter,
+        crate::notification_filter::should_forward as filter,
         solana_clock::Slot,
         solana_epoch_schedule::EpochSchedule,
         solana_hash::Hash,
-        solana_rpc::optimistically_confirmed_bank_tracker::{
-            BankNotification, BankNotificationFilter,
-        },
+        solana_rpc::optimistically_confirmed_bank_tracker::BankNotification,
         solana_runtime::{
             bank::{Bank, BankId, SlotLeader},
             genesis_utils::create_genesis_config,
@@ -192,7 +190,7 @@ mod tests {
     #[test_case(genesis_bank(), false ; "frozen_genesis_bank_is_rejected")]
     fn frozen_bank_filter_matches_publication_eligibility(bank: Arc<Bank>, should_forward: bool) {
         let notification = BankNotification::Frozen(bank.clone());
-        let filter_result = TipRouterEpochBoundaryFilter.should_forward(&notification);
+        let filter_result = filter(&notification);
         assert_eq!(filter_result, should_forward);
 
         let publication_result = SnapshotPublicationTracker::new()
@@ -217,10 +215,7 @@ mod tests {
         ];
 
         for (notification, should_forward) in cases {
-            assert_eq!(
-                TipRouterEpochBoundaryFilter.should_forward(&notification),
-                should_forward
-            );
+            assert_eq!(filter(&notification), should_forward);
         }
     }
 }

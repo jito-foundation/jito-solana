@@ -316,15 +316,12 @@ fn try_schedule_transaction<Tx: TransactionWithMeta>(
         .map(|(index, key)| (key, transaction.is_writable(index)));
 
     // Check bundle account locks doesn't have it yet
-    let l_account_locks = bundle_account_locker.account_locks();
-    if transaction_account_locks
-        .clone()
-        .any(|(lock, writable)| l_account_locks.conflicts(lock, writable))
+    if !bundle_account_locker
+        .account_locks()
+        .can_lock(transaction_account_locks.clone())
     {
         return Err(TransactionSchedulingError::UnschedulableConflicts);
     }
-    // The scheduler's own account locks below are never read by the bundle stage.
-    drop(l_account_locks);
 
     let thread_id = match account_locks.try_lock_accounts(
         transaction_account_locks,
@@ -354,7 +351,6 @@ mod test {
     use {
         super::*,
         crate::banking_stage::{
-            decision_maker::BufferedPacketsDecision,
             scheduler_messages::{MaxAge, TransactionId},
             transaction_scheduler::transaction_state_container::TransactionStateContainer,
         },
@@ -395,19 +391,6 @@ mod test {
         Vec<Receiver<ConsumeWork<RuntimeTransaction<SanitizedTransaction>>>>,
         Sender<FinishedConsumeWork<RuntimeTransaction<SanitizedTransaction>>>,
     ) {
-        create_test_frame_with_bundle_locker(num_threads, config, BundleAccountLocker::default())
-    }
-
-    #[allow(clippy::type_complexity)]
-    fn create_test_frame_with_bundle_locker(
-        num_threads: usize,
-        config: GreedySchedulerConfig,
-        bundle_account_locker: BundleAccountLocker,
-    ) -> (
-        GreedyScheduler<RuntimeTransaction<SanitizedTransaction>>,
-        Vec<Receiver<ConsumeWork<RuntimeTransaction<SanitizedTransaction>>>>,
-        Sender<FinishedConsumeWork<RuntimeTransaction<SanitizedTransaction>>>,
-    ) {
         let (consume_work_senders, consume_work_receivers) =
             (0..num_threads).map(|_| bounded(1024)).unzip();
         let (finished_consume_work_sender, finished_consume_work_receiver) = bounded(1024);
@@ -415,7 +398,7 @@ mod test {
             consume_work_senders,
             finished_consume_work_receiver,
             config,
-            bundle_account_locker,
+            BundleAccountLocker::default(),
         );
         (
             scheduler,
@@ -514,12 +497,7 @@ mod test {
                 extra_info: None,
             })
             .unwrap();
-        assert_eq!(
-            scheduler
-                .receive_completed(&mut container, &BufferedPacketsDecision::Hold)
-                .unwrap(),
-            (1, 0)
-        );
+        assert_eq!(scheduler.receive_completed(&mut container).unwrap(), (1, 0));
         assert_eq!(
             scheduler
                 .schedule(&mut container, TEST_SLOT, UNLIMITED_BUDGET)
@@ -536,12 +514,7 @@ mod test {
                 extra_info: None,
             })
             .unwrap();
-        assert_eq!(
-            scheduler
-                .receive_completed(&mut container, &BufferedPacketsDecision::Hold)
-                .unwrap(),
-            (1, 0)
-        );
+        assert_eq!(scheduler.receive_completed(&mut container).unwrap(), (1, 0));
     }
 
     fn single_transfer_transaction_size() -> u64 {
@@ -691,9 +664,7 @@ mod test {
                 extra_info: None,
             })
             .unwrap();
-        scheduler
-            .receive_completed(&mut container, &BufferedPacketsDecision::Hold)
-            .unwrap();
+        scheduler.receive_completed(&mut container).unwrap();
         let summary = scheduler
             .schedule(&mut container, TEST_SLOT, budget)
             .unwrap();
@@ -751,9 +722,7 @@ mod test {
                 extra_info: None,
             })
             .unwrap();
-        scheduler
-            .receive_completed(&mut container, &BufferedPacketsDecision::Hold)
-            .unwrap();
+        scheduler.receive_completed(&mut container).unwrap();
         let summary = scheduler
             .schedule(&mut container, TEST_SLOT, budget)
             .unwrap();
@@ -968,60 +937,44 @@ mod test {
 
     #[test]
     fn test_schedule_bundle_account_locker() {
-        let bundle_account_locker = BundleAccountLocker::default();
         let bank = Bank::new_for_tests(&GenesisConfig::default());
-
-        let keypair_1 = Keypair::new();
-        let keypair_2 = Keypair::new();
-        let tx_1_a = transfer(&keypair_1, &keypair_1.pubkey(), 1, Hash::default());
-        let tx_1_b = transfer(&keypair_1, &keypair_1.pubkey(), 2, Hash::default());
-        let tx_2_a = transfer(&keypair_2, &keypair_2.pubkey(), 1, Hash::default());
-        let tx_2_b = transfer(&keypair_2, &keypair_2.pubkey(), 2, Hash::default());
-
-        let runtime_tx_1_a = RuntimeTransaction::from_transaction_for_tests(tx_1_a);
-        let runtime_tx_1_b = RuntimeTransaction::from_transaction_for_tests(tx_1_b);
-        let runtime_tx_1_b = vec![runtime_tx_1_b];
-        let runtime_tx_2_a = RuntimeTransaction::from_transaction_for_tests(tx_2_a);
-        let runtime_tx_2_b = RuntimeTransaction::from_transaction_for_tests(tx_2_b);
-        let runtime_tx_2_b = vec![runtime_tx_2_b];
+        let (keypair_1, keypair_2) = (Keypair::new(), Keypair::new());
+        let [queued_1, held_1, queued_2, held_2] = [
+            (&keypair_1, 1),
+            (&keypair_1, 2),
+            (&keypair_2, 1),
+            (&keypair_2, 2),
+        ]
+        .map(|(keypair, lamports)| {
+            RuntimeTransaction::from_transaction_for_tests(transfer(
+                keypair,
+                &keypair.pubkey(),
+                lamports,
+                Hash::default(),
+            ))
+        });
 
         let mut container = TransactionStateContainer::with_capacity(10 * 1024);
-        container.insert_new_transaction(runtime_tx_1_a, MaxAge::MAX, 1, 5000);
-        container.insert_new_transaction(runtime_tx_2_a, MaxAge::MAX, 1, 5000);
+        container.insert_new_transaction(queued_1, MaxAge::MAX, 1, 5000);
+        container.insert_new_transaction(queued_2, MaxAge::MAX, 1, 5000);
 
-        let (mut scheduler, work_receivers, _finished_work_sender) =
-            create_test_frame_with_bundle_locker(
-                1,
-                GreedySchedulerConfig {
-                    target_scheduled_cus: 4 * 5_000, // 2 txs per thread
-                    ..GreedySchedulerConfig::default()
-                },
-                bundle_account_locker.clone(),
-            );
+        let (mut scheduler, work_receivers, _finished_work_sender) = create_test_frame(
+            1,
+            GreedySchedulerConfig {
+                target_scheduled_cus: 4 * 5_000, // 2 txs per thread
+                ..GreedySchedulerConfig::default()
+            },
+        );
+        let bundle_account_locker = scheduler.bundle_account_locker.clone();
 
-        bundle_account_locker
-            .lock_bundle(&runtime_tx_1_b, &bank)
-            .unwrap();
-
-        let scheduling_summary = scheduler
-            .schedule(&mut container, TEST_SLOT, UNLIMITED_BUDGET)
-            .unwrap();
-        assert_eq!(scheduling_summary.num_scheduled, 1);
-        assert_eq!(collect_work(&work_receivers[0]).1, [vec![1]]);
-        bundle_account_locker
-            .unlock_bundle(&runtime_tx_1_b, &bank)
-            .unwrap();
-
-        bundle_account_locker
-            .lock_bundle(&runtime_tx_2_b, &bank)
-            .unwrap();
-        let scheduling_summary = scheduler
-            .schedule(&mut container, TEST_SLOT, UNLIMITED_BUDGET)
-            .unwrap();
-        assert_eq!(scheduling_summary.num_scheduled, 1);
-        assert_eq!(collect_work(&work_receivers[0]).1, [vec![0]]);
-        bundle_account_locker
-            .unlock_bundle(&runtime_tx_2_b, &bank)
-            .unwrap();
+        for (held, scheduled) in [([held_1], 1), ([held_2], 0)] {
+            bundle_account_locker.lock_bundle(&held, &bank).unwrap();
+            let scheduling_summary = scheduler
+                .schedule(&mut container, TEST_SLOT, UNLIMITED_BUDGET)
+                .unwrap();
+            assert_eq!(scheduling_summary.num_scheduled, 1);
+            assert_eq!(collect_work(&work_receivers[0]).1, [vec![scheduled]]);
+            bundle_account_locker.unlock_bundle(&held, &bank).unwrap();
+        }
     }
 }

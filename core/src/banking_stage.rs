@@ -111,8 +111,7 @@ pub struct BankingStage {
     priority_floor: Arc<SchedulerPriorityFloor>,
     threads: FuturesUnordered<NamedTask<std::thread::Result<()>>>,
     bundle_account_locker: BundleAccountLocker,
-    tip_processing_dependencies: Option<TipProcessingDependencies>,
-    bam_dependencies: Option<BamDependencies>,
+    bam_dependencies: Option<(BamDependencies, TipProcessingDependencies)>,
 }
 
 impl BankingStage {
@@ -134,8 +133,7 @@ impl BankingStage {
         filter_keys: Arc<HashSet<Pubkey>>,
         priority_floor: Arc<SchedulerPriorityFloor>,
         bundle_account_locker: BundleAccountLocker,
-        tip_processing_dependencies: Option<TipProcessingDependencies>,
-        bam_dependencies: Option<BamDependencies>,
+        bam_dependencies: Option<(BamDependencies, TipProcessingDependencies)>,
     ) -> BankingStageHandle {
         let committer = Committer::new(transaction_status_sender, prioritization_fee_cache);
 
@@ -157,7 +155,6 @@ impl BankingStage {
             priority_floor,
             threads: FuturesUnordered::default(),
             bundle_account_locker,
-            tip_processing_dependencies,
             bam_dependencies,
         };
 
@@ -275,9 +272,7 @@ impl BankingStage {
         scheduler_config: SchedulerConfig,
     ) -> Result<Vec<JoinHandle<()>>, ()> {
         let bundle_account_locker = self.bundle_account_locker.clone();
-        let filter_keys = self.filter_keys.clone();
-        let jito_filter_keys = Arc::new(filter_keys.iter().copied().collect::<AHashSet<_>>());
-        let tip_processing_dependencies = self.tip_processing_dependencies.clone();
+        let jito_filter_keys = self.filter_keys.iter().copied().collect::<AHashSet<_>>();
         let bam_dependencies = self.bam_dependencies.clone();
         info!("Spawning internal central scheduler");
 
@@ -358,7 +353,7 @@ impl BankingStage {
 
         let bam_enabled = bam_dependencies
             .as_ref()
-            .map(|bam| bam.bam_enabled.clone())
+            .map(|(bam, _)| bam.bam_enabled.clone())
             .unwrap_or_default();
         let bam_scheduler_exit = exit.clone();
         let bam_scheduler_config = scheduler_config.clone();
@@ -411,7 +406,7 @@ impl BankingStage {
                 .unwrap(),
         );
 
-        if let Some(bam_dependencies) = bam_dependencies {
+        if let Some((bam_dependencies, tip_dependencies)) = bam_dependencies {
             // Spawn BAM workers
             // Create channels for communication between scheduler and workers
             let num_workers = NUM_BAM_WORKERS;
@@ -449,7 +444,6 @@ impl BankingStage {
             // Spawn the BAM scheduler thread
             let bam_scheduler_bank_forks = self.bank_forks.clone();
             let bam_shared_leader_state = self.poh_recorder.read().unwrap().shared_leader_state();
-            let tip_processing = tip_processing_dependencies.map(|tips| (consumer, tips));
             threads.push(
                 Builder::new()
                     .name("solBamSched".to_string())
@@ -459,7 +453,7 @@ impl BankingStage {
                             finished_work_receiver,
                             bam_dependencies.outbound_sender.clone(),
                             bam_shared_leader_state.clone(),
-                            tip_processing,
+                            Some((consumer, tip_dependencies)),
                         );
                         let bam_sharable_banks =
                             bam_scheduler_bank_forks.read().unwrap().sharable_banks();
@@ -470,7 +464,7 @@ impl BankingStage {
                             bam_dependencies.outbound_sender.clone(),
                             bam_sharable_banks.clone(),
                             Some(bam_shared_leader_state),
-                            jito_filter_keys.as_ref().clone(),
+                            jito_filter_keys,
                         );
 
                         let mut scheduler_controller = SchedulerController::new(
@@ -895,7 +889,6 @@ mod tests {
             Arc::new(SchedulerPriorityFloor::new()),
             BundleAccountLocker::default(),
             None,
-            None,
         );
         drop(non_vote_sender);
         banking_stage.join().unwrap();
@@ -943,7 +936,6 @@ mod tests {
             Arc::default(),
             Arc::new(SchedulerPriorityFloor::new()),
             BundleAccountLocker::default(),
-            None,
             None,
         );
 
@@ -1060,7 +1052,6 @@ mod tests {
             Arc::default(),
             Arc::new(SchedulerPriorityFloor::new()),
             BundleAccountLocker::default(),
-            None,
             None,
         );
 

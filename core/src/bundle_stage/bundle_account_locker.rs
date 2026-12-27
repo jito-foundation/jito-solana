@@ -11,92 +11,18 @@
 // state for {A, B, C}, A and B would be incorrect and the entries containing the bundle would be
 // replayed improperly and that leader would have produced an invalid block.
 use {
-    super::execution_account_locks::{ExecutionAccountLocks, account_locks},
-    ahash::HashMap,
-    solana_pubkey::Pubkey,
+    super::execution_account_locks::{AccountLocks, ExecutionAccountLocks, account_locks},
     solana_runtime::bank::Bank,
     solana_runtime_transaction::{
         transaction_limits::validate_account_count, transaction_with_meta::TransactionWithMeta,
     },
-    std::{
-        collections::hash_map::Entry,
-        sync::{Arc, Mutex, MutexGuard},
-    },
-    thiserror::Error,
+    solana_transaction_error::TransactionResult,
+    std::sync::{Arc, Mutex, MutexGuard},
 };
-
-#[derive(Clone, Error, Debug)]
-pub enum BundleAccountLockerError {
-    #[error("locking error")]
-    LockingError,
-}
-
-pub type BundleAccountLockerResult<T> = Result<T, BundleAccountLockerError>;
-
-#[derive(Default, Clone)]
-pub struct BundleAccountLocks {
-    read_locks: HashMap<Pubkey, u64>,
-    write_locks: HashMap<Pubkey, u64>,
-}
-
-impl BundleAccountLocks {
-    pub fn read_locks(&self) -> &HashMap<Pubkey, u64> {
-        &self.read_locks
-    }
-
-    pub fn write_locks(&self) -> &HashMap<Pubkey, u64> {
-        &self.write_locks
-    }
-
-    /// Whether a transaction's lock on `key` conflicts with the bundle locks.
-    pub fn conflicts(&self, key: &Pubkey, writable: bool) -> bool {
-        self.write_locks.contains_key(key) || (writable && self.read_locks.contains_key(key))
-    }
-
-    pub fn lock_accounts<'a, T: Iterator<Item = (&'a Pubkey, bool)>, I: IntoIterator<Item = T>>(
-        &mut self,
-        transaction_locks: I,
-    ) {
-        for transaction_lock in transaction_locks {
-            for (acc, writable) in transaction_lock {
-                if writable {
-                    *self.write_locks.entry(*acc).or_insert(0) += 1;
-                } else {
-                    *self.read_locks.entry(*acc).or_insert(0) += 1;
-                }
-            }
-        }
-    }
-
-    pub fn unlock_accounts<
-        'a,
-        T: Iterator<Item = (&'a Pubkey, bool)>,
-        I: IntoIterator<Item = T>,
-    >(
-        &mut self,
-        transaction_locks: I,
-    ) {
-        for transaction_lock in transaction_locks {
-            for (acc, writable) in transaction_lock {
-                let locks = if writable {
-                    &mut self.write_locks
-                } else {
-                    &mut self.read_locks
-                };
-                if let Entry::Occupied(mut entry) = locks.entry(*acc) {
-                    *entry.get_mut() = entry.get().saturating_sub(1);
-                    if *entry.get() == 0 {
-                        entry.remove();
-                    }
-                }
-            }
-        }
-    }
-}
 
 #[derive(Clone, Default)]
 pub struct BundleAccountLocker {
-    account_locks: Arc<Mutex<BundleAccountLocks>>,
+    account_locks: Arc<Mutex<AccountLocks>>,
     /// Shared by every `Consumer` on the leader, so that executors fed by different schedulers
     /// never run conflicting batches at the same time.
     execution_account_locks: ExecutionAccountLocks,
@@ -109,112 +35,73 @@ impl BundleAccountLocker {
 
     /// used in BankingStage during TransactionBatch construction to ensure that BankingStage
     /// doesn't lock anything currently locked in the BundleAccountLocker
-    pub fn account_locks(&self) -> MutexGuard<'_, BundleAccountLocks> {
+    pub fn account_locks(&self) -> MutexGuard<'_, AccountLocks> {
         self.account_locks.lock().unwrap()
     }
 
-    /// Prepares a locked bundle and returns a LockedBundle containing locked accounts.
-    /// When a LockedBundle is dropped, the accounts are automatically unlocked
+    /// Reserves every account the bundle uses until `unlock_bundle`. Bundles may share accounts.
     pub fn lock_bundle<Tx: TransactionWithMeta>(
         &self,
         transactions: &[Tx],
         bank: &Bank,
-    ) -> BundleAccountLockerResult<()> {
-        let transaction_locks = Self::get_transaction_locks(transactions, bank)?;
-        self.account_locks
-            .lock()
-            .unwrap()
-            .lock_accounts(transaction_locks);
+    ) -> TransactionResult<()> {
+        Self::check_lock_limits(transactions, bank)?;
+        self.account_locks()
+            .lock(transactions.iter().flat_map(account_locks));
         Ok(())
     }
 
-    /// Unlocks bundle accounts. Note that LockedBundle::drop will auto-drop the bundle account locks
+    /// Releases a bundle's locks. Fails, like `lock_bundle`, if the bundle can't be locked.
     pub fn unlock_bundle<Tx: TransactionWithMeta>(
         &self,
         transactions: &[Tx],
         bank: &Bank,
-    ) -> BundleAccountLockerResult<()> {
-        let transaction_locks = Self::get_transaction_locks(transactions, bank)?;
-        self.account_locks
-            .lock()
-            .unwrap()
-            .unlock_accounts(transaction_locks);
+    ) -> TransactionResult<()> {
+        Self::check_lock_limits(transactions, bank)?;
+        self.account_locks()
+            .unlock(transactions.iter().flat_map(account_locks));
         Ok(())
     }
 
-    /// Returns the read and write locks for this bundle
-    /// Each lock type contains a HashMap which maps Pubkey to number of locks held
-    fn get_transaction_locks<'a, Tx: TransactionWithMeta>(
-        transactions: &'a [Tx],
+    fn check_lock_limits(
+        transactions: &[impl TransactionWithMeta],
         bank: &Bank,
-    ) -> BundleAccountLockerResult<
-        impl Iterator<Item = impl Iterator<Item = (&'a Pubkey, bool)> + use<'a, Tx>> + use<'a, Tx>,
-    > {
-        let transaction_account_lock_limits = bank.get_transaction_account_lock_limits();
-        for tx in transactions {
-            if transaction_account_lock_limits
-                .for_version(tx.version())
-                .and_then(|limit| validate_account_count(tx.account_keys(), limit))
-                .is_err()
-            {
-                return Err(BundleAccountLockerError::LockingError);
-            }
-        }
-
-        Ok(transactions.iter().map(account_locks))
+    ) -> TransactionResult<()> {
+        let limits = bank.get_transaction_account_lock_limits();
+        transactions.iter().try_for_each(|tx| {
+            validate_account_count(tx.account_keys(), limits.for_version(tx.version())?)
+        })
     }
 }
 
 #[cfg(test)]
 mod tests {
     use {
-        crate::{
-            banking_stage::transaction_scheduler::{
-                receive_and_buffer::TransactionViewReceiveAndBuffer,
-                transaction_state_container::RuntimeTransactionView,
-            },
-            bundle_stage::bundle_account_locker::BundleAccountLocker,
-        },
-        ahash::HashMap,
-        solana_genesis_config::GenesisConfig,
-        solana_keypair::Keypair,
-        solana_ledger::genesis_utils::create_genesis_config,
-        solana_perf::packet::BytesPacket,
-        solana_pubkey::Pubkey,
-        solana_runtime::{bank::Bank, genesis_utils::GenesisConfigInfo},
-        solana_signer::Signer,
-        solana_system_transaction::transfer,
-        solana_transaction::versioned::VersionedTransaction,
+        super::*, ahash::AHashMap, solana_genesis_config::GenesisConfig, solana_keypair::Keypair,
+        solana_ledger::genesis_utils::create_genesis_config, solana_pubkey::Pubkey,
+        solana_runtime::genesis_utils::GenesisConfigInfo,
+        solana_runtime_transaction::runtime_transaction::RuntimeTransaction, solana_signer::Signer,
+        solana_system_transaction::transfer, solana_transaction::sanitized::SanitizedTransaction,
         std::collections::HashSet,
     };
 
-    fn scheduled_transfer(
-        bank: &Bank,
+    fn bundle(
         genesis_config: &GenesisConfig,
         from: &Keypair,
         to: &Pubkey,
-    ) -> Vec<RuntimeTransactionView> {
-        let tx = VersionedTransaction::from(transfer(from, to, 1, genesis_config.hash()));
-        let packet = BytesPacket::from_data(&tx).unwrap();
-        let mut tx = TransactionViewReceiveAndBuffer::try_handle_packet(
-            packet.buffer().clone(),
-            bank,
-            bank,
-            bank.get_transaction_account_lock_limits(),
-            &HashSet::default(),
-        )
-        .unwrap();
-        vec![tx.take_transaction_for_scheduling().0]
+    ) -> [RuntimeTransaction<SanitizedTransaction>; 1] {
+        let transaction = transfer(from, to, 1, genesis_config.hash());
+        [RuntimeTransaction::from_transaction_for_tests(transaction)]
     }
 
     fn assert_locks<const N: usize>(locker: &BundleAccountLocker, write_locks: [Pubkey; N]) {
         let locks = locker.account_locks();
         assert_eq!(
-            locks.write_locks().keys().cloned().collect::<HashSet<_>>(),
+            locks.write_locks.keys().cloned().collect::<HashSet<_>>(),
             HashSet::from_iter(write_locks)
         );
         assert_eq!(
-            locks.read_locks().keys().cloned().collect::<HashSet<_>>(),
+            locks.read_locks.keys().cloned().collect::<HashSet<_>>(),
             HashSet::from_iter([solana_system_interface::program::id()])
         );
     }
@@ -234,8 +121,8 @@ mod tests {
         let kp1 = Keypair::new();
         let mint = mint_keypair.pubkey();
 
-        let tx0 = scheduled_transfer(&bank, &genesis_config, &mint_keypair, &kp0.pubkey());
-        let tx1 = scheduled_transfer(&bank, &genesis_config, &mint_keypair, &kp1.pubkey());
+        let tx0 = bundle(&genesis_config, &mint_keypair, &kp0.pubkey());
+        let tx1 = bundle(&genesis_config, &mint_keypair, &kp1.pubkey());
 
         bundle_account_locker.lock_bundle(&tx0, &bank).unwrap();
 
@@ -243,12 +130,11 @@ mod tests {
 
         bundle_account_locker.lock_bundle(&tx1, &bank).unwrap();
         assert_eq!(
-            bundle_account_locker.account_locks().write_locks(),
-            &HashMap::from_iter([(mint, 2), (kp0.pubkey(), 1), (kp1.pubkey(), 1)])
-        );
-        assert_eq!(
-            bundle_account_locker.account_locks().read_locks(),
-            &HashMap::from_iter([(solana_system_interface::program::id(), 2)])
+            *bundle_account_locker.account_locks(),
+            AccountLocks {
+                write_locks: AHashMap::from_iter([(mint, 2), (kp0.pubkey(), 1), (kp1.pubkey(), 1)]),
+                read_locks: AHashMap::from_iter([(solana_system_interface::program::id(), 2)]),
+            }
         );
 
         bundle_account_locker.unlock_bundle(&tx0, &bank).unwrap();
@@ -257,8 +143,9 @@ mod tests {
 
         bundle_account_locker.unlock_bundle(&tx1, &bank).unwrap();
 
-        let locks = bundle_account_locker.account_locks();
-        assert!(locks.write_locks().is_empty());
-        assert!(locks.read_locks().is_empty());
+        assert_eq!(
+            *bundle_account_locker.account_locks(),
+            AccountLocks::default()
+        );
     }
 }

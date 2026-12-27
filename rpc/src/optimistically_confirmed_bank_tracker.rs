@@ -87,8 +87,8 @@ pub type BankNotificationReceiver = Receiver<BankNotificationWithDependencyWork>
 
 /// Decides whether a subscriber should receive a given bank notification.
 ///
-/// This method runs synchronously on replay and votor root-processing producer threads.
-/// Implementations must return quickly and must not perform blocking I/O, wait on contended locks,
+/// Filters run synchronously on replay and votor root-processing producer threads. They
+/// must return quickly and must not perform blocking I/O, wait on contended locks,
 /// do expensive work, or panic. A slow, blocking, or panicking filter delays or disrupts
 /// bank-notification production for every subscriber.
 ///
@@ -96,44 +96,28 @@ pub type BankNotificationReceiver = Receiver<BankNotificationWithDependencyWork>
 /// optimistically confirmed bank tracker applies deduplication, defers notifications for banks
 /// that are not yet frozen, or handles bank hash mismatches. Duplicate and out-of-order optimistic
 /// confirmation notifications for the same slot are normal and must be handled by subscribers.
-pub trait BankNotificationFilter: Send + Sync + 'static {
-    fn should_forward(&self, notification: &BankNotification) -> bool;
-}
+pub type BankNotificationFilter = fn(&BankNotification) -> bool;
 
 pub struct BankNotificationSender {
     label: &'static str,
     tx: Sender<BankNotificationWithDependencyWork>,
-    filter: Option<Box<dyn BankNotificationFilter>>,
+    filter: Option<BankNotificationFilter>,
     disconnected: AtomicBool,
     depth_report: AtomicInterval,
 }
 
 impl BankNotificationSender {
-    /// Create a subscriber that receives every notification.
+    /// Create a subscriber that receives the notifications `filter` accepts, or all if `None`.
     ///
-    /// Prefer [`Self::channel_with_filter`] whenever the subscriber can ignore some
-    /// notifications. The primary benefit is avoiding retention of `Arc<Bank>` values in this
-    /// unbounded channel, not reducing optimistic-confirmation message throughput: those
-    /// notifications are edge-triggered once per `(slot, hash)`, rather than once per vote.
+    /// Pass a filter whenever the subscriber can ignore some notifications. The primary benefit
+    /// is avoiding retention of `Arc<Bank>` values in this unbounded channel, not reducing
+    /// optimistic-confirmation message throughput: those notifications are edge-triggered once
+    /// per `(slot, hash)`, rather than once per vote.
     /// `label` must uniquely identify this subscriber; it is emitted as the `subscriber` metric
     /// tag for queue-depth telemetry.
-    pub fn channel(label: &'static str) -> (Self, BankNotificationReceiver) {
-        Self::new_channel(label, None)
-    }
-
-    /// Create a subscriber that receives only notifications accepted by `filter`.
-    /// `label` must uniquely identify this subscriber; it is emitted as the `subscriber` metric
-    /// tag for queue-depth telemetry.
-    pub fn channel_with_filter<F: BankNotificationFilter>(
+    pub fn channel(
         label: &'static str,
-        filter: F,
-    ) -> (Self, BankNotificationReceiver) {
-        Self::new_channel(label, Some(Box::new(filter)))
-    }
-
-    fn new_channel(
-        label: &'static str,
-        filter: Option<Box<dyn BankNotificationFilter>>,
+        filter: Option<BankNotificationFilter>,
     ) -> (Self, BankNotificationReceiver) {
         // All subscriber channels are unbounded so sending to one subscriber cannot block
         // consensus-critical producers or delay notification delivery to other subscribers.
@@ -159,11 +143,7 @@ impl BankNotificationSender {
             return false;
         }
 
-        if !self
-            .filter
-            .as_ref()
-            .is_none_or(|filter| filter.should_forward(&notification.0))
-        {
+        if self.filter.is_some_and(|filter| !filter(&notification.0)) {
             return true;
         }
 
@@ -634,30 +614,8 @@ mod tests {
         crossbeam_channel::bounded,
         solana_ledger::genesis_utils::{GenesisConfigInfo, create_genesis_config},
         solana_runtime::{bank::SlotLeader, commitment::BlockCommitmentCache, dependency_tracker},
-        std::sync::atomic::{AtomicU64, AtomicUsize},
+        std::sync::atomic::AtomicU64,
     };
-
-    struct FixedBankNotificationFilter(bool);
-    impl BankNotificationFilter for FixedBankNotificationFilter {
-        fn should_forward(&self, _notification: &BankNotification) -> bool {
-            self.0
-        }
-    }
-
-    struct RejectingBankNotificationFilter {
-        observed_bank_strong_count: Arc<AtomicUsize>,
-    }
-
-    impl BankNotificationFilter for RejectingBankNotificationFilter {
-        fn should_forward(&self, notification: &BankNotification) -> bool {
-            let BankNotification::Frozen(bank) = notification else {
-                panic!("expected frozen bank notification");
-            };
-            self.observed_bank_strong_count
-                .store(Arc::strong_count(bank), Ordering::Relaxed);
-            false
-        }
-    }
 
     /// Receive the Root notifications from the channel, if no item received within 100 ms, break and return all
     /// of those received.
@@ -697,20 +655,16 @@ mod tests {
 
     #[test]
     fn test_bank_notification_subscriber_channels_are_unbounded() {
-        let (sender, _receiver) = BankNotificationSender::channel("test-subscriber");
+        let (sender, _receiver) = BankNotificationSender::channel("test-subscriber", None);
         assert_eq!(sender.tx.capacity(), None);
     }
 
     #[test]
     fn test_bank_notification_filters_are_applied_per_subscriber() {
-        let (accepting_sender, accepting_receiver) = BankNotificationSender::channel_with_filter(
-            "accepting-subscriber",
-            FixedBankNotificationFilter(true),
-        );
-        let (rejecting_sender, rejecting_receiver) = BankNotificationSender::channel_with_filter(
-            "rejecting-subscriber",
-            FixedBankNotificationFilter(false),
-        );
+        let (accepting_sender, accepting_receiver) =
+            BankNotificationSender::channel("accepting-subscriber", Some(|_| true));
+        let (rejecting_sender, rejecting_receiver) =
+            BankNotificationSender::channel("rejecting-subscriber", Some(|_| false));
         let broadcaster =
             BankNotificationBroadcaster::new(vec![rejecting_sender, accepting_sender]);
         let hash = Hash::new_unique();
@@ -731,7 +685,7 @@ mod tests {
         let (senders, receivers): (Vec<_>, Vec<_>) = connected
             .iter()
             .map(|&connected| {
-                let (sender, receiver) = BankNotificationSender::channel("subscriber");
+                let (sender, receiver) = BankNotificationSender::channel("subscriber", None);
                 (sender, connected.then_some(receiver))
             })
             .unzip();
@@ -756,13 +710,16 @@ mod tests {
     fn test_filtered_out_subscriber_does_not_clone_notification() {
         let GenesisConfigInfo { genesis_config, .. } = create_genesis_config(100);
         let bank = Arc::new(Bank::new_for_tests(&genesis_config));
-        let baseline_bank_strong_count = Arc::strong_count(&bank);
-        let observed_bank_strong_count = Arc::new(AtomicUsize::new(0));
-        let (sender, receiver) = BankNotificationSender::channel_with_filter(
+        // The filter sees the caller's two references, not a third made for this subscriber.
+        let (sender, receiver) = BankNotificationSender::channel(
             "rejecting-subscriber",
-            RejectingBankNotificationFilter {
-                observed_bank_strong_count: observed_bank_strong_count.clone(),
-            },
+            Some(|notification| {
+                let BankNotification::Frozen(bank) = notification else {
+                    panic!("expected frozen bank notification");
+                };
+                assert_eq!(Arc::strong_count(bank), 2);
+                false
+            }),
         );
         let broadcaster = BankNotificationBroadcaster::new(vec![sender]);
 
@@ -770,11 +727,7 @@ mod tests {
             broadcaster.send((BankNotification::Frozen(bank.clone()), None)),
             Ok(())
         );
-        assert_eq!(
-            observed_bank_strong_count.load(Ordering::Relaxed),
-            baseline_bank_strong_count + 1
-        );
-        assert_eq!(Arc::strong_count(&bank), baseline_bank_strong_count);
+        assert_eq!(Arc::strong_count(&bank), 1);
         assert!(receiver.try_recv().is_err());
     }
 

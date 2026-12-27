@@ -301,7 +301,7 @@ impl BamDiscovery {
     }
 
     fn connection_state(bam_enabled: &AtomicU8) -> BamConnectionState {
-        BamConnectionState::from_u8(bam_enabled.load(Ordering::Acquire))
+        BamConnectionState::from(bam_enabled.load(Ordering::Acquire))
     }
 
     // We define a "live" connection as a connection who's state is past
@@ -648,24 +648,18 @@ mod tests {
         );
     }
 
-    // BamManager alternates between these states when connection succeeds but the
+    // BamManager alternates between connecting and disconnected when connection succeeds but the
     // health check fails. Resetting the timer would prevent failover.
-    #[test]
-    fn test_stall_survives_connect_retry_churn() {
+    #[test_case(&[BamConnectionState::Connecting, BamConnectionState::Disconnected], true ; "survives connect retry churn")]
+    #[test_case(&[BamConnectionState::Connected], false ; "clears once the session is live")]
+    fn test_stall_since(states: &[BamConnectionState], kept: bool) {
         let began = Instant::now().checked_sub(CONNECT_GRACE).unwrap();
-        let stalled_since = [
-            BamConnectionState::Connecting,
-            BamConnectionState::Disconnected,
-        ]
-        .iter()
-        .cycle()
-        .take(20)
-        .fold(began, |since, state| {
+        let states = states.iter().cycle().take(20);
+        let since = states.fold(began, |since, state| {
             BamDiscovery::stall_since(*state, since)
         });
-
-        assert_eq!(stalled_since, began);
-        assert!(stalled_since.elapsed() >= CONNECT_GRACE);
+        assert_eq!(since == began, kept);
+        assert_eq!(since.elapsed() >= CONNECT_GRACE, kept);
     }
 
     #[test_case(BamConnectionState::Disconnected, false ; "disconnected")]
@@ -684,13 +678,6 @@ mod tests {
         let now = Instant::now();
         let resync_at = BamDiscovery::resync_deadline(state, now + resync_in, now);
         assert_eq!(resync_at, now + expected);
-    }
-
-    #[test]
-    fn test_stall_clears_once_the_session_is_live() {
-        let began = Instant::now().checked_sub(CONNECT_GRACE).unwrap();
-        let cleared = BamDiscovery::stall_since(BamConnectionState::Connected, began);
-        assert!(cleared > began && cleared.elapsed() < CONNECT_GRACE);
     }
 
     #[test_case("https://registry.jito.wtf/nodes", true ; "path is a node list")]
@@ -841,9 +828,8 @@ mod tests {
     #[tokio::test]
     async fn test_probe_drops_a_node_that_does_not_answer() {
         let node = ServedNode {
-            ip: "127.0.0.1".parse().unwrap(),
             grpc_port: 1,
-            region: "fra".to_string(),
+            ..served_node("127.0.0.1")
         };
         assert!(BamDiscovery::probe(&node).await.is_none());
     }
@@ -855,11 +841,7 @@ mod tests {
 
     #[test]
     fn test_url_ipv6_is_bracketed() {
-        let node = ServedNode {
-            ip: "2001:db8::1".parse().unwrap(),
-            grpc_port: 50056,
-            region: "fra".to_string(),
-        };
+        let node = served_node("2001:db8::1");
         assert_eq!(node.url(), "https://[2001:db8::1]:50056");
     }
 }

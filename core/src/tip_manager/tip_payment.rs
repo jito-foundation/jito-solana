@@ -15,18 +15,16 @@ pub enum TipPaymentError {
     DeserializationError,
 }
 
-pub type TipPaymentResult<T> = std::result::Result<T, TipPaymentError>;
-
 /// https://github.com/jito-foundation/jito-programs/blob/8f55af0a9b31ac2192415b59ce2c47329ee255a2/mev-programs/programs/tip-payment/src/lib.rs#L715
 #[derive(BorshDeserialize)]
 pub struct JitoTipPaymentConfig {
     /// The account claiming tips from the mev_payment accounts.
-    tip_receiver: Pubkey,
+    pub(crate) tip_receiver: Pubkey,
 
     /// Block builder that receives a % of fees
-    block_builder: Pubkey,
+    pub(crate) block_builder: Pubkey,
 
-    block_builder_commission_pct: u64,
+    pub(crate) block_builder_commission_pct: u64,
 
     /// Bumps used to derive PDAs
     #[allow(dead_code)]
@@ -39,7 +37,7 @@ impl JitoTipPaymentConfig {
     pub(crate) fn from_account_shared_data(
         account_shared_data: &AccountSharedData,
         program_id: &Pubkey,
-    ) -> TipPaymentResult<Self> {
+    ) -> Result<Self, TipPaymentError> {
         if account_shared_data.owner() != program_id {
             return Err(TipPaymentError::InvalidAccountOwner);
         }
@@ -63,17 +61,5 @@ impl JitoTipPaymentConfig {
         std::array::from_fn(|index| {
             Pubkey::find_program_address(&[format!("TIP_ACCOUNT_{index}").as_bytes()], program_id)
         })
-    }
-
-    pub fn tip_receiver(&self) -> Pubkey {
-        self.tip_receiver
-    }
-
-    pub fn block_builder(&self) -> Pubkey {
-        self.block_builder
-    }
-
-    pub fn block_builder_commission_pct(&self) -> u64 {
-        self.block_builder_commission_pct
     }
 }

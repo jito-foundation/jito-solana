@@ -1,20 +1,18 @@
 use {
-    crate::{
-        banking_stage::{
-            scheduler_messages::MaxAge,
-            transaction_scheduler::{
-                receive_and_buffer::{PacketHandlingError, TransactionViewReceiveAndBuffer},
-                transaction_state_container::{
-                    RuntimeTransactionView, StateContainer, TransactionViewStateContainer,
-                },
+    crate::banking_stage::{
+        scheduler_messages::MaxAge,
+        transaction_scheduler::{
+            receive_and_buffer::{PacketHandlingError, TransactionViewReceiveAndBuffer},
+            transaction_state_container::{
+                RuntimeTransactionView, StateContainer, TransactionViewStateContainer,
             },
         },
-        packet_bundle::VerifiedPacketBundle,
     },
     ahash::HashSet,
-    arrayvec::ArrayVec,
+    itertools::Itertools,
     smallvec::SmallVec,
     solana_clock::Slot,
+    solana_perf::packet::PacketBatch,
     solana_pubkey::Pubkey,
     solana_runtime::bank::Bank,
     solana_runtime_transaction::transaction_meta::TransactionMeta,
@@ -123,10 +121,7 @@ impl BundleStorage {
 
         // only want to pop from the unprocessed bundles queue and wait for slot boundary to refresh from cost_model_buffered_bundles
         let container_ids = self.unprocessed_bundles.pop_front()?;
-        let (bundle_transactions, bundle_max_ages): (
-            SmallVec<[RuntimeTransactionView; 5]>,
-            SmallVec<[MaxAge; 5]>,
-        ) = container_ids
+        let (transactions, max_ages) = container_ids
             .iter()
             .map(|id| {
                 self.transaction_view_state_container
@@ -138,20 +133,18 @@ impl BundleStorage {
 
         Some(BundleStorageEntry {
             container_ids,
-            transactions: bundle_transactions,
-            max_ages: bundle_max_ages,
+            transactions,
+            max_ages,
         })
     }
 
     pub fn insert_bundle(
         &mut self,
-        bundle: VerifiedPacketBundle,
+        batch: PacketBatch,
         root_bank: &Bank,
         working_bank: &Bank,
         blacklisted_accounts: &HashSet<Pubkey>,
     ) -> Result<(), BundleStorageError> {
-        let batch = bundle.take();
-
         // Packet checks
         if batch.is_empty() {
             return Err(BundleStorageError::EmptyBatch);
@@ -159,11 +152,7 @@ impl BundleStorage {
         if batch.len() > Self::MAX_PACKETS_PER_BUNDLE {
             return Err(BundleStorageError::BundleTooLarge);
         }
-        if let Some(idx) = batch
-            .iter()
-            .enumerate()
-            .find_map(|(idx, packet)| packet.meta().discard().then_some(idx))
-        {
+        if let Some(idx) = batch.iter().position(|packet| packet.meta().discard()) {
             return Err(BundleStorageError::PacketMarkedDiscard(idx));
         }
 
@@ -215,19 +204,16 @@ impl BundleStorage {
     }
 
     fn does_contain_duplicate_hashes(&self, container_ids: &[usize]) -> bool {
-        let mut transaction_hashes = ArrayVec::<_, { Self::MAX_PACKETS_PER_BUNDLE }>::new();
-        for container_id in container_ids.iter() {
-            let transaction_hash = self
-                .transaction_view_state_container
-                .get_transaction(*container_id)
+        let hash = |id: &usize| {
+            self.transaction_view_state_container
+                .get_transaction(*id)
                 .unwrap()
-                .message_hash();
-            if transaction_hashes.contains(&transaction_hash) {
-                return true;
-            }
-            transaction_hashes.push(transaction_hash);
-        }
-        false
+                .message_hash()
+        };
+        container_ids
+            .iter()
+            .array_combinations()
+            .any(|[a, b]| hash(a) == hash(b))
     }
 
     pub fn clear(&mut self) -> usize {
@@ -249,7 +235,6 @@ pub(super) mod tests {
         crate::{
             banking_stage::transaction_scheduler::receive_and_buffer::PacketHandlingError,
             bundle_stage::bundle_storage::{BundleStorage, BundleStorageError},
-            packet_bundle::VerifiedPacketBundle,
         },
         agave_feature_set::{
             increase_tx_v1_account_lock_limit_96, increase_tx_v1_account_lock_limit_128,
@@ -287,7 +272,7 @@ pub(super) mod tests {
         let packet = BytesPacket::from_data(tx).unwrap();
         bundle_storage
             .insert_bundle(
-                VerifiedPacketBundle::new(PacketBatch::from(vec![packet])),
+                PacketBatch::from(vec![packet]),
                 root_bank,
                 working_bank,
                 &HashSet::new(),
@@ -338,7 +323,7 @@ pub(super) mod tests {
         let transaction =
             VersionedTransaction::try_new(VersionedMessage::V0(message), &[&payer]).unwrap();
         let packet = BytesPacket::from_data(transaction).unwrap();
-        let bundle = VerifiedPacketBundle::new(PacketBatch::from(vec![packet]));
+        let bundle = PacketBatch::from(vec![packet]);
         let mut bundle_storage = BundleStorage::with_capacity(1);
 
         assert_eq!(
@@ -406,7 +391,7 @@ pub(super) mod tests {
         let packet = BytesPacket::from_bytes(None, wincode::serialize(&tx).unwrap());
 
         let result = BundleStorage::with_capacity(1).insert_bundle(
-            VerifiedPacketBundle::new(PacketBatch::from(vec![packet])),
+            PacketBatch::from(vec![packet]),
             &root_bank,
             &working_bank,
             &HashSet::new(),
@@ -455,7 +440,7 @@ pub(super) mod tests {
         } else {
             HashSet::new()
         };
-        let bundle = VerifiedPacketBundle::new(PacketBatch::from(packets));
+        let bundle = PacketBatch::from(packets);
         assert_eq!(
             bundle_storage.insert_bundle(bundle, &bank, &bank, &blacklisted_accounts),
             Err(expected)
@@ -478,7 +463,7 @@ pub(super) mod tests {
 
         let packet = BytesPacket::from_data(test_tx()).unwrap();
 
-        let bundle = VerifiedPacketBundle::new(PacketBatch::from(vec![packet]));
+        let bundle = PacketBatch::from(vec![packet]);
         let result = bundle_storage.insert_bundle(bundle, &bank, &bank, &HashSet::new());
         assert_eq!(result, Err(BundleStorageError::ContainerFull));
         assert_eq!(bundle_storage.unprocessed_bundles.len(), 10);
@@ -492,7 +477,7 @@ pub(super) mod tests {
         let bank = Bank::new_for_tests(&GenesisConfig::default());
         let packet_1 = BytesPacket::from_data(test_tx()).unwrap();
         let packet_2 = BytesPacket::from_data(test_tx()).unwrap();
-        let bundle = VerifiedPacketBundle::new(PacketBatch::from(vec![packet_1, packet_2]));
+        let bundle = PacketBatch::from(vec![packet_1, packet_2]);
         let result = bundle_storage.insert_bundle(bundle, &bank, &bank, &HashSet::new());
         assert!(result.is_ok());
 

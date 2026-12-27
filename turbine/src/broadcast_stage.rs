@@ -391,10 +391,7 @@ pub fn broadcast_shreds(
     bank_forks: &RwLock<BankForks>,
     leader_schedule_cache: &LeaderScheduleCache,
     socket_addr_space: &SocketAddrSpace,
-    shredstream_receiver_address: &Option<SocketAddr>,
-    shred_receiver_addresses: &ShredReceiverAddresses,
-    bam_shred_receiver_addresses: &ShredReceiverAddresses,
-    multicast_receiver_address: &Option<SocketAddr>,
+    shred_receivers: &ShredReceivers,
 ) -> Result<()> {
     let mut result = Ok(());
     // Compute destinations for each of the shreds to be sent
@@ -442,11 +439,10 @@ pub fn broadcast_shreds(
     // --bind-address, so UDP sends them from shred_receiver_socket and XDP resolves their routes
     // from the kernel routing table.
     let mut external_addrs = ShredReceiverAddresses::new();
-    for &addr in bam_shred_receiver_addresses
-        .iter()
-        .chain(multicast_receiver_address)
-        .chain(shredstream_receiver_address)
-        .chain(shred_receiver_addresses)
+    for &addr in (shred_receivers.bam.load().iter())
+        .chain(shred_receivers.multicast.load().as_ref())
+        .chain(shred_receivers.shredstream.load().as_ref())
+        .chain(shred_receivers.configured.load().iter())
     {
         if !external_addrs.contains(&addr) {
             external_addrs.push(addr);
@@ -506,6 +502,7 @@ pub mod test {
     use {
         super::*,
         crate::MAX_SHRED_RECEIVER_ADDRESSES,
+        arc_swap::ArcSwap,
         crossbeam_channel::bounded,
         solana_entry::{entry::create_ticks, recorder_message::RecorderMessage},
         solana_gossip::{cluster_info::ClusterInfo, node::Node},
@@ -651,10 +648,12 @@ pub mod test {
             &bank_forks,
             &leader_schedule_cache,
             &SocketAddrSpace::Unspecified,
-            &Some(shredstream_addr),
-            &configured_addrs,
-            &bam_addrs,
-            &Some(multicast_addr),
+            &ShredReceivers {
+                configured: Arc::new(ArcSwap::from_pointee(configured_addrs)),
+                bam: Arc::new(ArcSwap::from_pointee(bam_addrs)),
+                shredstream: Arc::new(ArcSwap::from_pointee(Some(shredstream_addr))),
+                multicast: Arc::new(ArcSwap::from_pointee(Some(multicast_addr))),
+            },
         )
         .unwrap();
 

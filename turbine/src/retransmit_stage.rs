@@ -13,7 +13,6 @@ use {
     rand::Rng,
     solana_clock::Slot,
     solana_gossip::cluster_info::ClusterInfo,
-    solana_leader_schedule::NUM_CONSECUTIVE_LEADER_SLOTS,
     solana_ledger::{
         leader_schedule_cache::LeaderScheduleCache,
         shred::{
@@ -33,6 +32,7 @@ use {
     solana_runtime::{
         bank::{Bank, MAX_LEADER_SCHEDULE_STAKES},
         bank_forks::{BankForks, BankPair, SharableBanks},
+        leader_schedule_utils::last_of_consecutive_leader_slots,
     },
     solana_streamer::sendmmsg::{SendPktsError, multi_target_send},
     solana_time_utils::timestamp,
@@ -316,39 +316,17 @@ fn retransmit_batch(mut shreds: ShredBatch, worker_index: usize, context: &Worke
     stats.epoch_fetch = epoch_fetch.as_us();
     stats.root = root_bank.slot();
 
-    let shred_slots: HashSet<Slot> = shreds
-        .iter()
-        .filter_map(|shred| shred::layout::get_slot(shred))
-        .collect();
     let shred_receiver_addresses = context.shred_receivers.configured.load_full();
     let bam_shred_receiver_addresses = context.shred_receivers.bam.load_full();
     let shredstream_receiver_address = **context.shred_receivers.shredstream.load();
     let multicast_root_receiver_address = **context.shred_receivers.multicast.load();
-    let leader_schedule_cache = context.leader_schedule_cache.as_ref();
     let my_pubkey = context.cluster_info.id();
-    let mut leader_schedule_epoch = None;
-    let mut leader_schedule = None;
-    let mut leader_at_slot = |slot| {
-        let (epoch, slot_index) = working_bank.get_epoch_and_slot_index(slot);
-        let mut computed_slot_leader = None;
-        if leader_schedule_epoch != Some(epoch) {
-            leader_schedule = leader_schedule_cache.get_epoch_leader_schedule(epoch);
-            if leader_schedule.is_none() {
-                computed_slot_leader =
-                    leader_schedule_cache.slot_leader_at(slot, Some(&working_bank));
-                leader_schedule = leader_schedule_cache.get_epoch_leader_schedule(epoch);
-            }
-            leader_schedule_epoch = Some(epoch);
-        }
-        leader_schedule
-            .as_ref()
-            .map(|leader_schedule| leader_schedule[slot_index])
-            .or(computed_slot_leader)
-            .or_else(|| leader_schedule_cache.slot_leader_at(slot, Some(&working_bank)))
-    };
 
     // Resolve the leader and retransmit tree once for each distinct slot in this capped batch.
-    let cache: SlotLeaderCache = shred_slots
+    let cache: SlotLeaderCache = shreds
+        .iter()
+        .filter_map(|shred| shred::layout::get_slot(shred))
+        .collect::<HashSet<Slot>>()
         .into_iter()
         .filter_map(|slot| {
             context
@@ -356,23 +334,24 @@ fn retransmit_batch(mut shreds: ShredBatch, worker_index: usize, context: &Worke
                 .retransmit
                 .fetch_max(slot, Ordering::Relaxed);
             // Shreds have already passed signature verification, so the leader should be known.
-            let Some(slot_leader) = leader_at_slot(slot) else {
+            let Some(slot_leader) = context
+                .leader_schedule_cache
+                .slot_leader_at(slot, Some(&working_bank))
+            else {
                 stats.unknown_shred_slot_leader += shreds
                     .iter()
                     .filter(|shred| shred::layout::get_slot(shred) == Some(slot))
                     .count();
                 return None;
             };
+            let next_window_slot = last_of_consecutive_leader_slots(slot) + 1;
             let include_bam_shred_receivers = !bam_shred_receiver_addresses.is_empty()
                 && slot_leader.id != my_pubkey
-                && (1..=4).any(|offset| {
-                    slot.checked_add(offset).is_some_and(|lookahead_slot| {
-                        lookahead_slot % NUM_CONSECUTIVE_LEADER_SLOTS.get() as u64 == 0
-                            && lookahead_slot > working_bank.slot()
-                            && leader_at_slot(lookahead_slot)
-                                .is_some_and(|leader| leader.id == my_pubkey)
-                    })
-                });
+                && next_window_slot > working_bank.slot()
+                && context
+                    .leader_schedule_cache
+                    .slot_leader_at(next_window_slot, Some(&working_bank))
+                    .is_some_and(|leader| leader.id == my_pubkey);
             let cluster_nodes = context.cluster_nodes_cache.get(
                 slot,
                 &root_bank,

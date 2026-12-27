@@ -577,10 +577,7 @@ impl StandardBroadcastRun {
         shreds: Arc<Vec<Shred>>,
         broadcast_shred_batch_info: Option<BroadcastShredBatchInfo>,
         bank_forks: &RwLock<BankForks>,
-        shredstream_receiver_address: &Option<SocketAddr>,
-        shred_receiver_addresses: &ShredReceiverAddresses,
-        bam_shred_receiver_addresses: &ShredReceiverAddresses,
-        multicast_receiver_address: &Option<SocketAddr>,
+        shred_receivers: &ShredReceivers,
     ) -> Result<()> {
         trace!("Broadcasting {:?} shreds", shreds.len());
         let mut transmit_stats = TransmitShredsStats {
@@ -603,10 +600,7 @@ impl StandardBroadcastRun {
             bank_forks,
             &self.leader_schedule_cache,
             cluster_info.socket_addr_space(),
-            shredstream_receiver_address,
-            shred_receiver_addresses,
-            bam_shred_receiver_addresses,
-            multicast_receiver_address,
+            shred_receivers,
         )?;
         transmit_time.stop();
 
@@ -701,10 +695,7 @@ impl StandardBroadcastRun {
             shreds,
             batch_info,
             bank_forks,
-            &shred_receivers.shredstream.load(),
-            &shred_receivers.configured.load(),
-            &shred_receivers.bam.load(),
-            &shred_receivers.multicast.load(),
+            shred_receivers,
         )
     }
 

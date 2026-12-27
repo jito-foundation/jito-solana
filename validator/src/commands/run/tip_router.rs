@@ -4,7 +4,7 @@ mod implementation {
         clap::{Arg, ArgMatches},
         jito_tip_router_snapshot_service::{
             config::{TipRouterSnapshotConfig, cli},
-            notification_filter::TipRouterEpochBoundaryFilter,
+            notification_filter,
             service::TipRouterSnapshotService,
         },
         solana_rpc::optimistically_confirmed_bank_tracker::{
@@ -30,9 +30,9 @@ mod implementation {
     ) -> Option<ServiceSetup> {
         let config = cli::config_from_matches(matches)?;
 
-        let (sender, receiver) = BankNotificationSender::channel_with_filter(
+        let (sender, receiver) = BankNotificationSender::channel(
             "tip-router-snapshot-service",
-            TipRouterEpochBoundaryFilter,
+            Some(notification_filter::should_forward),
         );
         senders.push(sender);
 
@@ -71,47 +71,29 @@ mod implementation {
         };
 
         #[test]
-        fn tip_router_snapshot_service_requires_no_voting() {
+        fn setup_requires_no_voting_and_adds_filtered_notification_sender() {
             let default_args = DefaultArgs::default();
             let program_id = Pubkey::new_unique().to_string();
-            let matches =
-                add_args(App::new("run_command"), &default_args).get_matches_from_safe(vec![
-                    "run_command",
-                    "--enable-tip-router-snapshot-service",
-                    "--tip-router-snapshot-output-dir",
-                    "tip-router-artifacts",
-                    "--tip-router-snapshot-tip-distribution-program-id",
-                    &program_id,
-                    "--tip-router-snapshot-priority-fee-distribution-program-id",
-                    &program_id,
-                    "--tip-router-snapshot-tip-payment-program-id",
-                    &program_id,
-                ]);
-            assert!(matches.is_err());
-        }
+            let mut args = vec![
+                "run_command",
+                "--enable-tip-router-snapshot-service",
+                "--tip-router-snapshot-output-dir",
+                "tip-router-artifacts",
+                "--tip-router-snapshot-tip-distribution-program-id",
+                &program_id,
+                "--tip-router-snapshot-priority-fee-distribution-program-id",
+                &program_id,
+                "--tip-router-snapshot-tip-payment-program-id",
+                &program_id,
+            ];
+            let parse = |args: &[&str]| {
+                add_args(App::new("run_command"), &default_args).get_matches_from_safe(args)
+            };
+            assert!(parse(&args).is_err());
 
-        #[test]
-        fn setup_adds_filtered_notification_sender() {
-            let default_args = DefaultArgs::default();
-            let program_id = Pubkey::new_unique().to_string();
-            let matches = add_args(App::new("run_command"), &default_args)
-                .get_matches_from_safe(vec![
-                    "run_command",
-                    "--no-voting",
-                    "--enable-tip-router-snapshot-service",
-                    "--tip-router-snapshot-output-dir",
-                    "tip-router-artifacts",
-                    "--tip-router-snapshot-tip-distribution-program-id",
-                    &program_id,
-                    "--tip-router-snapshot-priority-fee-distribution-program-id",
-                    &program_id,
-                    "--tip-router-snapshot-tip-payment-program-id",
-                    &program_id,
-                ])
-                .unwrap();
+            args.push("--no-voting");
             let mut senders = Vec::new();
-
-            assert!(setup(&matches, &mut senders).is_some());
+            assert!(setup(&parse(&args).unwrap(), &mut senders).is_some());
             assert_eq!(senders.len(), 1);
         }
     }

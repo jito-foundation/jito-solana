@@ -1391,7 +1391,6 @@ mod tests {
         super::*,
         agave_snapshots::snapshot_config::SnapshotConfig,
         agave_votor::event::VotorEventSender,
-        arc_swap::ArcSwap,
         crossbeam_channel::bounded,
         serde_json::Value,
         solana_accounts_db::accounts_db::ACCOUNTS_DB_CONFIG_FOR_TESTING,
@@ -1415,7 +1414,6 @@ mod tests {
             bank_forks::BankForks,
             genesis_utils::{ValidatorVoteKeypairs, create_genesis_config_with_vote_accounts},
         },
-        solana_turbine::ShredReceiverAddresses,
         std::{assert_matches, collections::HashSet, fs::remove_dir_all, sync::atomic::AtomicBool},
         tokio::sync::mpsc,
     };
@@ -1469,11 +1467,6 @@ mod tests {
                 let (votor_event_sender, _) = bounded(1024);
                 votor_event_sender
             });
-            let block_engine_config = Arc::new(ArcSwap::from_pointee(BlockEngineConfig::default()));
-            let relayer_config = Arc::new(ArcSwap::from_pointee(RelayerConfig::default()));
-            let shred_receiver_addresses =
-                Arc::new(ArcSwap::from_pointee(ShredReceiverAddresses::new()));
-            let shred_retransmit_receiver_addresses = Arc::new(ArcSwap::default());
             let meta = AdminRpcRequestMetadata {
                 rpc_addr: None,
                 start_time: SystemTime::now(),
@@ -1499,10 +1492,10 @@ mod tests {
                     snapshot_controller,
                     blockstore,
                     votor_event_sender,
-                    block_engine_config,
-                    relayer_config,
-                    shred_receiver_addresses,
-                    shred_retransmit_receiver_addresses,
+                    block_engine_config: Arc::default(),
+                    relayer_config: Arc::default(),
+                    shred_receiver_addresses: Arc::default(),
+                    shred_retransmit_receiver_addresses: Arc::default(),
                 }))),
                 staked_nodes_overrides: Arc::new(RwLock::new(HashMap::new())),
                 block_user_agent_override: Arc::default(),

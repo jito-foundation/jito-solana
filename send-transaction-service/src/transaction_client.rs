@@ -1,7 +1,6 @@
 use {
     crate::{send_transaction_service_stats::SendTransactionServiceStats, tpu_info::TpuInfo},
     log::warn,
-    solana_gossip::{cluster_info::ClusterInfo, contact_info::Protocol},
     solana_keypair::Keypair,
     solana_measure::measure::Measure,
     solana_tls_utils::NotifyKeyUpdate,
@@ -11,7 +10,7 @@ use {
     std::{
         net::{SocketAddr, UdpSocket},
         num::NonZeroUsize,
-        sync::{Arc, atomic::Ordering},
+        sync::atomic::Ordering,
         time::{Duration, Instant},
     },
     tokio::runtime::Handle,
@@ -169,18 +168,18 @@ pub fn create_client(
 
 struct SendTransactionServiceLeaderUpdater<T: TpuInfoWithSendStatic> {
     leader_info_provider: CurrentLeaderInfo<T>,
-    cluster_info: Arc<ClusterInfo>,
+    my_tpu_address: Box<dyn Fn() -> Option<SocketAddr> + Send>,
     tpu_peers: Option<Vec<SocketAddr>>,
 }
 
 pub fn create_leader_updater<T: TpuInfoWithSendStatic>(
     leader_info: Option<T>,
-    cluster_info: Arc<ClusterInfo>,
+    my_tpu_address: impl Fn() -> Option<SocketAddr> + Send + 'static,
     tpu_peers: Option<Vec<SocketAddr>>,
 ) -> Box<dyn LeaderUpdater> {
     Box::new(SendTransactionServiceLeaderUpdater {
         leader_info_provider: CurrentLeaderInfo::new(leader_info),
-        cluster_info,
+        my_tpu_address: Box::new(my_tpu_address),
         tpu_peers,
     })
 }
@@ -201,9 +200,8 @@ where
             .filter(|addresses| !addresses.is_empty())
         {
             leaders.extend(discovered_peers.into_iter().copied());
-        } else if let Some(my_tpu_address) = self.cluster_info.my_contact_info().tpu(Protocol::QUIC)
-        {
-            leaders.push(my_tpu_address);
+        } else {
+            leaders.extend((self.my_tpu_address)());
         }
     }
 }

@@ -2440,7 +2440,6 @@ mod tests {
             bam_dependencies::{TipProcessingDependencies, TipProgramsError},
             banking_stage::{
                 committer::Committer,
-                decision_maker::BufferedPacketsDecision,
                 qos_service::QosService,
                 scheduler_messages::{MaxAge, TransactionBatchId},
                 tests::{create_slow_genesis_config_with_leader, sanitize_transactions},
@@ -2636,6 +2635,46 @@ mod tests {
                 last_error,
             )
         }
+
+        fn set_builder(&self, block_builder: Pubkey, block_builder_commission: u64) {
+            self.block_builder_fee_info
+                .store(Arc::new(BlockBuilderFeeInfo {
+                    block_builder,
+                    block_builder_commission,
+                }));
+        }
+
+        fn config(&self, bank: &Bank) -> JitoTipPaymentConfig {
+            let config_key = self.tip_manager.tip_payment_config_pubkey();
+            JitoTipPaymentConfig::from_account_shared_data(
+                &bank.get_account(&config_key).unwrap(),
+                &jito_tip_payment::id(),
+            )
+            .unwrap()
+        }
+    }
+
+    type Tx = RuntimeTransaction<SanitizedTransaction>;
+
+    fn schedule(
+        scheduler: &mut BamScheduler<Tx>,
+        container: &mut TransactionStateContainer<Tx>,
+    ) -> usize {
+        scheduler
+            .schedule(container, 0, SchedulingBudget::default())
+            .unwrap()
+            .num_scheduled
+    }
+
+    fn wait_for_scheduling(
+        scheduler: &mut BamScheduler<Tx>,
+        container: &mut TransactionStateContainer<Tx>,
+    ) {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while schedule(scheduler, container) == 0 {
+            assert!(Instant::now() < deadline, "tip preparation did not recover");
+            std::thread::yield_now();
+        }
     }
 
     impl TestFrame {
@@ -2643,6 +2682,20 @@ mod tests {
             self.shared_leader_state
                 .store(Arc::new(LeaderState::new(Some(self.bank.clone()), None)));
             self.record_receiver.restart(self.bank.bank_id());
+        }
+
+        fn bam_scheduler(
+            &self,
+            consumer: &Consumer,
+            tips: &TipProcessingDependencies,
+        ) -> BamScheduler<Tx> {
+            BamScheduler::new(
+                self.consume_sender.clone(),
+                self.consumed_receiver.clone(),
+                tokio::sync::mpsc::channel(4).0,
+                self.shared_leader_state.clone(),
+                Some((consumer.clone(), tips.clone())),
+            )
         }
     }
 
@@ -3215,23 +3268,8 @@ mod tests {
         ));
         frame.activate_bank();
         let bank = frame.bank.clone();
-        let set_builder = |block_builder| {
-            tips.block_builder_fee_info
-                .store(Arc::new(BlockBuilderFeeInfo {
-                    block_builder,
-                    block_builder_commission: 0,
-                }))
-        };
+        let set_builder = |block_builder| tips.set_builder(block_builder, 0);
         set_builder(tips.cluster_info.id());
-        let config = |bank: &Bank| {
-            JitoTipPaymentConfig::from_account_shared_data(
-                &bank
-                    .get_account(&tips.tip_manager.tip_payment_config_pubkey())
-                    .unwrap(),
-                &jito_tip_payment::id(),
-            )
-            .unwrap()
-        };
         let recipient = Pubkey::new_unique();
         let amount = bank.get_minimum_balance_for_rent_exemption(0);
         let mut transactions = sanitize_transactions(vec![system_transaction::transfer(
@@ -3275,45 +3313,19 @@ mod tests {
         // BAM fits alone, but reserving it first would leave less than the crank estimate.
         assert!(0 < estimate && estimate < limit);
 
-        let (response_sender, _responses) = tokio::sync::mpsc::channel(4);
-        let mut scheduler = BamScheduler::new(
-            frame.consume_sender.clone(),
-            frame.consumed_receiver.clone(),
-            response_sender,
-            frame.shared_leader_state.clone(),
-            Some((worker.consumer.clone(), tips.clone())),
-        );
+        let mut scheduler = frame.bam_scheduler(&worker.consumer, &tips);
         let mut container = TransactionStateContainer::with_capacity(4);
         for (index, tx) in transactions.into_iter().enumerate() {
             container
                 .insert_new_batch(
                     [(tx, MaxAge::MAX)].into_iter().collect(),
-                    u64::MAX - index as u64,
                     false,
                     bank.slot(),
                     index as u32,
                 )
                 .unwrap();
         }
-        let schedule = |scheduler: &mut BamScheduler<_>,
-                        container: &mut TransactionStateContainer<_>| {
-            scheduler
-                .schedule(container, bank.slot(), SchedulingBudget::default())
-                .unwrap()
-                .num_scheduled
-        };
-        let wait_for_scheduling =
-            |scheduler: &mut BamScheduler<_>, container: &mut TransactionStateContainer<_>| {
-                let deadline = Instant::now() + Duration::from_secs(5);
-                while schedule(scheduler, container) == 0 {
-                    assert!(Instant::now() < deadline, "tip preparation did not recover");
-                    std::thread::yield_now();
-                }
-            };
-        let decision = BufferedPacketsDecision::Consume(bank.clone());
-        scheduler
-            .receive_completed(&mut container, &decision)
-            .unwrap();
+        scheduler.receive_completed(&mut container).unwrap();
         set_builder(Pubkey::default());
         for _ in 0..2 {
             assert_eq!(schedule(&mut scheduler, &mut container), 0);
@@ -3327,9 +3339,9 @@ mod tests {
             reconnect_between_workers.then(|| worker.consume_receiver.try_recv().unwrap());
         assert_eq!(work.admission.as_ref().unwrap().1.as_slice(), &[Ok(())]);
         let signature = *work.transactions[0].signature();
-        assert_eq!(config(&bank).block_builder(), tips.cluster_info.id());
+        assert_eq!(tips.config(&bank).block_builder, tips.cluster_info.id());
         assert_eq!(
-            config(&bank).tip_receiver(),
+            tips.config(&bank).tip_receiver,
             tips.tip_manager.tip_distribution_account(bank.epoch()).0
         );
         let records: Vec<_> = frame.record_receiver.drain().collect();
@@ -3362,30 +3374,27 @@ mod tests {
             });
             // Return later work first. Neither worker may admit locally on the replacement.
             let returned_work = second_work.take().into_iter().chain(std::iter::once(work));
-            let decision = BufferedPacketsDecision::Consume(frame.bank.clone());
             for returned in returned_work {
                 worker.consume(returned).unwrap();
                 assert_eq!(block_costs(&frame.bank), (0, 0));
                 assert!(frame.record_receiver.try_recv().is_err());
-                scheduler
-                    .receive_completed(&mut container, &decision)
-                    .unwrap();
+                scheduler.receive_completed(&mut container).unwrap();
                 if scheduler.has_in_flight_transactions() {
-                    assert_eq!(schedule(&mut scheduler, &mut container), 0,);
+                    assert_eq!(schedule(&mut scheduler, &mut container), 0);
                     // Reconnection changes metadata while another old admission is outstanding.
                     set_builder(tips.cluster_info.id());
                 }
             }
             assert_eq!(block_costs(&bank), (prepared_cost, 0));
             if !succeeds {
-                assert_eq!(schedule(&mut scheduler, &mut container), 0,);
+                assert_eq!(schedule(&mut scheduler, &mut container), 0);
                 assert!(worker.consume_receiver.try_recv().is_err());
                 assert_eq!(block_costs(&frame.bank), (0, 0));
                 set_builder(frame.mint_keypair.pubkey());
             }
             wait_for_scheduling(&mut scheduler, &mut container);
             assert_eq!(
-                config(&frame.bank).block_builder(),
+                tips.config(&frame.bank).block_builder,
                 tips.block_builder_fee_info.load().block_builder
             );
             frame.record_receiver.drain().for_each(drop);
@@ -3398,14 +3407,16 @@ mod tests {
             second_work =
                 reconnect_between_workers.then(|| worker.consume_receiver.try_recv().unwrap());
         }
-        let decision = BufferedPacketsDecision::Consume(frame.bank.clone());
         for (index, work) in std::iter::once(work).chain(second_work).enumerate() {
             if index > 0 {
                 assert!(scheduler.has_in_flight_transactions());
             }
             worker.consume(work).unwrap();
             if index > 0 {
-                assert_eq!(config(&frame.bank).block_builder(), tips.cluster_info.id());
+                assert_eq!(
+                    tips.config(&frame.bank).block_builder,
+                    tips.cluster_info.id()
+                );
             }
             let finished = frame.consumed_receiver.try_recv().unwrap();
             assert_eq!(frame.bank.get_balance(&recipient), amount);
@@ -3420,13 +3431,11 @@ mod tests {
                 assert_eq!(records[0].transactions[0].signatures[0], signature);
             }
             assert_eq!(
-                config(&frame.bank).block_builder(),
+                tips.config(&frame.bank).block_builder,
                 tips.block_builder_fee_info.load().block_builder
             );
             worker.consumed_sender.send(finished).unwrap();
-            scheduler
-                .receive_completed(&mut container, &decision)
-                .unwrap();
+            scheduler.receive_completed(&mut container).unwrap();
         }
         assert_eq!(block_costs(&bank).1, 0);
         if replacement_succeeds.is_some() {
@@ -3434,13 +3443,7 @@ mod tests {
         }
         assert_eq!(block_costs(&frame.bank).1, 0);
         let settled = block_costs(&frame.bank);
-        scheduler
-            .schedule(
-                &mut container,
-                frame.bank.slot(),
-                SchedulingBudget::default(),
-            )
-            .unwrap();
+        schedule(&mut scheduler, &mut container);
         assert_eq!(block_costs(&frame.bank), settled);
         assert!(frame.record_receiver.try_recv().is_err());
     }
@@ -3459,38 +3462,12 @@ mod tests {
         let bank = frame.bank.clone();
         let tips = frame.tip_processing_dependencies.take().unwrap();
         let config = || {
-            let config = JitoTipPaymentConfig::from_account_shared_data(
-                &bank
-                    .get_account(&tips.tip_manager.tip_payment_config_pubkey())
-                    .unwrap(),
-                &jito_tip_payment::id(),
-            )
-            .unwrap();
-            (
-                config.block_builder(),
-                config.block_builder_commission_pct(),
-            )
+            let config = tips.config(&bank);
+            (config.block_builder, config.block_builder_commission_pct)
         };
-        let (response_sender, _responses) = tokio::sync::mpsc::channel(4);
-        let mut scheduler = BamScheduler::new(
-            frame.consume_sender.clone(),
-            frame.consumed_receiver.clone(),
-            response_sender,
-            frame.shared_leader_state.clone(),
-            Some((worker.consumer.clone(), tips.clone())),
-        );
+        let mut scheduler = frame.bam_scheduler(&worker.consumer, &tips);
         let mut container = TransactionStateContainer::with_capacity(4);
-        let decision = BufferedPacketsDecision::Consume(bank.clone());
-        scheduler
-            .receive_completed(&mut container, &decision)
-            .unwrap();
-        let schedule = |scheduler: &mut BamScheduler<_>,
-                        container: &mut TransactionStateContainer<_>| {
-            scheduler
-                .schedule(container, bank.slot(), SchedulingBudget::default())
-                .unwrap()
-                .num_scheduled
-        };
+        scheduler.receive_completed(&mut container).unwrap();
         let enqueue =
             |container: &mut TransactionStateContainer<_>, payer: &Keypair, recipient, seq_id| {
                 let transaction = sanitize_transactions(vec![system_transaction::transfer(
@@ -3505,7 +3482,6 @@ mod tests {
                 container
                     .insert_new_batch(
                         [(transaction, MaxAge::MAX)].into_iter().collect(),
-                        u64::MAX - u64::from(seq_id),
                         false,
                         bank.slot(),
                         seq_id,
@@ -3543,13 +3519,7 @@ mod tests {
         }
         let prior = config();
         let expected = if reconnect { original } else { changed };
-        let publish = |(block_builder, block_builder_commission)| {
-            tips.block_builder_fee_info
-                .store(Arc::new(BlockBuilderFeeInfo {
-                    block_builder,
-                    block_builder_commission,
-                }));
-        };
+        let publish = |(block_builder, commission)| tips.set_builder(block_builder, commission);
         publish(expected);
         // This tip is independent of the outstanding ordinary transfer.
         let signature = enqueue(
@@ -3569,9 +3539,7 @@ mod tests {
                 worker.consume(work).unwrap(),
                 ProcessingStatus::Processed
             ));
-            scheduler
-                .receive_completed(&mut container, &decision)
-                .unwrap();
+            scheduler.receive_completed(&mut container).unwrap();
             assert_eq!(frame.record_receiver.drain().count(), 1);
         }
 
@@ -3580,7 +3548,7 @@ mod tests {
         let settled = block_costs(&bank);
         tips.bundle_account_locker
             .account_locks()
-            .lock_accounts([std::iter::once((&config_key, true))]);
+            .lock(std::iter::once((&config_key, true)));
         assert_eq!(schedule(&mut scheduler, &mut container), 0);
         assert!(worker.consume_receiver.try_recv().is_err());
         assert!(frame.record_receiver.try_recv().is_err());
@@ -3588,15 +3556,8 @@ mod tests {
         assert_eq!(config(), prior);
         tips.bundle_account_locker
             .account_locks()
-            .unlock_accounts([std::iter::once((&config_key, true))]);
-        let deadline = Instant::now() + Duration::from_secs(5);
-        while schedule(&mut scheduler, &mut container) == 0 {
-            assert!(
-                Instant::now() < deadline,
-                "metadata refresh did not recover"
-            );
-            std::thread::yield_now();
-        }
+            .unlock(std::iter::once((&config_key, true)));
+        wait_for_scheduling(&mut scheduler, &mut container);
         assert_eq!(config(), expected);
         let records: Vec<_> = frame.record_receiver.drain().collect();
         assert_eq!(records.len(), 1);
@@ -3616,9 +3577,7 @@ mod tests {
         assert!(matches!(&finished.extra_info.as_ref().unwrap()[0],
             TransactionResult::Committed(result) if result.execution_success));
         worker.consumed_sender.send(finished).unwrap();
-        scheduler
-            .receive_completed(&mut container, &decision)
-            .unwrap();
+        scheduler.receive_completed(&mut container).unwrap();
         let records: Vec<_> = frame.record_receiver.drain().collect();
         assert_eq!(records.len(), 1);
         assert_eq!(records[0].transactions[0].signatures[0], signature);
@@ -3649,9 +3608,7 @@ mod tests {
                 worker.consume(work).unwrap(),
                 ProcessingStatus::Processed
             ));
-            scheduler
-                .receive_completed(&mut container, &decision)
-                .unwrap();
+            scheduler.receive_completed(&mut container).unwrap();
             assert_eq!(block_costs(&bank).1, 0);
             assert_eq!(frame.record_receiver.drain().count(), 2);
         }
@@ -3689,15 +3646,12 @@ mod tests {
         let funded = bank.get_account(&keypair.pubkey()).unwrap();
         let cost = block_costs(bank).0;
         let transaction_count = bank.transaction_count();
-        tips.block_builder_fee_info
-            .store(Arc::new(BlockBuilderFeeInfo {
-                block_builder: if failure == "builder" {
-                    Pubkey::default()
-                } else {
-                    tips.cluster_info.id()
-                },
-                block_builder_commission: if failure == "execution" { 101 } else { 0 },
-            }));
+        let builder = tips.cluster_info.id();
+        match failure {
+            "builder" => tips.set_builder(Pubkey::default(), 0),
+            "execution" => tips.set_builder(builder, 101),
+            _ => tips.set_builder(builder, 0),
+        }
         match failure {
             "construction" => bank.store_account(
                 &config_key,
@@ -3707,7 +3661,7 @@ mod tests {
             "account_lock" => tips
                 .bundle_account_locker
                 .account_locks()
-                .lock_accounts([std::iter::once((&config_key, true))]),
+                .lock(std::iter::once((&config_key, true))),
             "cost" => bank
                 .write_cost_tracker()
                 .unwrap()
@@ -3743,7 +3697,7 @@ mod tests {
         if failure == "account_lock" {
             tips.bundle_account_locker
                 .account_locks()
-                .unlock_accounts([std::iter::once((&config_key, true))]);
+                .unlock(std::iter::once((&config_key, true)));
         }
         bank.store_account(&config_key, &original);
         bank.store_account(&keypair.pubkey(), &funded);
@@ -3752,11 +3706,7 @@ mod tests {
         bank.write_cost_tracker()
             .unwrap()
             .set_limits(CostTrackerLimits::new(u64::MAX, u64::MAX, u64::MAX));
-        tips.block_builder_fee_info
-            .store(Arc::new(BlockBuilderFeeInfo {
-                block_builder: tips.cluster_info.id(),
-                block_builder_commission: 0,
-            }));
+        tips.set_builder(tips.cluster_info.id(), 0);
         assert!(tips.process(&worker.consumer, bank, &mut last_error));
         assert_eq!(frame.record_receiver.drain().count(), 1);
         assert!(tips.process(&worker.consumer, bank, &mut last_error));

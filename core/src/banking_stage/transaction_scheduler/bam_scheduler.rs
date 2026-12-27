@@ -13,16 +13,15 @@ use {
         bam_dependencies::{BamOutboundMessage, TipProcessingDependencies, TipProgramsError},
         banking_stage::{
             consumer::Consumer,
-            decision_maker::BufferedPacketsDecision,
             qos_service::QosService,
             scheduler_messages::{
                 ConsumeWork, FinishedConsumeWork, NotCommittedReason, TransactionBatchId,
-                TransactionResult,
+                TransactionId, TransactionResult,
             },
             transaction_scheduler::{
                 bam_utils::{
-                    convert_txn_error_to_proto, recover_dependent_nonce_error, send_not_committed,
-                    transaction_error,
+                    convert_txn_error_to_proto, not_committed, recover_dependent_nonce_error,
+                    send_result, transaction_error,
                 },
                 scheduler_common::SchedulingCommon,
             },
@@ -32,8 +31,7 @@ use {
     crossbeam_channel::{Receiver, Sender},
     histogram::Histogram,
     jito_protos::proto::bam_types::{
-        AtomicTxnBatchResult, Committed, NotCommitted, SchedulingError, atomic_txn_batch_result,
-        not_committed::Reason,
+        Committed, SchedulingError, atomic_txn_batch_result, not_committed::Reason,
     },
     prio_graph::{AccessKind, GraphNode, PrioGraph},
     smallvec::SmallVec,
@@ -268,22 +266,21 @@ impl<Tx: TransactionWithMeta> BamScheduler<Tx> {
         let slot = working_bank.slot();
 
         while let Some(next_batch_id) = container.pop() {
-            let Some((batch_ids, _, max_schedule_slot, seq_id)) =
-                container.get_batch(next_batch_id.id)
-            else {
+            let Some(batch) = container.get_batch(next_batch_id.id) else {
                 error!("Batch {} not found in container", next_batch_id.id);
                 container.remove_by_id(next_batch_id.id);
                 continue;
             };
 
-            if max_schedule_slot < slot {
+            if batch.max_schedule_slot < slot {
                 // If the slot has changed, we cannot schedule this batch
-                self.send_no_leader_slot_bundle_result(seq_id);
-                container.remove_by_id(next_batch_id.id);
+                self.reject_outside_leader_slot(container, next_batch_id.id);
                 continue;
             }
 
-            let txns = batch_ids
+            let seq_id = batch.seq_id;
+            let txns = batch
+                .transaction_ids
                 .iter()
                 .filter_map(|txn_id| container.get_transaction(*txn_id))
                 .collect::<SmallVec<[&Tx; MAX_PACKETS_PER_BUNDLE]>>();
@@ -293,7 +290,8 @@ impl<Tx: TransactionWithMeta> BamScheduler<Tx> {
                 container.remove_by_id(next_batch_id.id);
                 self.num_cleaned += 1;
 
-                self.send_back_result(
+                send_result(
+                    &self.response_sender,
                     seq_id,
                     Self::not_committed_result(index, NotCommittedReason::Error(err)),
                 );
@@ -394,24 +392,30 @@ impl<Tx: TransactionWithMeta> BamScheduler<Tx> {
                 (batch_id, id)
             };
 
-            let Some((batch_ids, revert_on_error, _, seq_id)) = container.get_batch(id.id) else {
+            let Some(batch) = container.get_batch(id.id) else {
                 error!("Batch {} not found in container", id.id);
                 container.remove_by_id(id.id);
                 self.prio_graph.unblock(&id);
                 continue;
             };
+            let (seq_id, revert_on_error) = (batch.seq_id, batch.revert_on_error);
 
             // Insertion checked slot expiry; a slot change drains the graph and pending head.
             // Validate borrowed transactions before allocating or acquiring a work object.
             let check_error = {
                 let mut txns = SmallVec::<[&Tx; MAX_PACKETS_PER_BUNDLE]>::new();
-                let missing = batch_ids.iter().enumerate().find_map(|(index, txn_id)| {
-                    let Some(tx) = container.get_transaction(*txn_id) else {
-                        return Some((index, TransactionError::SanitizeFailure));
-                    };
-                    txns.push(tx);
-                    None
-                });
+                let missing =
+                    batch
+                        .transaction_ids
+                        .iter()
+                        .enumerate()
+                        .find_map(|(index, txn_id)| {
+                            let Some(tx) = container.get_transaction(*txn_id) else {
+                                return Some((index, TransactionError::SanitizeFailure));
+                            };
+                            txns.push(tx);
+                            None
+                        });
                 missing.or_else(|| self.check_transactions(admission_bank, &txns))
             };
             if let Some((index, err)) = check_error {
@@ -419,7 +423,8 @@ impl<Tx: TransactionWithMeta> BamScheduler<Tx> {
                 self.insertion_to_prio_graph_time.remove(&seq_id);
                 container.remove_by_id(id.id);
                 self.prio_graph.unblock(&id);
-                self.send_back_result(
+                send_result(
+                    &self.response_sender,
                     seq_id,
                     Self::not_committed_result(index, NotCommittedReason::Error(err)),
                 );
@@ -438,7 +443,7 @@ impl<Tx: TransactionWithMeta> BamScheduler<Tx> {
                     target_slot: 0,
                     admission: None,
                 });
-            work.ids.extend(batch_ids);
+            work.ids.extend(&batch.transaction_ids);
             // The entries were checked above and the container is exclusively borrowed.
             for (transaction, max_age) in work.ids.iter().filter_map(|txn_id| {
                 container
@@ -534,21 +539,18 @@ impl<Tx: TransactionWithMeta> BamScheduler<Tx> {
         self.reusable_consume_work.push(work);
     }
 
-    fn send_no_leader_slot_bundle_result(&mut self, seq_id: u32) {
-        self.num_cleared += 1;
-        let reason = Reason::SchedulingError(SchedulingError::OutsideLeaderSlot as i32);
-        send_not_committed(&self.response_sender, seq_id, reason);
-    }
-
-    fn send_back_result(&self, seq_id: u32, result: atomic_txn_batch_result::Result) {
-        let _ = self
-            .response_sender
-            .try_send(BamOutboundMessage::AtomicTxnBatchResult(
-                AtomicTxnBatchResult {
-                    seq_id,
-                    result: Some(result),
-                },
-            ));
+    /// Drops a batch whose slot has ended and tells BAM.
+    fn reject_outside_leader_slot(
+        &mut self,
+        container: &mut impl StateContainer<Tx>,
+        id: TransactionId,
+    ) {
+        if let Some(batch) = container.get_batch(id) {
+            self.num_cleared += 1;
+            let reason = Reason::SchedulingError(SchedulingError::OutsideLeaderSlot as i32);
+            send_result(&self.response_sender, batch.seq_id, not_committed(reason));
+        }
+        container.remove_by_id(id);
     }
 
     /// Generates a `bundle_result::Result` based on the processed results for 'revert_on_error' batches.
@@ -605,22 +607,12 @@ impl<Tx: TransactionWithMeta> BamScheduler<Tx> {
                 transaction_error(index, convert_txn_error_to_proto(err))
             }
         };
-        atomic_txn_batch_result::Result::NotCommitted(NotCommitted {
-            reason: Some(reason),
-        })
+        not_committed(reason)
     }
 
-    fn maybe_bank_boundary_actions(
-        &mut self,
-        decision: &BufferedPacketsDecision,
-        container: &mut impl StateContainer<Tx>,
-    ) {
+    fn maybe_bank_boundary_actions(&mut self, container: &mut impl StateContainer<Tx>) {
         // Check if no bank or slot has changed
-        let bank_slot = decision.bank().map(|bank| bank.slot()).or_else(|| {
-            matches!(decision, BufferedPacketsDecision::Hold)
-                .then(|| self.shared_leader_state.load().bank_slot())
-                .flatten()
-        });
+        let bank_slot = self.shared_leader_state.load().bank_slot();
         if bank_slot == self.slot {
             return;
         }
@@ -630,22 +622,14 @@ impl<Tx: TransactionWithMeta> BamScheduler<Tx> {
             return;
         }
         let prev_slot = self.slot;
-        match bank_slot {
-            Some(bank_slot) => {
-                debug!("Bank boundary detected: slot changed from {prev_slot:?} to {bank_slot}")
-            }
-            None => debug!("Bank boundary detected: slot changed to None"),
-        }
+        debug!("Bank boundary detected: slot changed from {prev_slot:?} to {bank_slot:?}");
         self.last_slot = prev_slot.unwrap_or(self.last_slot);
         self.slot = bank_slot;
 
         // Drain container and send back 'retryable'
         if self.slot.is_none() {
             while let Some(next_batch_id) = container.pop() {
-                if let Some((_, _, _, seq_id)) = container.get_batch(next_batch_id.id) {
-                    self.send_no_leader_slot_bundle_result(seq_id);
-                }
-                container.remove_by_id(next_batch_id.id);
+                self.reject_outside_leader_slot(container, next_batch_id.id);
             }
         }
 
@@ -653,10 +637,7 @@ impl<Tx: TransactionWithMeta> BamScheduler<Tx> {
         // below reaches their dependents, and report the same result as other queued work.
         while let Some((_, (pending_id, _))) = self.pending_admission.pop_first() {
             self.prio_graph.unblock(&pending_id);
-            if let Some((_, _, _, seq_id)) = container.get_batch(pending_id.id) {
-                self.send_no_leader_slot_bundle_result(seq_id);
-            }
-            container.remove_by_id(pending_id.id);
+            self.reject_outside_leader_slot(container, pending_id.id);
         }
         // Unblock all transactions blocked by inflight batches
         // and then drain the prio-graph
@@ -666,10 +647,7 @@ impl<Tx: TransactionWithMeta> BamScheduler<Tx> {
             }
         }
         while let Some((next_batch_id, _)) = self.prio_graph.pop_and_unblock() {
-            if let Some((_, _, _, seq_id)) = container.get_batch(next_batch_id.id) {
-                self.send_no_leader_slot_bundle_result(seq_id);
-            }
-            container.remove_by_id(next_batch_id.id);
+            self.reject_outside_leader_slot(container, next_batch_id.id);
         }
 
         self.prio_graph.clear();
@@ -767,11 +745,10 @@ impl<Tx: TransactionWithMeta> Scheduler<Tx> for BamScheduler<Tx> {
     fn receive_completed(
         &mut self,
         container: &mut impl StateContainer<Tx>,
-        decision: &BufferedPacketsDecision,
     ) -> Result<(usize, usize), SchedulerError> {
         // Check if the slot/bank has changed; do what must be done
         // IMPORTANT: This must be called before the receiving code below
-        self.maybe_bank_boundary_actions(decision, container);
+        self.maybe_bank_boundary_actions(container);
 
         let mut num_batches = 0;
         let mut num_retried = 0;
@@ -843,7 +820,11 @@ impl<Tx: TransactionWithMeta> Scheduler<Tx> for BamScheduler<Tx> {
                         }
                     }
                 };
-                self.send_back_result(inflight_batch_info.seq_id, bundle_result);
+                send_result(
+                    &self.response_sender,
+                    inflight_batch_info.seq_id,
+                    bundle_result,
+                );
             }
 
             // The admission bank stays unchanged until every inflight batch returns.
@@ -869,7 +850,6 @@ mod tests {
             bam_dependencies::BamOutboundMessage,
             banking_stage::{
                 consumer::RetryableIndex,
-                decision_maker::BufferedPacketsDecision,
                 qos_service::QosService,
                 scheduler_messages::{
                     ConsumeWork, FinishedConsumeWork, MaxAge, NotCommittedReason, TransactionResult,
@@ -971,13 +951,11 @@ mod tests {
         tx_infos: Vec<(&Keypair, Vec<Pubkey>, u32, u64)>,
     ) -> TransactionStateContainer<Tx> {
         let mut container = TransactionStateContainer::with_capacity(10 * 1024);
-        // Production inserts every BAM batch at priority 0, so arrival order decides.
         for (from_keypair, to_pubkeys, seq_id, max_schedule_slot) in tx_infos {
             let transaction =
                 prioritized_tranfers(from_keypair, to_pubkeys, 1000, u64::from(seq_id));
             container.insert_new_batch(
                 std::iter::once((transaction, MaxAge::MAX)).collect(),
-                0,
                 false,
                 max_schedule_slot,
                 seq_id,
@@ -1001,9 +979,7 @@ mod tests {
         test.scheduler.shared_leader_state = shared_leader_state.clone();
         test.scheduler.extra_checks_enabled = false;
         let mut container = TransactionStateContainer::with_capacity(10 * 1024);
-        for (fifo_index, (revert_on_error, seq_id)) in
-            [(true, 71), (false, 72)].into_iter().enumerate()
-        {
+        for (revert_on_error, seq_id) in [(true, 71), (false, 72)] {
             let transaction = prioritized_tranfers(
                 &Keypair::new(),
                 [Pubkey::new_unique()],
@@ -1013,39 +989,31 @@ mod tests {
             container
                 .insert_new_batch(
                     smallvec::smallvec![(transaction, MaxAge::MAX)],
-                    u64::MAX - fifo_index as u64,
                     revert_on_error,
                     bank.slot(),
                     seq_id,
                 )
                 .unwrap();
         }
-        test.receive_completed(
-            &mut container,
-            &BufferedPacketsDecision::Consume(bank.clone()),
-        );
+        test.receive_completed(&mut container);
 
-        test.scheduler
-            .schedule(&mut container, 0, SchedulingBudget::default())
-            .unwrap();
+        test.schedule(&mut container);
         assert_eq!(container.queue_size(), 2);
         assert!(test.consume_work_receiver.try_recv().is_err());
         assert!(test.response_receiver.try_recv().is_err());
 
-        // A stale Consume decision must not dispatch through the no-bank replacement gap.
+        // Nothing dispatches through the no-bank replacement gap.
         shared_leader_state.set_bank_replacement();
         assert_eq!(test.schedule(&mut container), 0);
         assert_eq!(container.queue_size(), 2);
 
         // A held controller iteration preserves work through resolution.
         set_leader_bank(&mut shared_leader_state, Some(bank.clone()));
-        test.receive_completed(&mut container, &BufferedPacketsDecision::Hold);
+        test.receive_completed(&mut container);
         assert_eq!(test.scheduler.slot, Some(bank.slot()));
         assert_eq!(container.queue_size(), 2);
 
-        test.scheduler
-            .schedule(&mut container, 0, SchedulingBudget::default())
-            .unwrap();
+        test.schedule(&mut container);
         assert_eq!(container.queue_size(), 0);
         let atomic_work = test.consume_work_receiver.try_recv().unwrap();
         let non_atomic_work = test.consume_work_receiver.try_recv().unwrap();
@@ -1061,7 +1029,7 @@ mod tests {
         let bank = child_bank(&bank_forks.read().unwrap().working_bank(), 1);
         bank.register_unique_recent_blockhash_for_test();
         let mut test = create_test_scheduler(&bank_forks);
-        set_leader_bank(&mut test.scheduler.shared_leader_state, Some(bank.clone()));
+        test.set_leader_bank(Some(bank.clone()));
         let transaction = solana_system_transaction::transfer(
             &mint,
             &Pubkey::new_unique(),
@@ -1069,22 +1037,9 @@ mod tests {
             bank.last_blockhash(),
         );
         let mut container = TransactionStateContainer::with_capacity(10);
-        container
-            .insert_new_batch(
-                smallvec::smallvec![(
-                    RuntimeTransaction::from_transaction_for_tests(transaction),
-                    MaxAge::MAX
-                )],
-                u64::MAX,
-                false,
-                bank.slot(),
-                1,
-            )
-            .unwrap();
-        test.receive_completed(
-            &mut container,
-            &BufferedPacketsDecision::Consume(bank.clone()),
-        );
+        let transaction = RuntimeTransaction::from_transaction_for_tests(transaction);
+        insert_admission_batch(&mut container, [transaction], 1);
+        test.receive_completed(&mut container);
         // BankForks still exposes a different bank which cannot validate this blockhash.
         assert_ne!(
             bank.bank_id(),
@@ -1124,25 +1079,20 @@ mod tests {
             "Scheduler slot should be None initially"
         );
 
-        let bank = bank_forks.read().unwrap().working_bank();
-        let decision = BufferedPacketsDecision::Consume(bank);
-
         // Init scheduler with bank start info
-        test.receive_completed(&mut container, &decision);
+        test.receive_completed(&mut container);
 
         assert!(
             test.scheduler.slot.is_some(),
             "Scheduler slot should be set after receiving bank start"
         );
 
-        // A stale Consume decision must not dispatch without an active leader Bank.
+        // Nothing dispatches without an active leader Bank.
         test.scheduler.shared_leader_state = SharedLeaderState::new(None);
         assert_eq!(test.schedule(&mut container), 0);
         assert!(test.consume_work_receiver.try_recv().is_err());
-        set_leader_bank(
-            &mut test.scheduler.shared_leader_state,
-            decision.bank().cloned(),
-        );
+        let bank = bank_forks.read().unwrap().working_bank();
+        test.set_leader_bank(Some(bank));
 
         // Schedule the transactions; only two should be scheduled as one is blocked
         assert_eq!(test.schedule(&mut container), 2);
@@ -1206,7 +1156,7 @@ mod tests {
         }
 
         // Receive the finished work
-        assert_eq!(test.receive_completed(&mut container, &decision), 2);
+        assert_eq!(test.receive_completed(&mut container), 2);
 
         // Check the responses
         let (seq_id, Committed(committed)) = next_result(&mut test.response_receiver) else {
@@ -1235,10 +1185,7 @@ mod tests {
         assert_eq!(test.schedule(&mut container), 0);
 
         // Send back and receive the finished work for the second transaction
-        assert_eq!(
-            finish_committed(&mut test, &mut container, &decision, work_2, 1500),
-            1
-        );
+        assert_eq!(finish_committed(&mut test, &mut container, work_2, 1500), 1);
 
         // Check the response for the next transaction
         let (seq_id, Committed(committed)) = next_result(&mut test.response_receiver) else {
@@ -1249,10 +1196,8 @@ mod tests {
         assert_eq!(committed.transaction_results[0].cus_consumed, 1500);
 
         // Receive the finished work
-        assert_eq!(
-            test.receive_completed(&mut container, &BufferedPacketsDecision::Forward),
-            0
-        );
+        test.set_leader_bank(None);
+        assert_eq!(test.receive_completed(&mut container), 0);
 
         // Check that container + prio-graph are empty
         assert!(
@@ -1291,32 +1236,15 @@ mod tests {
         // One batch, two transactions sharing a writable account: both are
         // signed by `keypair_a`, so both write its fee-payer account (index 0).
         let keypair_a = Keypair::new();
-        let priority = u64::MAX;
         let mut container = TransactionStateContainer::with_capacity(10 * 1024);
-        container.insert_new_batch(
-            [1000, 2000]
-                .into_iter()
-                .map(|lamports| {
-                    (
-                        prioritized_tranfers(
-                            &keypair_a,
-                            [Pubkey::new_unique()],
-                            lamports,
-                            priority,
-                        ),
-                        MaxAge::MAX,
-                    )
-                })
-                .collect(),
-            priority,
-            false,
-            u64::MAX,
+        insert_admission_batch(
+            &mut container,
+            [1000, 2000].map(|lamports| {
+                prioritized_tranfers(&keypair_a, [Pubkey::new_unique()], lamports, u64::MAX)
+            }),
             0,
         );
-        test.receive_completed(
-            &mut container,
-            &BufferedPacketsDecision::Consume(bank.clone()),
-        );
+        test.receive_completed(&mut container);
         let scheduler = &mut test.scheduler;
 
         // Must not panic; the bundle becomes a single schedulable node.
@@ -1364,35 +1292,13 @@ mod tests {
     fn test_missing_transaction_rejects_batch_and_unblocks_dependents(missing: &[usize]) {
         let (mut test, bank) = admission_scheduler();
         let payer = Keypair::new();
-        let transaction = || {
-            (
-                prioritized_tranfers(&payer, [Pubkey::new_unique()], 1000, 0),
-                MaxAge::MAX,
-            )
-        };
+        let transaction = || prioritized_tranfers(&payer, [Pubkey::new_unique()], 1000, 0);
         let mut container = TransactionStateContainer::with_capacity(8);
-        let malformed = container
-            .insert_new_batch(
-                [transaction(), transaction()].into_iter().collect(),
-                u64::MAX,
-                true,
-                u64::MAX,
-                0,
-            )
-            .unwrap();
-        let dependent = container
-            .insert_new_batch(
-                std::iter::once(transaction()).collect(),
-                u64::MAX - 1,
-                false,
-                u64::MAX,
-                1,
-            )
-            .unwrap();
-        let malformed_ids = container.get_batch(malformed).unwrap().0.clone();
-        let dependent_ids = container.get_batch(dependent).unwrap().0.clone();
-        let decision = BufferedPacketsDecision::Consume(bank.clone());
-        test.receive_completed(&mut container, &decision);
+        let malformed = insert_admission_batch(&mut container, [transaction(), transaction()], 0);
+        let dependent = insert_admission_batch(&mut container, [transaction()], 1);
+        let ids = |id| container.get_batch(id).unwrap().transaction_ids.clone();
+        let (malformed_ids, dependent_ids) = (ids(malformed), ids(dependent));
+        test.receive_completed(&mut container);
         test.scheduler.pull_into_prio_graph(&mut container, &bank);
         // Keep the graph dependency and batch IDs, but remove the referenced transaction states.
         for &index in missing {
@@ -1447,7 +1353,7 @@ mod tests {
                 extra_info: None,
             })
             .unwrap();
-        test.receive_completed(&mut container, &decision);
+        test.receive_completed(&mut container);
         assert_eq!(block_cost_and_in_flight(&bank), (0, 0));
         assert_eq!(container.buffer_size(), 0);
         assert!(test.scheduler.prio_graph.is_empty());
@@ -1462,15 +1368,12 @@ mod tests {
                 .num_scheduled
         }
 
-        fn receive_completed(
-            &mut self,
-            container: &mut TransactionStateContainer<Tx>,
-            decision: &BufferedPacketsDecision,
-        ) -> usize {
-            self.scheduler
-                .receive_completed(container, decision)
-                .unwrap()
-                .0
+        fn receive_completed(&mut self, container: &mut TransactionStateContainer<Tx>) -> usize {
+            self.scheduler.receive_completed(container).unwrap().0
+        }
+
+        fn set_leader_bank(&mut self, bank: Option<Arc<Bank>>) {
+            set_leader_bank(&mut self.scheduler.shared_leader_state, bank);
         }
     }
 
@@ -1478,21 +1381,15 @@ mod tests {
         container: &mut TransactionStateContainer<Tx>,
         transactions: impl IntoIterator<Item = Tx>,
         seq_id: u32,
-    ) {
+    ) -> usize {
         let transactions: smallvec::SmallVec<[_; super::MAX_PACKETS_PER_BUNDLE]> = transactions
             .into_iter()
             .map(|tx| (tx, MaxAge::MAX))
             .collect();
         let revert_on_error = transactions.len() > 1;
         container
-            .insert_new_batch(
-                transactions,
-                u64::MAX - u64::from(seq_id),
-                revert_on_error,
-                u64::MAX,
-                seq_id,
-            )
-            .unwrap();
+            .insert_new_batch(transactions, revert_on_error, u64::MAX, seq_id)
+            .unwrap()
     }
 
     fn set_block_cost_limit(bank: &Bank, block_cost: u64) {
@@ -1547,7 +1444,6 @@ mod tests {
     fn finish_committed(
         test: &mut TestScheduler,
         container: &mut TransactionStateContainer<Tx>,
-        decision: &BufferedPacketsDecision,
         work: ConsumeWork<Tx>,
         cus_consumed: u32,
     ) -> usize {
@@ -1567,7 +1463,7 @@ mod tests {
                 extra_info: Some(processed_results),
             })
             .unwrap();
-        test.receive_completed(container, decision)
+        test.receive_completed(container)
     }
 
     fn next_result(
@@ -1587,19 +1483,14 @@ mod tests {
         let mut test = create_test_scheduler(&bank_forks);
         test.scheduler.extra_checks_enabled = false;
         let bank = child_bank(&bank_forks.read().unwrap().working_bank(), 1);
-        set_leader_bank(&mut test.scheduler.shared_leader_state, Some(bank.clone()));
+        test.set_leader_bank(Some(bank.clone()));
         (test, bank)
     }
 
     /// Two independent batches plus a bank the scheduler can admit on, with `slot` set.
     fn setup_two_batches(
         second_batch_size: usize,
-    ) -> (
-        TestScheduler,
-        TransactionStateContainer<Tx>,
-        Arc<Bank>,
-        BufferedPacketsDecision,
-    ) {
+    ) -> (TestScheduler, TransactionStateContainer<Tx>, Arc<Bank>) {
         let (mut test, bank) = admission_scheduler();
         let mut container = TransactionStateContainer::with_capacity(8);
         for (seq_id, size) in [1, second_batch_size].into_iter().enumerate() {
@@ -1611,9 +1502,8 @@ mod tests {
                 seq_id as u32,
             );
         }
-        let decision = BufferedPacketsDecision::Consume(bank.clone());
-        test.receive_completed(&mut container, &decision);
-        (test, container, bank, decision)
+        test.receive_completed(&mut container);
+        (test, container, bank)
     }
 
     #[test]
@@ -1632,8 +1522,7 @@ mod tests {
                 seq_id as u32,
             );
         }
-        let decision = BufferedPacketsDecision::Consume(bank.clone());
-        test.receive_completed(&mut container, &decision);
+        test.receive_completed(&mut container);
 
         assert_eq!(test.schedule(&mut container), NUM_BAM_WORKERS);
         assert_eq!(
@@ -1651,7 +1540,7 @@ mod tests {
         settle_committed(&bank, &mut completed, 150);
         assert_eq!(test.schedule(&mut container), 0);
 
-        finish_committed(&mut test, &mut container, &decision, completed, 150);
+        finish_committed(&mut test, &mut container, completed, 150);
         assert_eq!(test.schedule(&mut container), 1);
         let next = test.consume_work_receiver.try_recv().unwrap();
         assert_eq!(
@@ -1712,12 +1601,9 @@ mod tests {
         for (seq_id, transaction) in [high_transaction, low_transaction].into_iter().enumerate() {
             insert_admission_batch(&mut container, [transaction], seq_id as u32);
         }
-        let decision = BufferedPacketsDecision::Consume(bank.clone());
-        test.receive_completed(&mut container, &decision);
+        test.receive_completed(&mut container);
 
-        test.scheduler
-            .schedule(&mut container, 0, SchedulingBudget::default())
-            .unwrap();
+        test.schedule(&mut container);
         let mut high_work = test.consume_work_receiver.try_recv().unwrap();
         let high_info = &test.scheduler.inflight_batch_info[&high_work.batch_id];
         assert_eq!(high_info.seq_id, 0);
@@ -1735,15 +1621,13 @@ mod tests {
         settle_committed(&bank, &mut high_work, 150);
         let settled_high_cost = bank.read_cost_tracker().unwrap().block_cost();
         assert!(settled_high_cost + low_estimate <= high_estimate);
-        finish_committed(&mut test, &mut container, &decision, high_work, 150);
+        finish_committed(&mut test, &mut container, high_work, 150);
         let (seq_id, result) = next_result(&mut test.response_receiver);
         assert_eq!(seq_id, 0);
         assert!(matches!(result, Committed(_)));
 
         // Only after the earlier reservation settles can the lower-priority work be dispatched.
-        test.scheduler
-            .schedule(&mut container, 0, SchedulingBudget::default())
-            .unwrap();
+        test.schedule(&mut container);
         let mut low_work = test.consume_work_receiver.try_recv().unwrap();
         let low_info = &test.scheduler.inflight_batch_info[&low_work.batch_id];
         assert_eq!(low_info.seq_id, 1);
@@ -1753,7 +1637,7 @@ mod tests {
         );
 
         settle_committed(&bank, &mut low_work, 150);
-        finish_committed(&mut test, &mut container, &decision, low_work, 150);
+        finish_committed(&mut test, &mut container, low_work, 150);
         let (seq_id, result) = next_result(&mut test.response_receiver);
         assert_eq!(seq_id, 1);
         assert!(matches!(result, Committed(_)));
@@ -1766,13 +1650,11 @@ mod tests {
     fn test_deferred_batch_is_final_once_inflight_settles_without_freeing_budget(
         second_batch_size: usize,
     ) {
-        let (mut test, mut container, bank, decision) = setup_two_batches(second_batch_size);
+        let (mut test, mut container, bank) = setup_two_batches(second_batch_size);
         let estimate = estimated_cost(&bank);
         set_block_cost_limit(&bank, estimate * second_batch_size as u64 + estimate / 2);
 
-        test.scheduler
-            .schedule(&mut container, 0, SchedulingBudget::default())
-            .unwrap();
+        test.schedule(&mut container);
         let mut work_a = test.consume_work_receiver.try_recv().unwrap();
         assert!(!test.scheduler.pending_admission.is_empty());
         // B must roll back any earlier admissions in its batch without touching A's reservation.
@@ -1784,19 +1666,11 @@ mod tests {
             .unwrap()
             .sub_transactions_in_flight(1);
         work_a.admission = None;
-        finish_committed(
-            &mut test,
-            &mut container,
-            &decision,
-            work_a,
-            estimate as u32,
-        );
+        finish_committed(&mut test, &mut container, work_a, estimate as u32);
 
         // Nothing inflight can cover the shortfall any more, so B is dispatched with the final
         // per-transaction error, exactly as the worker would have produced it.
-        test.scheduler
-            .schedule(&mut container, 0, SchedulingBudget::default())
-            .unwrap();
+        test.schedule(&mut container);
         assert!(test.scheduler.pending_admission.is_empty());
         let work_b = test.consume_work_receiver.try_recv().unwrap();
         assert_eq!(
@@ -1858,17 +1732,13 @@ mod tests {
                 .into_iter()
                 .map(|tx| (tx, MaxAge::MAX))
                 .collect(),
-                u64::MAX - 1,
                 revert_on_error,
                 u64::MAX,
                 1,
             )
             .unwrap();
         insert_admission_batch(&mut container, [transfer(1)], 2);
-        test.receive_completed(
-            &mut container,
-            &BufferedPacketsDecision::Consume(bank.clone()),
-        );
+        test.receive_completed(&mut container);
 
         let should_defer = !impossible_head || !revert_on_error;
         assert_eq!(
@@ -1931,22 +1801,15 @@ mod tests {
             (&keypair_b, vec![Pubkey::new_unique()], 1, bank.slot()),
             (&keypair_b, vec![Pubkey::new_unique()], 2, bank.slot()),
         ]);
-        let decision = BufferedPacketsDecision::Consume(bank.clone());
-        test.receive_completed(&mut container, &decision);
+        test.receive_completed(&mut container);
 
-        test.scheduler
-            .schedule(&mut container, 0, SchedulingBudget::default())
-            .unwrap();
+        test.schedule(&mut container);
         let mut work_a = test.consume_work_receiver.try_recv().unwrap();
         assert!(!test.scheduler.pending_admission.is_empty());
 
         // Leaving the slot returns both the deferred head and its expired dependent to BAM.
-        let boundary = if next_slot {
-            BufferedPacketsDecision::Consume(child_bank(&bank, bank.slot() + 1))
-        } else {
-            BufferedPacketsDecision::Forward
-        };
-        test.receive_completed(&mut container, &boundary);
+        test.set_leader_bank(next_slot.then(|| child_bank(&bank, bank.slot() + 1)));
+        test.receive_completed(&mut container);
         assert!(test.scheduler.pending_admission.is_empty());
         assert!(test.scheduler.prio_graph.is_empty());
         assert!(container.pop().is_none());
@@ -1972,7 +1835,7 @@ mod tests {
         assert_eq!(test.scheduler.time_in_priograph_us.entries(), 1);
         assert_eq!(test.scheduler.last_slot, bank.slot());
         settle_committed(&bank, &mut work_a, 150);
-        finish_committed(&mut test, &mut container, &boundary, work_a, 150);
+        finish_committed(&mut test, &mut container, work_a, 150);
         let reported = !next_slot;
         assert_eq!(test.scheduler.time_in_priograph_us.entries() == 0, reported);
         assert_eq!(test.scheduler.time_in_worker_us.entries() == 0, reported);
@@ -1981,7 +1844,7 @@ mod tests {
     #[test_case::test_case(false; "repeated_replacement")]
     #[test_case::test_case(true; "slot_boundary")]
     fn test_returned_admissions_preserve_order_and_deferred_head(end_slot: bool) {
-        let (mut test, mut container, bank_a, _) = setup_two_batches(1);
+        let (mut test, mut container, bank_a) = setup_two_batches(1);
         let estimate = estimated_cost(&bank_a);
         set_block_cost_limit(&bank_a, estimate * 2);
         insert_admission_batch(
@@ -2020,7 +1883,7 @@ mod tests {
         // The later worker returns in the replacement gap; A still holds its old admission.
         test.scheduler.shared_leader_state.set_bank_replacement();
         return_work(&mut test, work_b);
-        test.receive_completed(&mut container, &BufferedPacketsDecision::Hold);
+        test.receive_completed(&mut container);
         assert_eq!(block_cost_and_in_flight(&bank_a), (estimate, 1));
         assert_eq!(test.schedule(&mut container), 0);
 
@@ -2033,20 +1896,17 @@ mod tests {
         clear_bank(&bank_a);
         let bank_b = child_bank(&bank_a.parent().unwrap(), bank_a.slot());
         set_block_cost_limit(&bank_b, estimate);
-        set_leader_bank(
-            &mut test.scheduler.shared_leader_state,
-            Some(bank_b.clone()),
-        );
+        test.set_leader_bank(Some(bank_b.clone()));
         assert_eq!(test.schedule(&mut container), 0);
         return_work(&mut test, work_a);
-        let decision = BufferedPacketsDecision::Consume(bank_b.clone());
-        test.receive_completed(&mut container, &decision);
+        test.receive_completed(&mut container);
         assert_eq!(block_cost_and_in_flight(&bank_a), (0, 0));
         assert_eq!(test.scheduler.pending_admission.len(), 3);
         assert!(test.response_receiver.try_recv().is_err());
 
         if end_slot {
-            test.receive_completed(&mut container, &BufferedPacketsDecision::Forward);
+            test.set_leader_bank(None);
+            test.receive_completed(&mut container);
             assert!(test.scheduler.pending_admission.is_empty());
             assert!(test.scheduler.prio_graph.is_empty());
             assert_eq!(container.buffer_size(), 0);
@@ -2073,13 +1933,9 @@ mod tests {
         clear_bank(&bank_b);
         let bank_c = child_bank(&bank_a.parent().unwrap(), bank_a.slot());
         set_block_cost_limit(&bank_c, estimate * 3);
-        set_leader_bank(
-            &mut test.scheduler.shared_leader_state,
-            Some(bank_c.clone()),
-        );
+        test.set_leader_bank(Some(bank_c.clone()));
         return_work(&mut test, work_a);
-        let decision = BufferedPacketsDecision::Consume(bank_c.clone());
-        test.receive_completed(&mut container, &decision);
+        test.receive_completed(&mut container);
         assert_eq!(block_cost_and_in_flight(&bank_b), (0, 0));
         assert_eq!(test.schedule(&mut container), 3);
         for (expected_seq_id, batch_id) in batch_ids.into_iter().enumerate() {
@@ -2089,7 +1945,7 @@ mod tests {
             assert_eq!(owner.bank_id(), bank_c.bank_id());
             assert_eq!(results.as_slice(), &[Ok(())]);
             settle_committed(&bank_c, &mut work, 150);
-            finish_committed(&mut test, &mut container, &decision, work, 150);
+            finish_committed(&mut test, &mut container, work, 150);
             let (seq_id, result) = next_result(&mut test.response_receiver);
             assert_eq!(seq_id as usize, expected_seq_id);
             assert!(matches!(result, Committed(_)));
@@ -2104,7 +1960,7 @@ mod tests {
 
     #[test]
     fn test_bank_replacement_within_slot_restarts_admission_on_new_bank() {
-        let (mut test, mut container, bank_1, _) = setup_two_batches(1);
+        let (mut test, mut container, bank_1) = setup_two_batches(1);
         let estimate = estimated_cost(&bank_1);
         // A failed preparation's deadline holds work without popping or reserving it.
         test.scheduler.tip_retry_at =
@@ -2120,7 +1976,8 @@ mod tests {
         assert_eq!(block_cost_and_in_flight(&bank_1), (estimate * 2, 2));
 
         // The bankless handover clears the graph. Work arriving in the gap must remain queued.
-        test.receive_completed(&mut container, &BufferedPacketsDecision::Forward);
+        test.set_leader_bank(None);
+        test.receive_completed(&mut container);
         assert_eq!(test.scheduler.slot, None);
         let transaction = prioritized_tranfers(&Keypair::new(), [Pubkey::new_unique()], 1000, 0);
         insert_admission_batch(&mut container, [transaction], 2);
@@ -2133,20 +1990,14 @@ mod tests {
         parent.clear_slot_signatures(bank_1.slot());
         let bank_1b = child_bank(&parent, bank_1.slot());
         assert_ne!(bank_1b.bank_id(), bank_1.bank_id());
-        set_leader_bank(
-            &mut test.scheduler.shared_leader_state,
-            Some(bank_1b.clone()),
-        );
-        let decision = BufferedPacketsDecision::Consume(bank_1b.clone());
+        test.set_leader_bank(Some(bank_1b.clone()));
         // Old work returned with its admission attached must drain before C can dispatch.
         for (work, remaining) in [(work_a, 1), (work_b, 0)] {
-            test.receive_completed(&mut container, &decision);
-            test.scheduler
-                .schedule(&mut container, 0, SchedulingBudget::default())
-                .unwrap();
+            test.receive_completed(&mut container);
+            test.schedule(&mut container);
             assert!(test.consume_work_receiver.try_recv().is_err());
             assert_eq!(test.scheduler.slot, None);
-            finish_committed(&mut test, &mut container, &decision, work, 150);
+            finish_committed(&mut test, &mut container, work, 150);
             assert_eq!(
                 block_cost_and_in_flight(&bank_1),
                 (estimate * remaining as u64, remaining)
@@ -2157,10 +2008,8 @@ mod tests {
         // The previous BankId's retry deadline must not delay replacement preparation.
         test.scheduler.tip_retry_at =
             Some((bank_1.bank_id(), Instant::now() + Duration::from_secs(60)));
-        test.receive_completed(&mut container, &decision);
-        test.scheduler
-            .schedule(&mut container, 0, SchedulingBudget::default())
-            .unwrap();
+        test.receive_completed(&mut container);
+        test.schedule(&mut container);
         let work_c = test.consume_work_receiver.try_recv().unwrap();
         let admission = work_c.admission.as_ref().unwrap();
         assert_eq!(admission.0.bank_id(), bank_1b.bank_id());
@@ -2172,7 +2021,7 @@ mod tests {
     #[test_case::test_case(false; "returned_work")]
     #[test_case::test_case(true; "disconnected_worker")]
     fn test_unprocessed_work_releases_reservation_on_its_bank(disconnected: bool) {
-        let (mut test, mut container, bank, decision) = setup_two_batches(1);
+        let (mut test, mut container, bank) = setup_two_batches(1);
         let estimate = estimated_cost(&bank);
         set_block_cost_limit(&bank, estimate);
 
@@ -2189,9 +2038,7 @@ mod tests {
             return;
         }
 
-        test.scheduler
-            .schedule(&mut container, 0, SchedulingBudget::default())
-            .unwrap();
+        test.schedule(&mut container);
         let work_a = test.consume_work_receiver.try_recv().unwrap();
         assert_eq!(block_cost_and_in_flight(&bank), (estimate, 1));
 
@@ -2205,7 +2052,7 @@ mod tests {
                 )]),
             })
             .unwrap();
-        test.receive_completed(&mut container, &decision);
+        test.receive_completed(&mut container);
         assert_eq!(block_cost_and_in_flight(&bank), (0, 0));
         assert_eq!(test.scheduler.inflight_reserved_cost, 0);
         // The released admission must not keep the bank alive from the reuse pool.
@@ -2247,16 +2094,12 @@ mod tests {
                             )
                         })
                         .collect(),
-                    1,
                     true,
                     u64::MAX,
                     7,
                 )
                 .unwrap();
-            test.receive_completed(
-                &mut container,
-                &BufferedPacketsDecision::Consume(bank.clone()),
-            );
+            test.receive_completed(&mut container);
             // Isolate admission: bypass queue validation only while inserting into the graph.
             test.scheduler.extra_checks_enabled = !admission_only;
             test.scheduler.pull_into_prio_graph(&mut container, &bank);

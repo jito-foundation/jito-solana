@@ -8299,7 +8299,6 @@ dependencies = [
  "crossbeam-channel",
  "itertools 0.15.0",
  "log",
- "solana-gossip",
  "solana-hash",
  "solana-keypair",
  "solana-measure",

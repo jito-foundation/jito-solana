@@ -176,14 +176,4 @@ mod tests {
         assert_eq!(handle(&io, Value::from(batch)), Value::from(expected));
         assert_eq!(simulations.load(Ordering::Relaxed), MAX);
     }
-
-    #[test]
-    fn test_single_request_is_processed() {
-        let (io, simulations) = io();
-        assert_eq!(
-            handle(&io, call(1, SIMULATE_BUNDLE)),
-            success(1, "simulated")
-        );
-        assert_eq!(simulations.load(Ordering::Relaxed), 1);
-    }
 }

@@ -1,5 +1,6 @@
 use {
-    super::{test_utils::goto_end_of_slot, tests, *},
+    super::*,
+    crate::loader_utils::{create_buffer_with_elf, create_program_with_elf},
     solana_instruction::Instruction,
     solana_instruction_error::InstructionError,
     solana_loader_v3_interface::{
@@ -9,12 +10,13 @@ use {
     },
     solana_message::Message,
     solana_native_token::LAMPORTS_PER_SOL,
+    solana_program_binaries::bpf_loader_upgradeable_program_accounts,
     solana_program_runtime::program_cache::entry::ProgramCacheEntryType,
     solana_sdk_ids::{bpf_loader, bpf_loader_upgradeable},
     solana_signer::Signer,
 };
 
-const NOOP_PROGRAM: &[u8] = include_bytes!("../../../programs/bpf_loader/test_elfs/out/noop.so");
+const NOOP_PROGRAM: &[u8] = include_bytes!("../../../../programs/bpf_loader/test_elfs/out/noop.so");
 
 fn simulate_program_cache_test_tx(
     bank: &Bank,
@@ -27,110 +29,6 @@ fn simulate_program_cache_test_tx(
         message,
         bank.last_blockhash(),
     ))
-}
-
-fn simulate_loader_v3_deploy_test_txs(
-    bank: &Bank,
-    payer_keypair: &Keypair,
-    program_keypair: &Keypair,
-    buffer_keypair: &Keypair,
-    upgrade_authority_keypair: &Keypair,
-    program_data: &[u8],
-) -> Vec<RuntimeTransaction<SanitizedTransaction>> {
-    const WRITE_CHUNK_SIZE: usize = 700;
-
-    let program_len = program_data.len();
-    let program_lamports =
-        bank.get_minimum_balance_for_rent_exemption(UpgradeableLoaderState::size_of_program());
-    let buffer_lamports = bank.get_minimum_balance_for_rent_exemption(
-        UpgradeableLoaderState::size_of_buffer(program_len),
-    );
-
-    let mut transactions = vec![simulate_program_cache_test_tx(
-        bank,
-        loader_v3_instruction::create_buffer(
-            &payer_keypair.pubkey(),
-            &buffer_keypair.pubkey(),
-            &upgrade_authority_keypair.pubkey(),
-            buffer_lamports,
-            program_len,
-        )
-        .unwrap(),
-        &[payer_keypair, buffer_keypair],
-    )];
-
-    for (offset, chunk) in program_data.chunks(WRITE_CHUNK_SIZE).enumerate() {
-        transactions.push(simulate_program_cache_test_tx(
-            bank,
-            vec![loader_v3_instruction::write(
-                &buffer_keypair.pubkey(),
-                &upgrade_authority_keypair.pubkey(),
-                (offset * WRITE_CHUNK_SIZE) as u32,
-                chunk.to_vec(),
-            )],
-            &[payer_keypair, upgrade_authority_keypair],
-        ));
-    }
-
-    transactions.push(simulate_program_cache_test_tx(
-        bank,
-        loader_v3_instruction::deploy_with_max_program_len(
-            &payer_keypair.pubkey(),
-            &program_keypair.pubkey(),
-            &buffer_keypair.pubkey(),
-            &upgrade_authority_keypair.pubkey(),
-            program_lamports,
-            program_len,
-        )
-        .unwrap(),
-        &[payer_keypair, program_keypair, upgrade_authority_keypair],
-    ));
-
-    transactions
-}
-
-fn store_loader_v3_program(
-    bank: &Bank,
-    program_key: &Pubkey,
-    deployment_slot: Slot,
-    upgrade_authority: Option<Pubkey>,
-    program_data: &[u8],
-) {
-    let programdata_key = get_program_data_address(program_key);
-    let mut program_account = AccountSharedData::new_with_data(
-        bank.get_minimum_balance_for_rent_exemption(UpgradeableLoaderState::size_of_program()),
-        vec![0; UpgradeableLoaderState::size_of_program()],
-        &bpf_loader_upgradeable::id(),
-    );
-    wincode::serialize_into(
-        program_account.data_as_mut_slice(),
-        &UpgradeableLoaderState::Program {
-            programdata_address: programdata_key,
-        },
-    )
-    .unwrap();
-    program_account.set_executable(true);
-
-    let programdata_len = UpgradeableLoaderState::size_of_programdata(program_data.len());
-    let mut programdata_account = AccountSharedData::new_with_data(
-        bank.get_minimum_balance_for_rent_exemption(programdata_len),
-        vec![0; programdata_len],
-        &bpf_loader_upgradeable::id(),
-    );
-    wincode::serialize_into(
-        programdata_account.data_as_mut_slice(),
-        &UpgradeableLoaderState::ProgramData {
-            slot: deployment_slot,
-            upgrade_authority_address: upgrade_authority,
-        },
-    )
-    .unwrap();
-    let programdata = programdata_account.data_as_mut_slice();
-    programdata[UpgradeableLoaderState::size_of_programdata_metadata()..]
-        .copy_from_slice(program_data);
-
-    bank.store_account(program_key, &program_account);
-    bank.store_account(&programdata_key, &programdata_account);
 }
 
 /// Simulates `transactions` with no requested accounts and returns each simulated result.
@@ -167,7 +65,7 @@ fn program_cache_state(bank: &Bank, program_key: &Pubkey) -> (usize, bool) {
 
 #[test]
 fn test_simulate_transactions_unchecked_with_pre_accounts_does_not_populate_global_program_cache() {
-    let (genesis_config, mint_keypair) = tests::create_genesis_config(100_000);
+    let (genesis_config, mint_keypair) = create_genesis_config(100_000);
     let (root_bank, bank_forks) = Bank::new_with_bank_forks_for_tests(&genesis_config);
 
     let program_key = Pubkey::new_unique();
@@ -181,7 +79,7 @@ fn test_simulate_transactions_unchecked_with_pre_accounts_does_not_populate_glob
     root_bank.store_account(&program_key, &program_account);
 
     goto_end_of_slot(root_bank.clone());
-    let bank = tests::new_from_parent_with_fork_next_slot(root_bank, bank_forks.as_ref());
+    let bank = new_from_parent_with_fork_next_slot(root_bank, bank_forks.as_ref());
 
     assert_eq!(
         program_cache_state(&bank, &program_key),
@@ -210,68 +108,77 @@ fn test_simulate_transactions_unchecked_with_pre_accounts_does_not_populate_glob
 
 #[test]
 fn test_simulate_bundle_deploy_then_invoke_does_not_poison_global_program_cache() {
-    let (genesis_config, mint_keypair) =
-        tests::create_genesis_config_no_tx_fee(10 * LAMPORTS_PER_SOL);
+    let (genesis_config, mint_keypair) = create_genesis_config_no_tx_fee(10 * LAMPORTS_PER_SOL);
     let (root_bank, bank_forks) = Bank::new_with_bank_forks_for_tests(&genesis_config);
     goto_end_of_slot(root_bank.clone());
-    let bank = tests::new_from_parent_with_fork_next_slot(root_bank, bank_forks.as_ref());
+    let bank = new_from_parent_with_fork_next_slot(root_bank, bank_forks.as_ref());
 
     let program_keypair = Keypair::new();
-    let buffer_keypair = Keypair::new();
-
-    let mut transactions = simulate_loader_v3_deploy_test_txs(
-        &bank,
-        &mint_keypair,
-        &program_keypair,
-        &buffer_keypair,
-        &mint_keypair,
-        NOOP_PROGRAM,
-    );
-    transactions.push(simulate_program_cache_test_tx(
-        &bank,
-        vec![Instruction::new_with_bytes(
-            program_keypair.pubkey(),
-            &[],
-            Vec::new(),
-        )],
-        &[&mint_keypair],
-    ));
-
-    let results = simulate(&bank, &transactions);
-    assert_eq!(results.len(), transactions.len());
-    let (last, deploy) = results.split_last().unwrap();
-    assert!(deploy.iter().all(Result::is_ok));
+    let program_id = program_keypair.pubkey();
+    let authority = mint_keypair.pubkey();
+    let buffer = create_buffer_with_elf(&bank, &authority, NOOP_PROGRAM);
+    let transactions = [
+        simulate_program_cache_test_tx(
+            &bank,
+            loader_v3_instruction::deploy_with_max_program_len(
+                &authority,
+                &program_id,
+                &buffer,
+                &authority,
+                bank.get_minimum_balance_for_rent_exemption(
+                    UpgradeableLoaderState::size_of_program(),
+                ),
+                NOOP_PROGRAM.len(),
+            )
+            .unwrap(),
+            &[&mint_keypair, &program_keypair],
+        ),
+        simulate_program_cache_test_tx(
+            &bank,
+            vec![Instruction::new_with_bytes(program_id, &[], Vec::new())],
+            &[&mint_keypair],
+        ),
+    ];
     assert_eq!(
-        *last,
-        Err(TransactionError::InstructionError(
-            0,
-            InstructionError::UnsupportedProgramId
-        )),
+        simulate(&bank, &transactions),
+        [
+            Ok(()),
+            Err(TransactionError::InstructionError(
+                0,
+                InstructionError::UnsupportedProgramId
+            )),
+        ],
     );
     assert_eq!(
-        program_cache_state(&bank, &program_keypair.pubkey()),
+        program_cache_state(&bank, &program_id),
         (0, false),
         "simulation must not populate the global program cache",
     );
 
-    store_loader_v3_program(
-        &bank,
-        &program_keypair.pubkey(),
-        bank.slot(),
-        Some(mint_keypair.pubkey()),
+    // Store an invalid ELF deployed in the simulated slot, which a leaked entry would hide.
+    let [(_, program), (programdata_id, mut programdata)] = bpf_loader_upgradeable_program_accounts(
+        &program_id,
         &[0; 123],
+        &authority,
+        &Rent::default(),
     );
+    wincode::serialize_into(
+        programdata.data.as_mut_slice(),
+        &UpgradeableLoaderState::ProgramData {
+            slot: bank.slot(),
+            upgrade_authority_address: Some(authority),
+        },
+    )
+    .unwrap();
+    bank.store_account(&program_id, &program.into());
+    bank.store_account(&programdata_id, &programdata.into());
 
     goto_end_of_slot(bank.clone());
-    let bank = tests::new_from_parent_with_fork_next_slot(bank, bank_forks.as_ref());
+    let bank = new_from_parent_with_fork_next_slot(bank, bank_forks.as_ref());
     let invoke_transaction = Transaction::new(
         &[&mint_keypair],
         Message::new(
-            &[Instruction::new_with_bytes(
-                program_keypair.pubkey(),
-                &[],
-                Vec::new(),
-            )],
+            &[Instruction::new_with_bytes(program_id, &[], Vec::new())],
             Some(&mint_keypair.pubkey()),
         ),
         bank.last_blockhash(),
@@ -287,22 +194,19 @@ fn test_simulate_bundle_deploy_then_invoke_does_not_poison_global_program_cache(
 
 #[test]
 fn test_simulate_bundle_close_tombstone_applies_to_later_simulated_invoke() {
-    let (genesis_config, mint_keypair) =
-        tests::create_genesis_config_no_tx_fee(10 * LAMPORTS_PER_SOL);
+    let (genesis_config, mint_keypair) = create_genesis_config_no_tx_fee(10 * LAMPORTS_PER_SOL);
     let (root_bank, bank_forks) = Bank::new_with_bank_forks_for_tests(&genesis_config);
     goto_end_of_slot(root_bank.clone());
-    let bank = tests::new_from_parent_with_fork_next_slot(root_bank, bank_forks.as_ref());
+    let bank = new_from_parent_with_fork_next_slot(root_bank, bank_forks.as_ref());
 
-    let program_key = Pubkey::new_unique();
     let upgrade_authority = Keypair::new();
-    let programdata_key = get_program_data_address(&program_key);
-    store_loader_v3_program(
+    let program_key = create_program_with_elf(
         &bank,
-        &program_key,
-        bank.slot() - 1,
-        Some(upgrade_authority.pubkey()),
+        &bpf_loader_upgradeable::id(),
+        &upgrade_authority.pubkey(),
         NOOP_PROGRAM,
     );
+    let programdata_key = get_program_data_address(&program_key);
 
     let invoke_message = Message::new(
         &[Instruction::new_with_bytes(program_key, &[], Vec::new())],
@@ -317,7 +221,7 @@ fn test_simulate_bundle_close_tombstone_applies_to_later_simulated_invoke() {
     assert_eq!(program_cache_state(&bank, &program_key), (1, true));
 
     goto_end_of_slot(bank.clone());
-    let bank = tests::new_from_parent_with_fork_next_slot(bank, bank_forks.as_ref());
+    let bank = new_from_parent_with_fork_next_slot(bank, bank_forks.as_ref());
 
     let transactions = vec![
         simulate_program_cache_test_tx(
