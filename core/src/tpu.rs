@@ -370,7 +370,7 @@ impl Tpu {
         let bundle_stage = BundleStage::new(
             bank_forks.clone(),
             poh_recorder,
-            alpenglow_slot_clock,
+            alpenglow_slot_clock.clone(),
             transaction_recorder,
             verified_bundle_receiver,
             transaction_status_sender,
@@ -390,6 +390,7 @@ impl Tpu {
                 bam_outbound_receiver,
                 poh_recorder.clone(),
                 key_notifiers.clone(),
+                alpenglow_slot_clock,
             )
         });
 
