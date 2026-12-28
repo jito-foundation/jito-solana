@@ -68,10 +68,7 @@ pull_request_rules:
           - v5.0
   - name: backport warning comment
     conditions:
-      - or:
-        - label=v4.4
-        - label=v4.5
-        - label=v5.0
+      - label ~= ^v[0-9]+\.[0-9]+$
     actions:
       comment:
         message: >
@@ -86,11 +83,9 @@ pull_request_rules:
           updates on a case by case basis.
   - name: close PRs against EoL version branches
     conditions:
-      - base ~= ^v[0-9]+\.[0-9]+$
-      - base != v4.3 # still maintained by Jito
-      - base != v4.4
-      - base != v4.5
-      - base != v5.0
+      # Deny-list, so new vX.Y channels are open by default. Widen this
+      # regex when Jito retires a channel.
+      - base ~= ^v([0-3]\.[0-9]+|4\.[0-2])$
     actions:
       close:
         message: "`{{base}}` is end-of-life and no longer accepts changes."
