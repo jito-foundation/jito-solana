@@ -126,6 +126,7 @@ mod transaction {
 }
 
 pub mod account_resolver;
+mod bundles;
 
 pub const MAX_REQUEST_BODY_SIZE: usize = 50 * (1 << 10); // 50kB
 pub const PERFORMANCE_SAMPLES_LIMIT: usize = 720;
@@ -2975,6 +2976,9 @@ pub mod rpc_full {
     use {
         super::*,
         agave_transaction_view::message_view::SanitizedMessageView,
+        solana_rpc_client_api::bundles::{
+            RpcBundleRequest, RpcSimulateBundleConfig, RpcSimulateBundleResult,
+        },
         solana_runtime_transaction::transaction_meta::TransactionMeta,
         solana_svm_transaction::{svm_message::SVMMessage, svm_transaction::SVMStaticTransaction},
         solana_transaction_status::{
@@ -3041,6 +3045,14 @@ pub mod rpc_full {
             data: String,
             config: Option<RpcSimulateTransactionConfig>,
         ) -> Result<RpcResponse<RpcSimulateTransactionResult>>;
+
+        #[rpc(meta, name = "simulateBundle")]
+        fn simulate_bundle(
+            &self,
+            meta: Self::Metadata,
+            rpc_bundle_request: RpcBundleRequest,
+            config: Option<RpcSimulateBundleConfig>,
+        ) -> Result<RpcResponse<RpcSimulateBundleResult>>;
 
         #[rpc(meta, name = "minimumLedgerSlot")]
         fn minimum_ledger_slot(&self, meta: Self::Metadata) -> Result<Slot>;
@@ -3636,6 +3648,14 @@ pub mod rpc_full {
             ))
         }
 
+        fn simulate_bundle(
+            &self,
+            meta: Self::Metadata,
+            rpc_bundle_request: RpcBundleRequest,
+            config: Option<RpcSimulateBundleConfig>,
+        ) -> Result<RpcResponse<RpcSimulateBundleResult>> {
+            bundles::simulate_bundle(meta, rpc_bundle_request, config)
+        }
         fn minimum_ledger_slot(&self, meta: Self::Metadata) -> Result<Slot> {
             debug!("minimum_ledger_slot rpc request received");
             meta.minimum_ledger_slot()
@@ -4149,6 +4169,8 @@ pub mod tests {
         },
         test_case::test_case,
     };
+
+    mod bundles;
 
     const TEST_MINT_LAMPORTS: u64 = 1_000_000_000;
     const TEST_SIGNATURE_FEE: u64 = 5_000;
@@ -5340,7 +5362,7 @@ pub mod tests {
             "pubsub": "127.0.0.1:8900",
             "version": format!("{version}"),
             "featureSet": version.feature_set(),
-            "clientId": "Agave",
+            "clientId": "JitoLabs",
         }, {
             "pubkey": rpc.leader_pubkey().to_string(),
             "gossip": "127.0.0.1:1235",
@@ -5355,7 +5377,7 @@ pub mod tests {
             "pubsub": "127.0.0.1:8900",
             "version": format!("{version}"),
             "featureSet": version.feature_set(),
-            "clientId": "Agave",
+            "clientId": "JitoLabs",
         }]));
         assert_eq!(result, expected);
     }

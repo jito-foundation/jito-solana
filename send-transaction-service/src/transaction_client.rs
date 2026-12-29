@@ -168,18 +168,18 @@ pub fn create_client(
 
 struct SendTransactionServiceLeaderUpdater<T: TpuInfoWithSendStatic> {
     leader_info_provider: CurrentLeaderInfo<T>,
-    my_tpu_address: SocketAddr,
+    my_tpu_address: Box<dyn Fn() -> Option<SocketAddr> + Send>,
     tpu_peers: Option<Vec<SocketAddr>>,
 }
 
 pub fn create_leader_updater<T: TpuInfoWithSendStatic>(
     leader_info: Option<T>,
-    my_tpu_address: SocketAddr,
+    my_tpu_address: impl Fn() -> Option<SocketAddr> + Send + 'static,
     tpu_peers: Option<Vec<SocketAddr>>,
 ) -> Box<dyn LeaderUpdater> {
     Box::new(SendTransactionServiceLeaderUpdater {
         leader_info_provider: CurrentLeaderInfo::new(leader_info),
-        my_tpu_address,
+        my_tpu_address: Box::new(my_tpu_address),
         tpu_peers,
     })
 }
@@ -201,7 +201,7 @@ where
         {
             leaders.extend(discovered_peers.into_iter().copied());
         } else {
-            leaders.push(self.my_tpu_address);
+            leaders.extend((self.my_tpu_address)());
         }
     }
 }

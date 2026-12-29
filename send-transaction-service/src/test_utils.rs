@@ -21,7 +21,8 @@ pub fn create_client_for_tests(
     let port_range = localhost_port_range_for_tests();
     let bind_socket = bind_to(IpAddr::V4(Ipv4Addr::LOCALHOST), port_range.0)
         .expect("Should be able to open UdpSocket for tests.");
-    let leader_updater = create_leader_updater::<NullTpuInfo>(None, my_tpu_address, tpu_peers);
+    let leader_updater =
+        create_leader_updater::<NullTpuInfo>(None, move || Some(my_tpu_address), tpu_peers);
     create_client(
         runtime_handle,
         leader_updater,

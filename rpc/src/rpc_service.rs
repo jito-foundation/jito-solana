@@ -6,6 +6,7 @@ use {
         max_slots::MaxSlots,
         optimistically_confirmed_bank_tracker::OptimisticallyConfirmedBank,
         rpc::{rpc_accounts::*, rpc_bank::*, rpc_full::*, rpc_minimal::*, *},
+        rpc_batch_limit::SimulateBundleBatchLimit,
         rpc_cache::RankMapCache,
         rpc_health::*,
     },
@@ -510,14 +511,8 @@ impl JsonRpcService {
 
         let RpcTpuClientArgs(identity_keypair, tpu_client_socket, client_runtime, cancel) =
             config.rpc_tpu_client_args;
-        let my_tpu_address = config
-            .cluster_info
-            .my_contact_info()
-            .tpu(Protocol::QUIC)
-            .ok_or(format!(
-                "Invalid {:?} socket address for TPU",
-                Protocol::QUIC
-            ))?;
+        let cluster_info = config.cluster_info.clone();
+        let my_tpu_address = move || cluster_info.my_contact_info().tpu(Protocol::QUIC);
         let leader_updater = create_leader_updater(
             leader_info,
             my_tpu_address,
@@ -692,7 +687,7 @@ impl JsonRpcService {
             .spawn(move || {
                 renice_this_thread(rpc_niceness_adj).unwrap();
 
-                let mut io = MetaIoHandler::default();
+                let mut io = MetaIoHandler::with_middleware(SimulateBundleBatchLimit);
 
                 io.extend_with(rpc_minimal::MinimalImpl.to_delegate());
                 if full_api {

@@ -397,7 +397,9 @@ impl ProgramCache {
                             return false;
                         }
                     }
-                    if cooperative_loading_task.is_none() {
+                    if !loaded_programs_for_tx_batch.skip_global_load
+                        && cooperative_loading_task.is_none()
+                    {
                         let mut loading_entries = loading_entries.lock().unwrap();
                         let entry = loading_entries.entry(*program_to_load.program_id);
                         if let Entry::Vacant(entry) = entry {
