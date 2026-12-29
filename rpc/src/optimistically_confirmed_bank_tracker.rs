@@ -10,9 +10,10 @@
 
 use {
     crate::rpc_subscriptions::RpcSubscriptions,
-    crossbeam_channel::{Receiver, RecvTimeoutError, Sender},
+    crossbeam_channel::{Receiver, RecvTimeoutError, SendError, Sender, unbounded},
     solana_clock::Slot,
     solana_hash::Hash,
+    solana_metrics::datapoint_info,
     solana_rpc_client_api::response::{SlotTransactionStats, SlotUpdate},
     solana_runtime::{
         bank::{Bank, BankId},
@@ -20,7 +21,7 @@ use {
         dependency_tracker::DependencyTracker,
         prioritization_fee_cache::PrioritizationFeeCache,
     },
-    solana_time_utils::timestamp,
+    solana_time_utils::{AtomicInterval, timestamp},
     std::{
         collections::HashSet,
         sync::{
@@ -83,11 +84,142 @@ pub type BankNotificationWithDependencyWork = (
 );
 
 pub type BankNotificationReceiver = Receiver<BankNotificationWithDependencyWork>;
-pub type BankNotificationSender = Sender<BankNotificationWithDependencyWork>;
+
+/// Decides whether a subscriber should receive a given bank notification.
+///
+/// Filters run synchronously on replay and votor root-processing producer threads. They
+/// must return quickly and must not perform blocking I/O, wait on contended locks,
+/// do expensive work, or panic. A slow, blocking, or panicking filter delays or disrupts
+/// bank-notification production for every subscriber.
+///
+/// Filters and subscribers at this layer observe raw producer notifications, before the
+/// optimistically confirmed bank tracker applies deduplication, defers notifications for banks
+/// that are not yet frozen, or handles bank hash mismatches. Duplicate and out-of-order optimistic
+/// confirmation notifications for the same slot are normal and must be handled by subscribers.
+pub type BankNotificationFilter = fn(&BankNotification) -> bool;
+
+pub struct BankNotificationSender {
+    label: &'static str,
+    tx: Sender<BankNotificationWithDependencyWork>,
+    filter: Option<BankNotificationFilter>,
+    disconnected: AtomicBool,
+    depth_report: AtomicInterval,
+}
+
+impl BankNotificationSender {
+    /// Create a subscriber that receives the notifications `filter` accepts, or all if `None`.
+    ///
+    /// Pass a filter whenever the subscriber can ignore some notifications. The primary benefit
+    /// is avoiding retention of `Arc<Bank>` values in this unbounded channel, not reducing
+    /// optimistic-confirmation message throughput: those notifications are edge-triggered once
+    /// per `(slot, hash)`, rather than once per vote.
+    /// `label` must uniquely identify this subscriber; it is emitted as the `subscriber` metric
+    /// tag for queue-depth telemetry.
+    pub fn channel(
+        label: &'static str,
+        filter: Option<BankNotificationFilter>,
+    ) -> (Self, BankNotificationReceiver) {
+        // All subscriber channels are unbounded so sending to one subscriber cannot block
+        // consensus-critical producers or delay notification delivery to other subscribers.
+        let (tx, rx) = unbounded();
+        (
+            Self {
+                label,
+                tx,
+                filter,
+                disconnected: AtomicBool::new(false),
+                depth_report: AtomicInterval::default(),
+            },
+            rx,
+        )
+    }
+
+    /// Forward `notification` if accepted by this subscriber's filter, returning whether the
+    /// subscriber is assumed connected.
+    fn forward(&self, notification: &BankNotificationWithDependencyWork) -> bool {
+        // A disconnected receiver cannot reconnect. Avoid all subsequent filter, clone, send,
+        // and logging work once a failed send establishes disconnection.
+        if self.disconnected.load(Ordering::Relaxed) {
+            return false;
+        }
+
+        if self.filter.is_some_and(|filter| !filter(&notification.0)) {
+            return true;
+        }
+
+        match self.tx.send(notification.clone()) {
+            Ok(()) => {
+                if self.depth_report.should_update_ext(1000, false) {
+                    datapoint_info!(
+                        "bank-notification-queue-depth",
+                        "subscriber" => self.label,
+                        ("depth", self.tx.len(), i64),
+                    );
+                }
+                true
+            }
+            Err(SendError(notification)) => {
+                // Concurrent producers may observe the first failure together. `swap` ensures
+                // only one of them emits the disconnection warning.
+                if !self.disconnected.swap(true, Ordering::Relaxed) {
+                    warn!(
+                        "bank notification subscriber '{}' disconnected, dropping {:?}",
+                        self.label, notification.0
+                    );
+                }
+                false
+            }
+        }
+    }
+}
+
+#[derive(Clone)]
+pub struct BankNotificationBroadcaster {
+    subscriber_senders: Arc<[BankNotificationSender]>,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub struct BankNotificationBroadcastError;
+
+impl BankNotificationBroadcaster {
+    pub fn new(subscriber_senders: Vec<BankNotificationSender>) -> Self {
+        Self {
+            subscriber_senders: subscriber_senders.into(),
+        }
+    }
+
+    /// Broadcasts a notification to each matching subscriber.
+    ///
+    /// Concurrent calls are not serialized across subscribers. Each subscriber's channel
+    /// preserves its own send order, but different subscribers may observe concurrent
+    /// notifications in different relative orders because their fan-out loops can interleave.
+    /// Consumers must not rely on a common global ordering across subscriber channels.
+    pub fn send(
+        &self,
+        notification: BankNotificationWithDependencyWork,
+    ) -> Result<(), BankNotificationBroadcastError> {
+        let mut connected_subscriber_count = 0;
+
+        for sender in self.subscriber_senders.iter() {
+            // A subscriber that filters the notification out is still assumed connected, since its
+            // channel was never touched.
+            if sender.forward(&notification) {
+                connected_subscriber_count += 1;
+            }
+        }
+
+        if connected_subscriber_count == 0 {
+            warn!("bank notification broadcast failed: no connected subscribers");
+            return Err(BankNotificationBroadcastError);
+        }
+
+        Ok(())
+    }
+}
 
 #[derive(Clone)]
 pub struct BankNotificationSenderConfig {
-    pub sender: BankNotificationSender,
+    pub sender: BankNotificationBroadcaster,
     pub should_send_parents: bool,
     pub dependency_tracker: Option<Arc<DependencyTracker>>,
 }
@@ -509,6 +641,94 @@ mod tests {
                 .collect(),
             oldest_parent,
         )
+    }
+
+    fn assert_confirmed_notification(receiver: &BankNotificationReceiver, hash: Hash) {
+        let (notification, dependency_work) = receiver.try_recv().unwrap();
+        assert_eq!(dependency_work, Some(7));
+        assert!(matches!(
+            notification,
+            BankNotification::OptimisticallyConfirmed(42, received_hash)
+                if received_hash == hash
+        ));
+    }
+
+    #[test]
+    fn test_bank_notification_subscriber_channels_are_unbounded() {
+        let (sender, _receiver) = BankNotificationSender::channel("test-subscriber", None);
+        assert_eq!(sender.tx.capacity(), None);
+    }
+
+    #[test]
+    fn test_bank_notification_filters_are_applied_per_subscriber() {
+        let (accepting_sender, accepting_receiver) =
+            BankNotificationSender::channel("accepting-subscriber", Some(|_| true));
+        let (rejecting_sender, rejecting_receiver) =
+            BankNotificationSender::channel("rejecting-subscriber", Some(|_| false));
+        let broadcaster =
+            BankNotificationBroadcaster::new(vec![rejecting_sender, accepting_sender]);
+        let hash = Hash::new_unique();
+
+        assert_eq!(
+            broadcaster.send((BankNotification::OptimisticallyConfirmed(42, hash), Some(7))),
+            Ok(())
+        );
+        assert_confirmed_notification(&accepting_receiver, hash);
+        assert!(rejecting_receiver.try_recv().is_err());
+    }
+
+    #[test_case::test_case(&[false]; "fails_when_all_subscribers_are_disconnected")]
+    #[test_case::test_case(&[true, true]; "fans_out_to_all_connected_subscribers")]
+    #[test_case::test_case(&[false, true]; "succeeds_with_one_connected_subscriber")]
+    fn test_bank_notification_broadcast(connected: &[bool]) {
+        // A disconnected subscriber's receiver is dropped before the send.
+        let (senders, receivers): (Vec<_>, Vec<_>) = connected
+            .iter()
+            .map(|&connected| {
+                let (sender, receiver) = BankNotificationSender::channel("subscriber", None);
+                (sender, connected.then_some(receiver))
+            })
+            .unzip();
+        let receivers: Vec<_> = receivers.into_iter().flatten().collect();
+        let broadcaster = BankNotificationBroadcaster::new(senders);
+        let hash = Hash::new_unique();
+
+        assert_eq!(
+            broadcaster.send((BankNotification::OptimisticallyConfirmed(42, hash), Some(7))),
+            if receivers.is_empty() {
+                Err(BankNotificationBroadcastError)
+            } else {
+                Ok(())
+            }
+        );
+        for receiver in receivers {
+            assert_confirmed_notification(&receiver, hash);
+        }
+    }
+
+    #[test]
+    fn test_filtered_out_subscriber_does_not_clone_notification() {
+        let GenesisConfigInfo { genesis_config, .. } = create_genesis_config(100);
+        let bank = Arc::new(Bank::new_for_tests(&genesis_config));
+        // The filter sees the caller's two references, not a third made for this subscriber.
+        let (sender, receiver) = BankNotificationSender::channel(
+            "rejecting-subscriber",
+            Some(|notification| {
+                let BankNotification::Frozen(bank) = notification else {
+                    panic!("expected frozen bank notification");
+                };
+                assert_eq!(Arc::strong_count(bank), 2);
+                false
+            }),
+        );
+        let broadcaster = BankNotificationBroadcaster::new(vec![sender]);
+
+        assert_eq!(
+            broadcaster.send((BankNotification::Frozen(bank.clone()), None)),
+            Ok(())
+        );
+        assert_eq!(Arc::strong_count(&bank), 1);
+        assert!(receiver.try_recv().is_err());
     }
 
     #[test]

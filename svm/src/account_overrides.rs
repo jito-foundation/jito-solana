@@ -1,6 +1,9 @@
 use {
-    solana_account::AccountSharedData, solana_pubkey::Pubkey, solana_sdk_ids::sysvar,
-    std::collections::HashMap,
+    solana_account::AccountSharedData,
+    solana_program_runtime::program_cache::tx_batch::ProgramCacheForTxBatch,
+    solana_pubkey::Pubkey,
+    solana_sdk_ids::sysvar,
+    std::{collections::HashMap, sync::Mutex},
 };
 
 /// Encapsulates overridden accounts, typically used for transaction
@@ -8,7 +11,9 @@ use {
 /// durable nonce account or when constructing the instructions sysvar account.
 #[derive(Default)]
 pub struct AccountOverrides {
-    accounts: HashMap<Pubkey, AccountSharedData>,
+    pub accounts: HashMap<Pubkey, AccountSharedData>,
+    /// Program cache a simulated bundle carries from one transaction to the next.
+    pub program_cache: Option<Mutex<ProgramCacheForTxBatch>>,
 }
 
 impl AccountOverrides {

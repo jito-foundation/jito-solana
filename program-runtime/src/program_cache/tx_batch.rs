@@ -28,6 +28,8 @@ pub struct ProgramCacheForTxBatch {
     slot: Slot,
     /// Whether any programs were merged into the primary index.
     merged_modified: bool,
+    /// Load missing programs into this cache only, not the global one. Set for bundle simulation.
+    pub skip_global_load: bool,
 }
 
 impl ProgramCacheForTxBatch {
@@ -37,6 +39,7 @@ impl ProgramCacheForTxBatch {
             modified_entries: HashMap::new(),
             slot,
             merged_modified: false,
+            skip_global_load: false,
         }
     }
 

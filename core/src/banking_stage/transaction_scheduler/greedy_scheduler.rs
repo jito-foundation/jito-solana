@@ -10,11 +10,15 @@ use {
         transaction_state::TransactionState,
         transaction_state_container::StateContainer,
     },
-    crate::banking_stage::{
-        consumer::{
-            ENTRY_OVERHEAD_BYTES, SERIALIZED_ENTRIES_OVERHEAD, TARGET_NUM_TRANSACTIONS_PER_BATCH,
+    crate::{
+        banking_stage::{
+            consumer::{
+                ENTRY_OVERHEAD_BYTES, SERIALIZED_ENTRIES_OVERHEAD,
+                TARGET_NUM_TRANSACTIONS_PER_BATCH,
+            },
+            scheduler_messages::{ConsumeWork, FinishedConsumeWork},
         },
-        scheduler_messages::{ConsumeWork, FinishedConsumeWork},
+        bundle_stage::bundle_account_locker::BundleAccountLocker,
     },
     agave_scheduling_utils::thread_aware_account_locks::{
         ThreadAwareAccountLocks, ThreadId, ThreadSet, TryLockError,
@@ -98,6 +102,7 @@ pub struct GreedyScheduler<Tx: TransactionWithMeta> {
     common: SchedulingCommon<Tx>,
     unschedulables: Vec<TransactionPriorityId>,
     config: GreedySchedulerConfig,
+    bundle_account_locker: BundleAccountLocker,
 }
 
 impl<Tx: TransactionWithMeta> GreedyScheduler<Tx> {
@@ -105,6 +110,7 @@ impl<Tx: TransactionWithMeta> GreedyScheduler<Tx> {
         consume_work_senders: Vec<Sender<ConsumeWork<Tx>>>,
         finished_consume_work_receiver: Receiver<FinishedConsumeWork<Tx>>,
         config: GreedySchedulerConfig,
+        bundle_account_locker: BundleAccountLocker,
     ) -> Self {
         assert!(
             config.target_entry_bytes_per_batch > ENTRY_OVERHEAD_BYTES,
@@ -118,6 +124,7 @@ impl<Tx: TransactionWithMeta> GreedyScheduler<Tx> {
                 config.target_transactions_per_batch,
             ),
             config,
+            bundle_account_locker,
         }
     }
 }
@@ -205,6 +212,7 @@ impl<Tx: TransactionWithMeta> Scheduler<Tx> for GreedyScheduler<Tx> {
                         self.common.in_flight_tracker.num_in_flight_per_thread(),
                     )
                 },
+                &self.bundle_account_locker,
             ) {
                 Err(TransactionSchedulingError::UnschedulableConflicts) => {
                     num_unschedulable_conflicts += 1;
@@ -297,6 +305,7 @@ fn try_schedule_transaction<Tx: TransactionWithMeta>(
     account_locks: &mut ThreadAwareAccountLocks,
     schedulable_threads: ThreadSet,
     thread_selector: impl Fn(ThreadSet) -> ThreadId,
+    bundle_account_locker: &BundleAccountLocker,
 ) -> Result<TransactionSchedulingInfo<Tx>, TransactionSchedulingError> {
     // Schedule the transaction if it can be.
     let transaction = transaction_state.transaction();
@@ -305,6 +314,14 @@ fn try_schedule_transaction<Tx: TransactionWithMeta>(
         .iter()
         .enumerate()
         .map(|(index, key)| (key, transaction.is_writable(index)));
+
+    // Check bundle account locks doesn't have it yet
+    if !bundle_account_locker
+        .account_locks()
+        .can_lock(transaction_account_locks.clone())
+    {
+        return Err(TransactionSchedulingError::UnschedulableConflicts);
+    }
 
     let thread_id = match account_locks.try_lock_accounts(
         transaction_account_locks,
@@ -340,16 +357,19 @@ mod test {
         crossbeam_channel::bounded,
         itertools::Itertools,
         solana_compute_budget_interface::ComputeBudgetInstruction,
+        solana_genesis_config::GenesisConfig,
         solana_hash::Hash,
         solana_keypair::Keypair,
         solana_message::Message,
         solana_pubkey::Pubkey,
+        solana_runtime::bank::Bank,
         solana_runtime_transaction::{
             runtime_transaction::RuntimeTransaction, transaction_limits::MAX_V1_TRANSACTION_SIZE,
             transaction_with_meta::StaticTransactionWithMeta,
         },
         solana_signer::Signer,
         solana_system_interface::instruction as system_instruction,
+        solana_system_transaction::transfer,
         solana_transaction::{Transaction, sanitized::SanitizedTransaction},
         std::{assert_matches, borrow::Borrow},
         test_case::test_matrix,
@@ -374,8 +394,12 @@ mod test {
         let (consume_work_senders, consume_work_receivers) =
             (0..num_threads).map(|_| bounded(1024)).unzip();
         let (finished_consume_work_sender, finished_consume_work_receiver) = bounded(1024);
-        let scheduler =
-            GreedyScheduler::new(consume_work_senders, finished_consume_work_receiver, config);
+        let scheduler = GreedyScheduler::new(
+            consume_work_senders,
+            finished_consume_work_receiver,
+            config,
+            BundleAccountLocker::default(),
+        );
         (
             scheduler,
             consume_work_receivers,
@@ -470,6 +494,7 @@ mod test {
             .send(FinishedConsumeWork {
                 work: reader,
                 retryable_indexes: vec![],
+                extra_info: None,
             })
             .unwrap();
         assert_eq!(scheduler.receive_completed(&mut container).unwrap(), (1, 0));
@@ -486,6 +511,7 @@ mod test {
             .send(FinishedConsumeWork {
                 work: writer,
                 retryable_indexes: vec![],
+                extra_info: None,
             })
             .unwrap();
         assert_eq!(scheduler.receive_completed(&mut container).unwrap(), (1, 0));
@@ -635,6 +661,7 @@ mod test {
             .send(FinishedConsumeWork {
                 work,
                 retryable_indexes: vec![],
+                extra_info: None,
             })
             .unwrap();
         scheduler.receive_completed(&mut container).unwrap();
@@ -692,6 +719,7 @@ mod test {
             .send(FinishedConsumeWork {
                 work,
                 retryable_indexes: vec![],
+                extra_info: None,
             })
             .unwrap();
         scheduler.receive_completed(&mut container).unwrap();
@@ -905,5 +933,48 @@ mod test {
         assert_eq!(scheduling_summary.num_unschedulable_threads, 3);
         assert_eq!(collect_work(&work_receivers[0]).1, [vec![5, 4]]);
         assert_eq!(collect_work(&work_receivers[1]).1, [vec![0]]);
+    }
+
+    #[test]
+    fn test_schedule_bundle_account_locker() {
+        let bank = Bank::new_for_tests(&GenesisConfig::default());
+        let (keypair_1, keypair_2) = (Keypair::new(), Keypair::new());
+        let [queued_1, held_1, queued_2, held_2] = [
+            (&keypair_1, 1),
+            (&keypair_1, 2),
+            (&keypair_2, 1),
+            (&keypair_2, 2),
+        ]
+        .map(|(keypair, lamports)| {
+            RuntimeTransaction::from_transaction_for_tests(transfer(
+                keypair,
+                &keypair.pubkey(),
+                lamports,
+                Hash::default(),
+            ))
+        });
+
+        let mut container = TransactionStateContainer::with_capacity(10 * 1024);
+        container.insert_new_transaction(queued_1, MaxAge::MAX, 1, 5000);
+        container.insert_new_transaction(queued_2, MaxAge::MAX, 1, 5000);
+
+        let (mut scheduler, work_receivers, _finished_work_sender) = create_test_frame(
+            1,
+            GreedySchedulerConfig {
+                target_scheduled_cus: 4 * 5_000, // 2 txs per thread
+                ..GreedySchedulerConfig::default()
+            },
+        );
+        let bundle_account_locker = scheduler.bundle_account_locker.clone();
+
+        for (held, scheduled) in [([held_1], 1), ([held_2], 0)] {
+            bundle_account_locker.lock_bundle(&held, &bank).unwrap();
+            let scheduling_summary = scheduler
+                .schedule(&mut container, TEST_SLOT, UNLIMITED_BUDGET)
+                .unwrap();
+            assert_eq!(scheduling_summary.num_scheduled, 1);
+            assert_eq!(collect_work(&work_receivers[0]).1, [vec![scheduled]]);
+            bundle_account_locker.unlock_bundle(&held, &bank).unwrap();
+        }
     }
 }

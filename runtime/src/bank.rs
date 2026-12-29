@@ -249,6 +249,7 @@ mod accounts_lt_hash;
 mod address_lookup_table;
 pub mod bank_hash_details;
 pub mod builtins;
+mod bundle_simulation;
 mod check_transactions;
 pub mod entry_bytes_budget;
 mod fee_distribution;
@@ -4008,9 +4009,24 @@ impl Bank {
         transaction: &impl TransactionWithMeta,
         enable_cpi_recording: bool,
     ) -> TransactionSimulationResult {
+        let account_overrides =
+            self.get_account_overrides_for_simulation(&transaction.account_keys());
+        self.simulate_transaction_with_overrides(
+            transaction,
+            enable_cpi_recording,
+            &account_overrides,
+        )
+    }
+
+    /// Simulates on top of the given account state. Bundle simulation uses this too.
+    fn simulate_transaction_with_overrides(
+        &self,
+        transaction: &impl TransactionWithMeta,
+        enable_cpi_recording: bool,
+        account_overrides: &AccountOverrides,
+    ) -> TransactionSimulationResult {
         let account_keys = transaction.account_keys();
         let number_of_accounts = account_keys.len();
-        let account_overrides = self.get_account_overrides_for_simulation(&account_keys);
         let batch = self.prepare_unlocked_batch_from_single_tx(transaction);
         let mut timings = ExecuteTimings::default();
 
@@ -4028,7 +4044,7 @@ impl Bank {
             &mut timings,
             &mut TransactionErrorMetrics::default(),
             TransactionProcessingConfig {
-                account_overrides: Some(&account_overrides),
+                account_overrides: Some(account_overrides),
                 log_messages_bytes_limit: None,
                 limit_to_load_programs: true,
                 recording_config: ExecutionRecordingConfig {
@@ -4527,6 +4543,26 @@ impl Bank {
         processed_counts: &ProcessedTransactionCounts,
         timings: &mut ExecuteTimings,
     ) -> Vec<TransactionCommitResult> {
+        self.commit_transactions_with_transaction_refs(
+            sanitized_txs,
+            processing_results,
+            processed_counts,
+            timings,
+            None,
+        )
+    }
+
+    /// Like `commit_transactions`, but account notifications borrow `transaction_refs` if given.
+    /// `transaction_refs` must line up with `sanitized_txs` by position.
+    pub fn commit_transactions_with_transaction_refs(
+        &self,
+        sanitized_txs: &[impl TransactionWithMeta],
+        processing_results: Vec<TransactionProcessingResult>,
+        processed_counts: &ProcessedTransactionCounts,
+        timings: &mut ExecuteTimings,
+        transaction_refs: Option<&[SanitizedTransaction]>,
+    ) -> Vec<TransactionCommitResult> {
+        debug_assert!(transaction_refs.is_none_or(|refs| refs.len() == sanitized_txs.len()));
         assert!(
             !self.freeze_started(),
             "commit_transactions() working on a bank that is already frozen or is undergoing \
@@ -4566,11 +4602,12 @@ impl Bank {
                 .accounts()
                 .accounts_db
                 .has_accounts_update_notifier()
-                .then(|| {
-                    sanitized_txs
+                .then(|| match transaction_refs {
+                    Some(txs) => txs.iter().map(std::borrow::Cow::Borrowed).collect(),
+                    None => sanitized_txs
                         .iter()
                         .map(|tx| tx.as_sanitized_transaction())
-                        .collect::<Vec<_>>()
+                        .collect::<Vec<_>>(),
                 });
 
             let (accounts_to_store, transactions) = collect_accounts_to_store(
@@ -6670,6 +6707,15 @@ impl Bank {
             self.minimum_vote_account_balance_for_vat(),
             self.feature_set.snapshot().block_revenue_sharing,
         )
+    }
+
+    /// The live `Stakes` at this bank's slot, never VAT-filtered, including the
+    /// complete delegated stake-account map.
+    ///
+    /// Unlike [`Self::get_top_epoch_stakes`], this remains independent of
+    /// SIMD-0357, whose filtering rebuilds `Stakes` from vote accounts alone.
+    pub fn unfiltered_stakes(&self) -> Stakes<StakeAccount<Delegation>> {
+        self.stakes_cache.stakes().clone()
     }
 
     /// Calculates and sets block id for `bank`.

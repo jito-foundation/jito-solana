@@ -1,0 +1,134 @@
+#[cfg(feature = "tip-router")]
+mod implementation {
+    use {
+        clap::{Arg, ArgMatches},
+        jito_tip_router_snapshot_service::{
+            config::{TipRouterSnapshotConfig, cli},
+            notification_filter,
+            service::TipRouterSnapshotService,
+        },
+        solana_rpc::optimistically_confirmed_bank_tracker::{
+            BankNotificationReceiver, BankNotificationSender,
+        },
+        std::sync::{Arc, atomic::AtomicBool},
+    };
+
+    pub struct ServiceSetup {
+        config: TipRouterSnapshotConfig,
+        receiver: BankNotificationReceiver,
+    }
+
+    pub type Service = TipRouterSnapshotService;
+
+    pub fn args<'a, 'b>() -> Vec<Arg<'a, 'b>> {
+        cli::args()
+    }
+
+    pub fn setup(
+        matches: &ArgMatches<'_>,
+        senders: &mut Vec<BankNotificationSender>,
+    ) -> Option<ServiceSetup> {
+        let config = cli::config_from_matches(matches)?;
+
+        let (sender, receiver) = BankNotificationSender::channel(
+            "tip-router-snapshot-service",
+            Some(notification_filter::should_forward),
+        );
+        senders.push(sender);
+
+        Some(ServiceSetup { config, receiver })
+    }
+
+    pub fn start(
+        service_setup: Option<ServiceSetup>,
+        exit: Arc<AtomicBool>,
+    ) -> Result<Option<Service>, Box<dyn std::error::Error>> {
+        let Some(ServiceSetup { config, receiver }) = service_setup else {
+            return Ok(None);
+        };
+
+        Ok(Some(TipRouterSnapshotService::init(
+            config, receiver, exit,
+        )?))
+    }
+
+    pub fn join(service: Option<Service>) {
+        if let Some(service) = service {
+            match service.join().expect("tip_router_snapshot_service") {
+                Ok(()) => {}
+                Err(err) => log::error!("tip_router_snapshot_service exited with error: {err}"),
+            }
+        }
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use {
+            super::*,
+            crate::{cli::DefaultArgs, commands::run::args::add_args},
+            clap::App,
+            solana_pubkey::Pubkey,
+        };
+
+        #[test]
+        fn setup_requires_no_voting_and_adds_filtered_notification_sender() {
+            let default_args = DefaultArgs::default();
+            let program_id = Pubkey::new_unique().to_string();
+            let mut args = vec![
+                "run_command",
+                "--enable-tip-router-snapshot-service",
+                "--tip-router-snapshot-output-dir",
+                "tip-router-artifacts",
+                "--tip-router-snapshot-tip-distribution-program-id",
+                &program_id,
+                "--tip-router-snapshot-priority-fee-distribution-program-id",
+                &program_id,
+                "--tip-router-snapshot-tip-payment-program-id",
+                &program_id,
+            ];
+            let parse = |args: &[&str]| {
+                add_args(App::new("run_command"), &default_args).get_matches_from_safe(args)
+            };
+            assert!(parse(&args).is_err());
+
+            args.push("--no-voting");
+            let mut senders = Vec::new();
+            assert!(setup(&parse(&args).unwrap(), &mut senders).is_some());
+            assert_eq!(senders.len(), 1);
+        }
+    }
+}
+
+#[cfg(not(feature = "tip-router"))]
+mod implementation {
+    use {
+        clap::{Arg, ArgMatches},
+        solana_rpc::optimistically_confirmed_bank_tracker::BankNotificationSender,
+        std::sync::{Arc, atomic::AtomicBool},
+    };
+
+    pub struct ServiceSetup;
+    pub struct Service;
+
+    pub fn args<'a, 'b>() -> Vec<Arg<'a, 'b>> {
+        Vec::new()
+    }
+
+    pub fn setup(
+        _matches: &ArgMatches<'_>,
+        _senders: &mut Vec<BankNotificationSender>,
+    ) -> Option<ServiceSetup> {
+        None
+    }
+
+    pub fn start(
+        _service_setup: Option<ServiceSetup>,
+        _exit: Arc<AtomicBool>,
+    ) -> Result<Option<Service>, Box<dyn std::error::Error>> {
+        Ok(None)
+    }
+
+    pub fn join(_service: Option<Service>) {}
+}
+
+pub use implementation::*;

@@ -1,9 +1,16 @@
+svm/tests/example-programs/*/Cargo.lock
 farf/
 target/
 /solana-release/
 /solana-release.tar.bz2
 /solana-metrics/
 /solana-metrics.tar.bz2
+# jito-solana release pipeline (dev/Dockerfile + ./f)
+dist/
+/docker-output/
+/jito-solana-release/
+/jito-solana-release-*.tar.bz2
+/jito-solana-release-*.yml
 /test-ledger/
 
 **/*.rs.bk
@@ -41,3 +48,4 @@ log-*/
 
 # download-test-vectors.sh artifacts
 /fd-vectors/
+.env

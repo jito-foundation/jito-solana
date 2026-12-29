@@ -170,9 +170,7 @@ annotateBlockexplorerUrl() {
 build() {
   declare MAYBE_DOCKER=
   if [[ $(uname) != Linux ]]; then
-    # shellcheck source=ci/docker/env.sh
-    source "$SOLANA_ROOT"/ci/docker/env.sh
-    MAYBE_DOCKER="ci/docker-run.sh ${CI_DOCKER_IMAGE:?}"
+    MAYBE_DOCKER="ci/docker-run-default-image.sh"
   fi
   SECONDS=0
   (

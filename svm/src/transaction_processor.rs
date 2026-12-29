@@ -245,7 +245,7 @@ pub struct TransactionBatchProcessor {
     ///   of a builtin that may have been recently enabled or migrated to Core
     ///   BPF.
     /// - Avoids re-acquiring the lock and re-running extract() on every batch.
-    builtin_program_cache: RwLock<ProgramCacheForTxBatch>,
+    pub builtin_program_cache: RwLock<ProgramCacheForTxBatch>,
 
     execution_cost: SVMTransactionExecutionCost,
 }
@@ -502,7 +502,14 @@ impl TransactionBatchProcessor {
         // Clone the batch-local program cache (builtins already populated in new_from()).
         // User-deployed programs are loaded per-transaction via replenish_program_cache
         // in the transaction loop below.
-        let mut program_cache_for_tx_batch = self.builtin_program_cache.read().unwrap().clone();
+        // A simulated bundle carries its own cache from one transaction to the next.
+        let bundle_program_cache = config
+            .account_overrides
+            .and_then(|overrides| overrides.program_cache.as_ref());
+        let mut program_cache_for_tx_batch = match bundle_program_cache {
+            Some(program_cache) => std::mem::take(&mut *program_cache.lock().unwrap()),
+            None => self.builtin_program_cache.read().unwrap().clone(),
+        };
 
         let (mut load_us, mut execution_us): (u64, u64) = (0, 0);
         let sysvar_cache = self.sysvar_cache();
@@ -713,7 +720,9 @@ impl TransactionBatchProcessor {
         // ProgramCache entries. Note that loaded_missing is deliberately defined, so that there's
         // still at least one other batch, which will evict the program cache, even after the
         // occurrences of cooperative loading.
-        if loaded_missing || program_cache_for_tx_batch.merged_modified() {
+        if let Some(program_cache) = bundle_program_cache {
+            *program_cache.lock().unwrap() = program_cache_for_tx_batch;
+        } else if loaded_missing || program_cache_for_tx_batch.merged_modified() {
             // NOTE: this is a percentage; do not set above 100.
             const SHRINK_LOADED_PROGRAMS_TO_PERCENTAGE: Percent = 90;
             self.global_program_cache
@@ -976,6 +985,21 @@ impl TransactionBatchProcessor {
             let latest_root_slot = global_program_cache.latest_root_slot;
             // Unlock the global cache again.
             drop(global_program_cache);
+
+            if program_cache_for_tx_batch.skip_global_load {
+                for program in missing_programs {
+                    if let Some(entry) = load_program_with_pubkey(
+                        account_loader,
+                        program_runtime_environment_for_execution,
+                        program.program_id,
+                        self.slot,
+                        execute_timings,
+                    ) {
+                        program_cache_for_tx_batch.replenish(*program.program_id, entry);
+                    }
+                }
+                return result;
+            }
 
             let program_to_store = program_to_load.map(|key| {
                 // Load, verify and compile one program.
